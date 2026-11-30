@@ -18,8 +18,10 @@ limitations under the License.
 
 package perf_test
 
-// The single-actor branch's side of the benchmark: the disruption controller built through the planner as
+// The scoped-invalidation branch's side of the benchmark: the disruption controller built through the planner as
 // newController in pkg/controllers/disruption/validation_test.go builds it, with the 15s wait set to 0 (WithDelay(0)).
+// The pass also reports the disruption package's counters (disruption.Counters): check runs and reuses, the view's
+// recomputes, and invalidations by key kind.
 
 import (
 	"context"
@@ -34,10 +36,9 @@ import (
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
 )
 
-const versionName = "new"
+const versionName = "scoped"
 
-// timedMethod times a method's Generate, and wraps every check of every move it generates to time it by name and step,
-// and to count the distinct snapshots the checks read.
+// timedMethod times a method's Generate, and wraps every check of every move it generates to time it by name and step.
 type timedMethod struct {
 	disruption.Method
 	st *stats
@@ -60,7 +61,6 @@ func (t *timedMethod) Generate(ctx context.Context, budgets map[string]int, cand
 				start := time.Now()
 				err := inner(ctx, s, m, step)
 				t.st.add(fmt.Sprintf("check/%s/%s", check, step), time.Since(start))
-				t.st.distinct("snapshots-read-by-checks", s)
 				return err
 			}
 		}
@@ -74,8 +74,12 @@ func newDisruptionPass(w *world, st *stats) func(context.Context) error {
 	methods = lo.Map(methods, func(m disruption.Method, _ int) disruption.Method { return &timedMethod{Method: m, st: st} })
 	ctrl := disruption.NewController(w.ctx, w.env.Clock, w.c, w.prov, w.cp, w.recorder, w.cluster, w.queue, w.clusterCost, pl.Install(w.ctx, methods...)...)
 	return func(ctx context.Context) error {
+		disruption.ResetCounters()
 		_, err := ctrl.Reconcile(ctx)
 		st.count("moves-in-queue", len(w.queue.GetMoves()))
+		for name, n := range disruption.Counters() {
+			st.count(name, int(n))
+		}
 		return err
 	}
 }

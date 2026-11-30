@@ -60,6 +60,19 @@ func NewLimits(ctx context.Context, kubeClient client.Client) (Limits, error) {
 	return pdbs, nil
 }
 
+// Matching returns the keys of the PDBs that select any of pods.
+func (l Limits) Matching(pods []*v1.Pod) []client.ObjectKey {
+	var out []client.ObjectKey
+	for _, pdb := range l {
+		if lo.SomeBy(pods, func(pod *v1.Pod) bool {
+			return pdb.key.Namespace == pod.Namespace && pdb.selector.Matches(labels.Set(pod.Labels))
+		}) {
+			out = append(out, pdb.key)
+		}
+	}
+	return out
+}
+
 // CanEvictPods returns true if every pod in the list is evictable. They may not all be evictable simultaneously, but
 // for every PDB that controls the pods at least one pod can be evicted.
 func (l Limits) CanEvictPods(pods []*v1.Pod, clk clock.Clock, recorder events.Recorder) ([]client.ObjectKey, bool) {

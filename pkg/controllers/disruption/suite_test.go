@@ -103,6 +103,7 @@ func TestAPIs(t *testing.T) {
 }
 
 var _ = BeforeSuite(func() {
+	disruption.EnableShadowMode(true)
 	env = test.NewEnvironment(test.WithCRDs(coreapis.CRDs...), test.WithCRDs(v1alpha1.CRDs...))
 	ctx = options.ToContext(ctx, test.Options())
 	cloudProvider = fake.NewCloudProvider()
@@ -131,8 +132,34 @@ func useRepairPolicies(policies []cloudprovider.RepairPolicy) {
 }
 
 var _ = AfterSuite(func() {
+	fmt.Printf("shadow mode: %d reused values and results compared with fresh ones, %d mismatches\n", shadowCompared, shadowFailed)
 	Expect(env.Stop()).To(Succeed(), "Failed to stop environment")
 })
+
+// ExpectPodsStateUpdated tells cluster state about pods, as the operator's pod informer does when a pod changes. The
+// checks see a change only once cluster state records it.
+func ExpectPodsStateUpdated(pods ...*corev1.Pod) {
+	GinkgoHelper()
+	podStateController := informer.NewPodController(env.Client, cluster)
+	for _, p := range pods {
+		ExpectReconcileSucceeded(ctx, podStateController, client.ObjectKeyFromObject(p))
+	}
+}
+
+// shadowCompared and shadowFailed count, over the suite, the reused values and check results shadow mode recomputed,
+// and the specs that recorded a mismatch.
+var shadowCompared, shadowFailed int64
+
+// expectNoShadowMismatches fails a spec in which a value or check result reused by the view or a move differed from a
+// fresh one. Shadow mode is on for the whole suite.
+func expectNoShadowMismatches() {
+	mismatches, n := disruption.ShadowMismatches()
+	shadowCompared += n
+	if len(mismatches) > 0 {
+		shadowFailed++
+	}
+	Expect(mismatches).To(BeEmpty(), "shadow mode: reused values or check results differ from fresh ones")
+}
 
 var _ = BeforeEach(func() {
 	cloudProvider.Reset()
@@ -202,6 +229,7 @@ var _ = BeforeEach(func() {
 })
 
 var _ = AfterEach(func() {
+	expectNoShadowMismatches()
 	ExpectCleanedUp(ctx, env.Client)
 
 	// Reset the metrics collectors

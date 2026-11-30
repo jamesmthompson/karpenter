@@ -3966,6 +3966,8 @@ var _ = Describe("Consolidation", func() {
 					})
 					ExpectApplied(ctx, env.Client, doNotDisruptPod)
 					ExpectManualBinding(ctx, env.Client, doNotDisruptPod, node)
+					// The pod informer tells cluster state about the pod, as in the operator.
+					ExpectPodsStateUpdated(doNotDisruptPod)
 
 					// we would normally be able to replace a node, but we are blocked by the do-not-disrupt pods during validation
 					Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
@@ -4003,6 +4005,8 @@ var _ = Describe("Consolidation", func() {
 					})
 					ExpectApplied(ctx, env.Client, blockingPDBPod, pdb)
 					ExpectManualBinding(ctx, env.Client, blockingPDBPod, node)
+					// The pod informer tells cluster state about the pod, as in the operator.
+					ExpectPodsStateUpdated(blockingPDBPod)
 
 					// we would normally be able to replace a node, but we are blocked by the PDB during validation
 					Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
@@ -4040,6 +4044,8 @@ var _ = Describe("Consolidation", func() {
 					ExpectApplied(ctx, env.Client, doNotDisruptPods[0], doNotDisruptPods[1])
 					ExpectManualBinding(ctx, env.Client, doNotDisruptPods[0], nodes[0])
 					ExpectManualBinding(ctx, env.Client, doNotDisruptPods[1], nodes[1])
+					// The pod informer tells cluster state about the pods, as in the operator.
+					ExpectPodsStateUpdated(doNotDisruptPods...)
 
 					// we would normally be able to consolidate down to a single node, but we are blocked by the do-not-disrupt pods during validation
 					Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(2))
@@ -4080,6 +4086,8 @@ var _ = Describe("Consolidation", func() {
 					ExpectApplied(ctx, env.Client, blockingPDBPods[0], blockingPDBPods[1], pdb)
 					ExpectManualBinding(ctx, env.Client, blockingPDBPods[0], nodes[0])
 					ExpectManualBinding(ctx, env.Client, blockingPDBPods[1], nodes[1])
+					// The pod informer tells cluster state about the pods, as in the operator.
+					ExpectPodsStateUpdated(blockingPDBPods...)
 
 					// we would normally be able to consolidate down to a single node, but we are blocked by the PDB during validation
 					Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(2))

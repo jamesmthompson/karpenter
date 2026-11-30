@@ -100,9 +100,9 @@ func (o Outcome) String() string {
 // this plan. Moves that share no node, pod or rechecked limits run in parallel, as far as their NodePools' disruption
 // budgets allow (admit).
 func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...Outcome) Outcome {
-	round := &Round{checks: e.checks, executing: e.executingNodes, rank: map[*Move]int{}, awaiting: map[*Move]bool{}}
+	round := newRound(e.checks, e.executingNodes)
 	if lo.SomeBy(moves, scored) {
-		if totals, err := round.Snapshot().Totals(ctx); err == nil {
+		if totals, err := round.Snapshot(ctx).Totals(ctx); err == nil {
 			score(moves, totals)
 		}
 	}
@@ -210,7 +210,7 @@ func (e *Executor) wait(ctx context.Context, round *Round, d time.Duration) <-ch
 		case <-ctx.Done():
 		case <-timer:
 		}
-		round.expire()
+		round.restart()
 	}()
 	return out
 }
@@ -259,7 +259,7 @@ func (e *Executor) check(ctx context.Context, round *Round, m *Move) error {
 		e.checkMu.Lock()
 		defer e.checkMu.Unlock()
 	}
-	return m.Check(ctx, round.Snapshot(), StepTaint)
+	return m.Check(ctx, round.Snapshot(ctx), StepTaint)
 }
 
 // executingNodes returns the existing nodes the moves executing now, other than self, use.
@@ -304,7 +304,7 @@ func (e *Executor) admit(ctx context.Context, round *Round, m *Move) error {
 	for {
 		var budgets map[string]int
 		if len(need) > 0 {
-			b, err := round.Snapshot().Budgets(ctx, m.Reason())
+			b, err := round.Snapshot(ctx).Budgets(ctx, m.Reason())
 			if err != nil {
 				return err
 			}

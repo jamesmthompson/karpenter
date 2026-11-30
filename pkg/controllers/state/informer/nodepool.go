@@ -86,6 +86,7 @@ func (c *NodePoolController) Reconcile(ctx context.Context, req reconcile.Reques
 }
 
 func (c *NodePoolController) Register(ctx context.Context, m manager.Manager) error {
+	c.cluster.Track(state.KindNodePoolSpec)
 	return controllerruntime.NewControllerManagedBy(m).
 		Named(c.Name()).
 		For(&v1.NodePool{}, builder.WithPredicates(nodepoolutils.IsManagedPredicateFuncs(c.cloudProvider))).

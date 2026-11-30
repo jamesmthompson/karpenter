@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -118,6 +119,50 @@ func (c *Cluster) Version() uint64 { return c.changes.version.Load() }
 // changed records a change to cluster state that touched keys. Callers hold c.mu, so a reader that read the version
 // before its first read sees either the old state or a newer version.
 func (c *Cluster) changed(keys ...Key) { c.changes.record(keys...) }
+
+// membership describes, for providerIDs, whether cluster state has each node and its NodePool. A change that changes it
+// also records NodeSet. c.mu must be held.
+func (c *Cluster) membership(providerIDs ...string) string {
+	var b strings.Builder
+	for _, id := range providerIDs {
+		if n, ok := c.nodes[id]; ok {
+			b.WriteString(id)
+			b.WriteByte('=')
+			b.WriteString(n.Labels()[v1.NodePoolLabelKey])
+		}
+		b.WriteByte(';')
+	}
+	return b.String()
+}
+
+// withMembership adds NodeSet to keys if the membership of providerIDs changed from before. c.mu must be held.
+func (c *Cluster) withMembership(keys []Key, before string, providerIDs ...string) []Key {
+	if c.membership(providerIDs...) != before {
+		return append(keys, NodeSetKey)
+	}
+	return keys
+}
+
+// DeepCopyNode returns a deep copy of the state node with providerID, or nil if cluster state has none.
+func (c *Cluster) DeepCopyNode(providerID string) *StateNode {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if n, ok := c.nodes[providerID]; ok {
+		return n.DeepCopy()
+	}
+	return nil
+}
+
+// NodeMembers returns the provider ID of every state node with its NodePool ("" for none), without copying nodes.
+func (c *Cluster) NodeMembers() map[string]string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make(map[string]string, len(c.nodes))
+	for id, n := range c.nodes {
+		out[id] = n.Labels()[v1.NodePoolLabelKey]
+	}
+	return out
+}
 
 // nodeKeys are the keys a change to the node with providerID touches: the node and its NodePool. c.mu must be held.
 func (c *Cluster) nodeKeys(providerID string) []Key {
@@ -428,11 +473,16 @@ func (c *Cluster) MarkForDeletion(providerIDs ...string) {
 func (c *Cluster) UpdateNodeClaim(nodeClaim *v1.NodeClaim) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	keys := append(c.nodeKeys(c.nodeClaimNameToProviderID[nodeClaim.Name]), c.nodeKeys(nodeClaim.Status.ProviderID)...)
+	oldID := c.nodeClaimNameToProviderID[nodeClaim.Name]
+	keys := append(c.nodeKeys(oldID), c.nodeKeys(nodeClaim.Status.ProviderID)...)
 	if pool := nodeClaim.Labels[v1.NodePoolLabelKey]; pool != "" {
 		keys = append(keys, PoolKey(pool))
 	}
-	defer func() { c.changed(append(keys, c.nodeKeys(nodeClaim.Status.ProviderID)...)...) }()
+	before := c.membership(oldID, nodeClaim.Status.ProviderID)
+	defer func() {
+		keys = c.withMembership(append(keys, c.nodeKeys(nodeClaim.Status.ProviderID)...), before, oldID, nodeClaim.Status.ProviderID)
+		c.changed(keys...)
+	}()
 
 	// If the nodeclaim has a providerID, create a StateNode for it, and populate the data.
 	// We only need to do this for a nodeclaim with a providerID as nodeclaims without provider IDs haven't
@@ -458,11 +508,13 @@ func (c *Cluster) UpdateNodeClaim(nodeClaim *v1.NodeClaim) {
 func (c *Cluster) DeleteNodeClaim(name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	keys := c.nodeKeys(c.nodeClaimNameToProviderID[name])
+	id := c.nodeClaimNameToProviderID[name]
+	keys := c.nodeKeys(id)
 	if pool := c.NodePoolState.NodePoolOf(name); pool != "" {
 		keys = append(keys, PoolKey(pool))
 	}
-	defer c.changed(keys...)
+	before := c.membership(id)
+	defer func() { c.changed(c.withMembership(keys, before, id)...) }()
 
 	c.cleanupNodeClaim(name)
 	ClusterStateNodesCount.Set(float64(len(c.nodes)), nil)
@@ -471,8 +523,14 @@ func (c *Cluster) DeleteNodeClaim(name string) {
 func (c *Cluster) UpdateNode(ctx context.Context, node *corev1.Node) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	keys := c.nodeKeys(c.nodeNameToProviderID[node.Name])
-	defer func() { c.changed(append(keys, c.nodeKeys(c.nodeNameToProviderID[node.Name])...)...) }()
+	oldID := c.nodeNameToProviderID[node.Name]
+	keys := c.nodeKeys(oldID)
+	newID := lo.Ternary(node.Spec.ProviderID != "", node.Spec.ProviderID, node.Name)
+	before := c.membership(oldID, newID)
+	defer func() {
+		keys = c.withMembership(append(keys, c.nodeKeys(c.nodeNameToProviderID[node.Name])...), before, oldID, newID)
+		c.changed(keys...)
+	}()
 
 	managed := node.Labels[v1.NodePoolLabelKey] != ""
 	initialized := node.Labels[v1.NodeInitializedLabelKey] != ""
@@ -501,7 +559,9 @@ func (c *Cluster) UpdateNode(ctx context.Context, node *corev1.Node) error {
 func (c *Cluster) DeleteNode(name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	defer c.changed(c.nodeKeys(c.nodeNameToProviderID[name])...)
+	id := c.nodeNameToProviderID[name]
+	keys, before := c.nodeKeys(id), c.membership(id)
+	defer func() { c.changed(c.withMembership(keys, before, id)...) }()
 	c.cleanupNode(name)
 	ClusterStateNodesCount.Set(float64(len(c.nodes)), nil)
 }

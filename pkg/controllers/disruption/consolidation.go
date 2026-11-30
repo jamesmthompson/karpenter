@@ -62,7 +62,7 @@ func MakeConsolidation(clock clock.Clock, cluster *state.Cluster, kubeClient cli
 // totals are the NodePool totals a consolidation method scores its moves against, from a snapshot it takes when it
 // generates.
 func (c *consolidation) totals(ctx context.Context) (map[string]NodePoolTotals, error) {
-	return c.Snapshot().Totals(ctx)
+	return c.freshSnapshot().Totals(ctx)
 }
 
 // IsConsolidated returns true if nothing has changed since markConsolidated was called.

@@ -81,6 +81,7 @@ func (c *PDBController) Reconcile(ctx context.Context, req reconcile.Request) (r
 }
 
 func (c *PDBController) Register(ctx context.Context, m manager.Manager) error {
+	c.cluster.Track(state.KindPDB)
 	return controllerruntime.NewControllerManagedBy(m).
 		Named(c.Name()).
 		For(&policyv1.PodDisruptionBudget{}).
