@@ -194,7 +194,7 @@ var _ = Describe("Balanced Scoring", func() {
 				candidates[i] = makeCandidate("node-"+string(rune('a'+i)), np, it, []*corev1.Pod{pod})
 			}
 
-			totals := computeNodePoolTotals(context.Background(), candidates, candidateNodes(candidates), nil)
+			totals := poolTotals(context.Background(), candidates, candidateNodes(candidates), nil, nil)
 			poolTotals, ok := totals[np.Name]
 			Expect(ok).To(BeTrue(), "expected totals for pool %q", np.Name)
 
@@ -218,7 +218,7 @@ var _ = Describe("Balanced Scoring", func() {
 				makeCandidate("node-good-2", np, it, []*corev1.Pod{pod}),
 			}
 
-			totals := computeNodePoolTotals(context.Background(), candidates, candidateNodes(candidates), nil)
+			totals := poolTotals(context.Background(), candidates, candidateNodes(candidates), nil, nil)
 			poolTotals := totals[np.Name]
 
 			// Zero-priced candidate contributes 0 to TotalCost.
@@ -236,7 +236,7 @@ var _ = Describe("Balanced Scoring", func() {
 			nodePoolTotals := map[string]NodePoolTotals{
 				"pool-a": {TotalCost: 100.0, TotalDisruptionCost: 50.0},
 			}
-			cmd := Command{Candidates: []*Candidate{}}
+			cmd := testMove{Candidates: []*Candidate{}}.build()
 			allApproved, perPool := EvaluateBalancedMove(ctx, cmd, nodePoolTotals)
 			Expect(allApproved).To(BeFalse(), "empty command should be rejected")
 			Expect(perPool).To(BeNil())
@@ -251,10 +251,10 @@ var _ = Describe("Balanced Scoring", func() {
 			for i := range allCandidates {
 				allCandidates[i] = makeCandidate("node-"+string(rune('0'+i)), np, it, []*corev1.Pod{pod})
 			}
-			nodePoolTotals := computeNodePoolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil)
-			cmd := Command{
+			nodePoolTotals := poolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil, nil)
+			cmd := testMove{
 				Candidates: []*Candidate{allCandidates[0], allCandidates[1]},
-			}
+			}.build()
 			allApproved, perPool := EvaluateBalancedMove(ctx, cmd, nodePoolTotals)
 			// Non-Balanced pools are not subject to scoring; they must not appear
 			// in perPool, and their presence must not block approval.
@@ -271,9 +271,9 @@ var _ = Describe("Balanced Scoring", func() {
 				makeCandidate("node-0", np, it, []*corev1.Pod{pod}),
 			}
 			emptyTotals := map[string]NodePoolTotals{}
-			cmd := Command{
+			cmd := testMove{
 				Candidates: candidates,
-			}
+			}.build()
 			allApproved, perPool := EvaluateBalancedMove(ctx, cmd, emptyTotals)
 			poolResult := perPool["pool-missing"]
 			Expect(poolResult.Score()).To(Equal(0.0))
@@ -292,12 +292,12 @@ var _ = Describe("Balanced Scoring", func() {
 			for i := range allCandidates {
 				allCandidates[i] = makeCandidate("node-"+string(rune('0'+i)), np, it, []*corev1.Pod{pod})
 			}
-			nodePoolTotals := computeNodePoolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil)
+			nodePoolTotals := poolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil, nil)
 
 			// Command deletes 1 node (index 0)
-			cmd := Command{
+			cmd := testMove{
 				Candidates: []*Candidate{allCandidates[0]},
-			}
+			}.build()
 
 			allApproved, perPool := EvaluateBalancedMove(ctx, cmd, nodePoolTotals)
 			result := perPool["pool-single"]
@@ -325,12 +325,12 @@ var _ = Describe("Balanced Scoring", func() {
 				emptyCandidates[i] = makeCandidate("e-node-"+string(rune('0'+i)), emptyNP, it, []*corev1.Pod{pod})
 			}
 			allCandidates := append(balancedCandidates, emptyCandidates...)
-			nodePoolTotals := computeNodePoolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil)
+			nodePoolTotals := poolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil, nil)
 
 			// Command deletes 1 node from each pool
-			cmd := Command{
+			cmd := testMove{
 				Candidates: []*Candidate{balancedCandidates[0], emptyCandidates[0]},
-			}
+			}.build()
 
 			allApproved, perPool := EvaluateBalancedMove(ctx, cmd, nodePoolTotals)
 			result := perPool["pool-balanced"]
@@ -369,12 +369,12 @@ var _ = Describe("Balanced Scoring", func() {
 					makeCandidate("b-node-1", poolB, itB, []*corev1.Pod{makePod("light-pod", "")}),
 				}
 				allCandidates = append(allCandidates, poolBCandidates...)
-				nodePoolTotals := computeNodePoolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil)
+				nodePoolTotals := poolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil, nil)
 
 				// Delete the heavy node from pool B + 1 from pool A
-				cmd := Command{
+				cmd := testMove{
 					Candidates: []*Candidate{poolACandidates[0], poolBCandidates[0]},
-				}
+				}.build()
 				_, perPool := EvaluateBalancedMove(ctx, cmd, nodePoolTotals)
 
 				// Pool B: savings_fraction = 0.5, disruption_fraction = 21/23 ~= 0.913
@@ -392,11 +392,11 @@ var _ = Describe("Balanced Scoring", func() {
 					makeCandidate("b2-node-1", poolB, itB, []*corev1.Pod{makePod("light-pod-2", "")}),
 				}
 				allCandidates2 := append(poolACandidates, poolBCandidates2...)
-				nodePoolTotals2 := computeNodePoolTotals(context.Background(), allCandidates2, candidateNodes(allCandidates2), nil)
+				nodePoolTotals2 := poolTotals(context.Background(), allCandidates2, candidateNodes(allCandidates2), nil, nil)
 
-				cmd2 := Command{
+				cmd2 := testMove{
 					Candidates: []*Candidate{poolACandidates[0], poolBCandidates2[0]},
-				}
+				}.build()
 				_, perPool2 := EvaluateBalancedMove(ctx, cmd2, nodePoolTotals2)
 				resultB := perPool2["pool-b"]
 				// Pool B: savings_fraction = 0.5, disruption_fraction = 41/43 ~= 0.953
@@ -411,14 +411,14 @@ var _ = Describe("Balanced Scoring", func() {
 		It("should return 0 for nil instanceType", func() {
 			np := makeNodePool("pool", v1.ConsolidationPolicyBalanced)
 			c := makeCandidate("node", np, nil, nil)
-			Expect(sumCandidatePrices([]*Candidate{c})).To(Equal(0.0))
+			Expect(SumPrice([]*Candidate{c})).To(Equal(0.0))
 		})
 
 		It("should return the offering price for a valid instanceType", func() {
 			np := makeNodePool("pool", v1.ConsolidationPolicyBalanced)
 			it := makeInstanceType("m7i.xlarge", 4.84)
 			c := makeCandidate("node2", np, it, nil)
-			Expect(sumCandidatePrices([]*Candidate{c})).To(BeNumerically("~", 4.84, 0.001))
+			Expect(SumPrice([]*Candidate{c})).To(BeNumerically("~", 4.84, 0.001))
 		})
 	})
 
@@ -511,7 +511,7 @@ var _ = Describe("Balanced Scoring", func() {
 					},
 				),
 			)
-			cmd := Command{
+			cmd := testMove{
 				Candidates:   []*Candidate{candidate},
 				Replacements: []*Replacement{{}},
 				Results: pscheduling.Results{
@@ -526,11 +526,11 @@ var _ = Describe("Balanced Scoring", func() {
 						},
 					},
 				},
-			}
+			}.build()
 			poolTotals := NodePoolTotals{TotalCost: 1.0, TotalDisruptionCost: 10.0}
 
-			savings := cmd.EstimatedSavings()
-			result := ScoreMove(savings, ComputeMoveDisruptionCost(cmd.Candidates), poolTotals, v1.BalancedK)
+			savings := cmd.Savings()
+			result := ScoreMove(savings, SumDisruptionCost(cmd.Sources()), poolTotals, v1.BalancedK)
 
 			Expect(savings).To(BeNumerically("~", 0.10, 0.001))
 			Expect(result.Approved()).To(BeFalse())
@@ -540,7 +540,7 @@ var _ = Describe("Balanced Scoring", func() {
 	Describe("ShouldDisrupt", func() {
 		It("should accept Balanced candidates", func() {
 			rec := &mockRecorder{}
-			c := consolidation{recorder: rec}
+			c := consolidation{Checks: Checks{recorder: rec}}
 
 			np := makeNodePool("test-pool", v1.ConsolidationPolicyBalanced)
 			candidate := makeShouldDisruptCandidate(np, v1.ConsolidationPolicyBalanced)
@@ -552,7 +552,7 @@ var _ = Describe("Balanced Scoring", func() {
 
 		It("should accept WhenEmptyOrUnderutilized candidates", func() {
 			rec := &mockRecorder{}
-			c := consolidation{recorder: rec}
+			c := consolidation{Checks: Checks{recorder: rec}}
 
 			np := makeNodePool("test-pool", v1.ConsolidationPolicyWhenEmptyOrUnderutilized)
 			candidate := makeShouldDisruptCandidate(np, v1.ConsolidationPolicyWhenEmptyOrUnderutilized)
@@ -644,7 +644,6 @@ var _ = Describe("Balanced Scoring", func() {
 
 	Describe("EmitBalancedMultiNodeEvents", func() {
 		It("should emit approved event for approved pool results", func() {
-			ctx := context.Background()
 			rec := &mockRecorder{}
 			np := makeBalancedNodePool("pool-emit-a", new(int32(2)))
 			it := makeInstanceType("m7i.xlarge", 4.84)
@@ -653,17 +652,16 @@ var _ = Describe("Balanced Scoring", func() {
 				makeCandidate("emit-node-0", np, it, []*corev1.Pod{pod}),
 				makeCandidate("emit-node-1", np, it, []*corev1.Pod{pod}),
 			}
-			cmd := Command{Candidates: candidates}
+			cmd := testMove{Candidates: candidates}.build()
 			perPool := map[string]ScoreResult{
 				"pool-emit-a": {SavingsFraction: 0.15, DisruptionFraction: 0.10, K: 2},
 			}
-			NewBalancedEvaluator(nil, rec).EmitMultiNodeEvents(ctx, cmd, perPool, true)
+			emitMultiNodeEvents(rec, cmd, perPool, true)
 			Expect(rec.events).To(HaveLen(1))
 			Expect(rec.events[0].Reason).To(Equal(events.ConsolidationApproved))
 		})
 
 		It("should not emit events for rejected pool results", func() {
-			ctx := context.Background()
 			rec := &mockRecorder{}
 			np := makeBalancedNodePool("pool-emit-b", new(int32(1)))
 			it := makeInstanceType("m7i.xlarge", 4.84)
@@ -671,16 +669,15 @@ var _ = Describe("Balanced Scoring", func() {
 			candidates := []*Candidate{
 				makeCandidate("emit-node-0", np, it, []*corev1.Pod{pod}),
 			}
-			cmd := Command{Candidates: candidates}
+			cmd := testMove{Candidates: candidates}.build()
 			perPool := map[string]ScoreResult{
 				"pool-emit-b": {SavingsFraction: 0.03, DisruptionFraction: 0.10, K: 1},
 			}
-			NewBalancedEvaluator(nil, rec).EmitMultiNodeEvents(ctx, cmd, perPool, false)
+			emitMultiNodeEvents(rec, cmd, perPool, false)
 			Expect(rec.events).To(BeEmpty())
 		})
 
 		It("should skip pools missing from perPoolResults", func() {
-			ctx := context.Background()
 			rec := &mockRecorder{}
 			poolA := makeBalancedNodePool("pool-a-emit", nil)
 			poolB := makeBalancedNodePool("pool-b-emit", nil)
@@ -689,12 +686,12 @@ var _ = Describe("Balanced Scoring", func() {
 				makeCandidate("emit-node-0", poolA, it, nil),
 				makeCandidate("emit-node-1", poolB, it, nil),
 			}
-			cmd := Command{Candidates: candidates}
+			cmd := testMove{Candidates: candidates}.build()
 			// Only pool-a has a result; pool-b is missing and does not produce a score event.
 			perPool := map[string]ScoreResult{
 				"pool-a-emit": {SavingsFraction: 0.10, DisruptionFraction: 0.05, K: v1.BalancedK},
 			}
-			NewBalancedEvaluator(nil, rec).EmitMultiNodeEvents(ctx, cmd, perPool, true)
+			emitMultiNodeEvents(rec, cmd, perPool, true)
 			Expect(rec.events).To(HaveLen(1))
 		})
 	})

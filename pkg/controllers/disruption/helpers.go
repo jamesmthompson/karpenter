@@ -44,7 +44,6 @@ import (
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	operatorlogging "sigs.k8s.io/karpenter/pkg/operator/logging"
 	pkgscheduling "sigs.k8s.io/karpenter/pkg/scheduling"
-	"sigs.k8s.io/karpenter/pkg/state/cost"
 	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
 	nodepoolutils "sigs.k8s.io/karpenter/pkg/utils/nodepool"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
@@ -58,12 +57,24 @@ type SimulationOptions struct {
 	IncludeBlockedCandidatePods bool
 }
 
-// SimulateScheduling determines whether candidate workloads can be rescheduled after disruption.
+// SimulateScheduling determines whether candidate workloads can be rescheduled after disruption, against the cluster
+// as it is now.
 func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *state.Cluster, provisioner *provisioning.Provisioner, clk clock.Clock, recorder events.Recorder,
 	schedulerOpts []scheduling.Options, simulationOpts SimulationOptions, candidates ...*Candidate,
 ) (scheduling.Results, error) {
+	pods, err := provisioner.GetPendingPods(ctx)
+	if err != nil {
+		return scheduling.Results{}, fmt.Errorf("determining pending pods, %w", err)
+	}
+	return simulateScheduling(ctx, kubeClient, provisioner, clk, recorder, cluster.DeepCopyNodes(), pods, nil, schedulerOpts, simulationOpts, candidates...)
+}
+
+// simulateScheduling is SimulateScheduling against given nodes, pending pods and PDBs (read now if nil), so that a
+// check can simulate against its snapshot.
+func simulateScheduling(ctx context.Context, kubeClient client.Client, provisioner *provisioning.Provisioner, clk clock.Clock, recorder events.Recorder,
+	nodes state.StateNodes, pendingPods []*corev1.Pod, pdbs *pdb.Limits, schedulerOpts []scheduling.Options, simulationOpts SimulationOptions, candidates ...*Candidate,
+) (scheduling.Results, error) {
 	candidateNames := sets.New[string](lo.Map(candidates, func(t *Candidate, i int) string { return t.Name() })...)
-	nodes := cluster.DeepCopyNodes()
 	deletingNodes := nodes.Deleting()
 	stateNodes := lo.Filter(nodes.Active(), func(n *state.StateNode, _ int) bool {
 		return !candidateNames.Has(n.Name())
@@ -78,10 +89,7 @@ func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *
 		return scheduling.Results{}, errCandidateDeleting
 	}
 
-	pods, err := provisioner.GetPendingPods(ctx)
-	if err != nil {
-		return scheduling.Results{}, fmt.Errorf("determining pending pods, %w", err)
-	}
+	pods := append([]*corev1.Pod(nil), pendingPods...)
 
 	// candidatePods are the pods on consolidation candidate nodes that we will reschedule. Their UIDs feed
 	// deletingPodUIDs below so the DRA allocator frees the devices they hold and re-allocates their claims onto the
@@ -96,9 +104,12 @@ func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *
 		// Since Karpenter doesn't know when these pods will be successfully evicted, spinning up capacity until
 		// these pods are evicted is wasteful. Repair opts out because its bounded drain owns when those pods leave,
 		// while replacement planning must still account for their demand.
-		pdbs, err := pdb.NewLimits(ctx, kubeClient)
-		if err != nil {
-			return scheduling.Results{}, fmt.Errorf("tracking PodDisruptionBudgets, %w", err)
+		if pdbs == nil {
+			limits, err := pdb.NewLimits(ctx, kubeClient)
+			if err != nil {
+				return scheduling.Results{}, fmt.Errorf("tracking PodDisruptionBudgets, %w", err)
+			}
+			pdbs = &limits
 		}
 		candidatePods = lo.FlatMap(candidates, func(candidate *Candidate, _ int) []*corev1.Pod {
 			return lo.Filter(candidate.reschedulablePods, func(p *corev1.Pod, _ int) bool {
@@ -253,51 +264,13 @@ func (u *UninitializedNodeError) Error() string {
 	return fmt.Sprintf("would schedule against uninitialized %s", strings.Join(info, ", "))
 }
 
-// instanceTypesAreSubset returns true if the lhs slice of instance types are a subset of the rhs.
-func instanceTypesAreSubset(lhs []*cloudprovider.InstanceType, rhs []*cloudprovider.InstanceType) bool {
-	rhsNames := sets.New[string](lo.Map(rhs, func(t *cloudprovider.InstanceType, i int) string { return t.Name })...)
-	lhsNames := sets.New[string](lo.Map(lhs, func(t *cloudprovider.InstanceType, i int) string { return t.Name })...)
-	return len(rhsNames.Intersection(lhsNames)) == len(lhsNames)
-}
-
-// GetCandidates returns nodes that appear to be currently deprovisionable based off of their nodePool.
+// GetCandidates returns the nodes that are candidates of disruptionClass and that shouldDisrupt accepts, publishing
+// events for nodes that are not, as planning does.
 func GetCandidates(ctx context.Context, cluster *state.Cluster, kubeClient client.Client, recorder events.Recorder, clk clock.Clock,
 	cloudProvider cloudprovider.CloudProvider, shouldDisrupt CandidateFilter, disruptionClass string, queue *Queue,
 ) ([]*Candidate, error) {
-	candidates, _, err := GetCandidatesWithTotals(ctx, cluster, kubeClient, recorder, clk, cloudProvider, shouldDisrupt, disruptionClass, queue, nil)
-	return candidates, err
-}
-
-// GetCandidatesWithTotals returns candidates and NodePoolTotals computed from all
-// candidates before filtering, so balanced scoring normalizes against the full pool.
-// When clusterCost is non-nil, TotalCost is read from precomputed cluster state
-// rather than re-summed from candidates.
-func GetCandidatesWithTotals(ctx context.Context, cluster *state.Cluster, kubeClient client.Client, recorder events.Recorder, clk clock.Clock,
-	cloudProvider cloudprovider.CloudProvider, shouldDisrupt CandidateFilter, disruptionClass string, queue *Queue, clusterCost *cost.ClusterCost,
-) ([]*Candidate, map[string]NodePoolTotals, error) {
-	nodePoolMap, nodePoolToInstanceTypesMap, err := BuildNodePoolMap(ctx, kubeClient, cloudProvider)
-	if err != nil {
-		return nil, nil, err
-	}
-	pdbs, err := pdb.NewLimits(ctx, kubeClient)
-	if err != nil {
-		return nil, nil, fmt.Errorf("tracking PodDisruptionBudgets, %w", err)
-	}
-	// We use a clock which has a fixed value for now so all candidates get the same value.
-	// now is used in the calculation of DisruptionCost.
-	// Using a fixed value is important for repair which tie-breaks candidates based on their DisruptionCost.
-	// We don't want the order in which candidates are evaluated to affect their DisruptionCost.
-	var fixedNowClk clock.Clock = fixedNowClock{Clock: clk, now: clk.Now()}
-	allNodes := cluster.DeepCopyNodes()
-	allCandidates := lo.FilterMap(allNodes, func(n *state.StateNode, _ int) (*Candidate, bool) {
-		cn, e := NewCandidate(ctx, kubeClient, recorder, fixedNowClk, n, pdbs, nodePoolMap, nodePoolToInstanceTypesMap, queue, disruptionClass)
-		return cn, e == nil
-	})
-	// Compute totals using ALL nodes for disruption cost denominator (RFC requirement:
-	// "Non-candidate nodes still contribute to the denominators").
-	nodePoolTotals := computeNodePoolTotals(ctx, allCandidates, []*state.StateNode(allNodes), clusterCost)
-	filtered := lo.Filter(allCandidates, func(c *Candidate, _ int) bool { return shouldDisrupt(ctx, c) })
-	return filtered, nodePoolTotals, nil
+	ch := Checks{clock: clk, cluster: cluster, kubeClient: kubeClient, cloudProvider: cloudProvider, recorder: recorder, queue: queue}
+	return ch.planningSnapshot().Candidates(ctx, disruptionClass, shouldDisrupt)
 }
 
 // fixedNowClock is a clock that has a fixed value for now.
@@ -416,18 +389,18 @@ func NodePoolStatsFromNodes(nodes []*state.StateNode, reason v1.DisruptionReason
 	return numNodes, disrupting
 }
 
-// BuildDisruptionBudgets prepares our disruption budget mapping. The disruption budget maps each disruption reason to the number of allowed disruptions.
-// We calculate allowed disruptions by taking the max disruptions allowed by disruption reason and subtracting the number of nodes that are NotReady and already being deleted by that disruption reason.
+// BuildDisruptionBudgetMapping returns the disruption budgets left for reason in each NodePool (disruptionBudgets), and
+// publishes them as metrics and NodePoolBlockedForDisruptionReason events. Planning calls it; checks read
+// Snapshot.Budgets, which publishes nothing.
 func BuildDisruptionBudgetMapping(ctx context.Context, cluster *state.Cluster, clk clock.Clock, kubeClient client.Client, cloudProvider cloudprovider.CloudProvider, recorder events.Recorder, reason v1.DisruptionReason) (map[string]int, error) {
-	disruptionBudgetMapping := map[string]int{}
-	numNodes, disrupting := NodePoolStats(cluster, reason)
+	nodes := cluster.DeepCopyNodes()
 	nodePools, err := nodepoolutils.ListManaged(ctx, kubeClient, cloudProvider)
 	if err != nil {
-		return disruptionBudgetMapping, fmt.Errorf("listing node pools, %w", err)
+		return map[string]int{}, fmt.Errorf("listing node pools, %w", err)
 	}
+	numNodes, disrupting := NodePoolStatsFromNodes(nodes, reason)
 	for _, nodePool := range nodePools {
 		allowedDisruptions := nodePool.MustGetAllowedDisruptions(clk, numNodes[nodePool.Name], reason)
-		disruptionBudgetMapping[nodePool.Name] = lo.Max([]int{allowedDisruptions - disrupting[nodePool.Name], 0})
 		NodePoolAllowedDisruptions.Set(float64(allowedDisruptions), map[string]string{
 			metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: strings.ToLower(string(reason)),
 		})
@@ -438,15 +411,18 @@ func BuildDisruptionBudgetMapping(ctx context.Context, cluster *state.Cluster, c
 			recorder.Publish(disruptionevents.NodePoolBlockedForDisruptionReason(nodePool, reason))
 		}
 	}
-	return disruptionBudgetMapping, nil
+	return disruptionBudgets(clk, nodePools, nodes, reason), nil
 }
 
-// mapCandidates maps the list of proposed candidates with the current state
-func mapCandidates(proposed, current []*Candidate) []*Candidate {
-	proposedNames := sets.New[string](lo.Map(proposed, func(c *Candidate, i int) string { return c.Name() })...)
-	return lo.Filter(current, func(c *Candidate, _ int) bool {
-		return proposedNames.Has(c.Name())
-	})
+// disruptionBudgets maps each NodePool to the number of disruptions for reason it still allows: the most its budgets
+// allow, less the nodes already being disrupted (NodePoolStatsFromNodes).
+func disruptionBudgets(clk clock.Clock, nodePools []*v1.NodePool, nodes []*state.StateNode, reason v1.DisruptionReason) map[string]int {
+	numNodes, disrupting := NodePoolStatsFromNodes(nodes, reason)
+	out := map[string]int{}
+	for _, nodePool := range nodePools {
+		out[nodePool.Name] = lo.Max([]int{nodePool.MustGetAllowedDisruptions(clk, numNodes[nodePool.Name], reason) - disrupting[nodePool.Name], 0})
+	}
+	return out
 }
 
 // templateCompatible reports whether the NodePool template could launch into the offering. An offering outside its

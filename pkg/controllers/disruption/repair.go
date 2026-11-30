@@ -38,6 +38,7 @@ import (
 	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/health"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
+	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
@@ -68,14 +69,42 @@ func NewRepair(c consolidation) *Repair {
 	return &Repair{
 		consolidation: c,
 		policyMatcher: policyMatcher,
-		rebootHistory: newRebootHistory(c.clock),
+		rebootHistory: c.queue.rebootHistory,
 	}
+}
+
+// newMove builds a repair move. It is rechecked for its source and its Unhealthy budget, which doesn't count
+// uninitialized or NotReady nodes; a move that launches a static replacement is also rechecked for the NodePool's room
+// under its node limit, which the queue reserves when it launches the replacement.
+func (r *Repair) newMove(c *Candidate, launches []*Replacement, results pscheduling.Results, terminateFirst TerminateFirstReason) *Move {
+	checks := []Check{r.Sources(r.recheckFilter), r.Budget()}
+	if lo.SomeBy(launches, func(l *Replacement) bool { return l.IsStaticNodeClaim }) {
+		checks = append(checks, r.Limits())
+	}
+	m := NewMove(r, checks, []*Candidate{c}, launches, results)
+	m.TerminateFirstReason = terminateFirst
+	return m
+}
+
+// newRebootMove builds a move that hands the node to the reboot controller when it executes. It is rechecked for its
+// source, its Unhealthy budget, and that its NodeClaim isn't already rebooting or deleting.
+func (r *Repair) newRebootMove(c *Candidate) *Move {
+	return NewRebootMove(r, []Check{r.Sources(r.recheckFilter), r.Budget(), r.Rebootable()}, c)
 }
 
 // ShouldDisrupt is a predicate that filters candidates to nodes that have an unhealthy condition matching a
 // RepairPolicy, have waited past that policy's toleration, and are not vetoed by the do-not-repair annotation. A vetoed
 // node that repair would otherwise act on (a RepairPolicy is eligible) is reported with a Blocked event.
 func (r *Repair) ShouldDisrupt(ctx context.Context, c *Candidate) bool {
+	return r.shouldDisrupt(ctx, c, r.recorder)
+}
+
+// recheckFilter is ShouldDisrupt without events, for the moves' sources check.
+func (r *Repair) recheckFilter(ctx context.Context, c *Candidate) bool {
+	return r.shouldDisrupt(ctx, c, discardEvents{})
+}
+
+func (r *Repair) shouldDisrupt(ctx context.Context, c *Candidate, recorder events.Recorder) bool {
 	// Repair is behind the NodeRepair feature gate, and --legacy-node-repair replaces it with the node.health controller.
 	if !options.FromContext(ctx).FeatureGates.NodeRepair || options.FromContext(ctx).LegacyNodeRepair {
 		return false
@@ -95,34 +124,34 @@ func (r *Repair) ShouldDisrupt(ctx context.Context, c *Candidate) bool {
 	// ahead of the drain-bound check, which it overrides.
 	// TODO: revisit whether do-not-disrupt should also imply do-not-repair (kubernetes-sigs/karpenter#2424).
 	if c.Annotations()[v1.DoNotRepairAnnotationKey] == "true" {
-		r.recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim,
+		recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim,
 			fmt.Sprintf("repair is blocked through the %q annotation", v1.DoNotRepairAnnotationKey))...)
 		return false
 	}
 	if c.hasPodBlockers && c.RepairPolicyResult.TerminationGracePeriod == nil && c.NodeClaim.Spec.TerminationGracePeriod == nil {
-		r.recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim,
+		recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim,
 			"repair requires a termination grace period to bypass blocking pods")...)
 		return false
 	}
 	return true
 }
 
-// ComputeCommands orders eligible candidates by the repair score and returns one command for the highest-scoring
-// candidate whose NodePool has budget. Workload-bearing candidates verify rescheduling capacity and pre-spin any
-// required replacement; empty candidates may produce a delete-only command. Only one command per pass, mirroring drift.
+// Generate orders eligible candidates by the repair score and returns one move for the highest-scoring candidate
+// whose NodePool has budget. Workload-bearing candidates verify rescheduling capacity and pre-spin any required
+// replacement; empty candidates may produce a delete-only move. Only one move per pass, mirroring drift.
 //
 // It logs the resolved repair decision for each candidate it acts on, which records why that policy and drain bound won.
-func (r *Repair) ComputeCommands(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]Command, error) {
-	cmds, err := r.computeCommands(ctx, disruptionBudgetMapping, candidates...)
+func (r *Repair) Generate(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]*Move, error) {
+	cmds, err := r.generate(ctx, disruptionBudgetMapping, candidates...)
 	for _, cmd := range cmds {
-		for _, c := range cmd.Candidates {
+		for _, c := range cmd.Sources() {
 			log.FromContext(ctx).WithValues(append([]any{"Node", klog.KObj(c.Node)}, c.RepairPolicyResult.LogValues()...)...).Info("selected repair policy")
 		}
 	}
 	return cmds, err
 }
 
-func (r *Repair) computeCommands(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]Command, error) {
+func (r *Repair) generate(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]*Move, error) {
 	// We use a fixed value for now so all candidates get the same value
 	// This is important for repair since it scores candidates based on their current age (calculated as now - eligibleAt).
 	// We don't want the order in which candidates are evaluated to affect their age.
@@ -140,7 +169,7 @@ func (r *Repair) computeCommands(ctx context.Context, disruptionBudgetMapping ma
 	})
 	trippedPools, err := r.breakerTrippedPools(ctx)
 	if err != nil {
-		return []Command{}, err
+		return nil, err
 	}
 	for _, candidate := range candidates {
 		if trippedPools[candidate.NodePool.Name] {
@@ -158,18 +187,15 @@ func (r *Repair) computeCommands(ctx context.Context, disruptionBudgetMapping ma
 		candidate.TerminationGracePeriod = effectiveDrainBound(candidate, candidate.RepairPolicyResult)
 		// Reboot is in-place, so skip replacement and termination paths.
 		if candidate.RepairPolicyResult.Action == cloudprovider.RebootNode {
-			committed, err := r.commitReboot(ctx, candidate)
+			// The queue hands the node to the reboot controller when the move executes; planning only reads.
+			rebootable, err := rebootable(ctx, r.kubeClient, candidate)
 			if err != nil {
-				return []Command{}, err
+				return nil, err
 			}
-			if !committed {
+			if !rebootable {
 				continue
 			}
-			return []Command{{
-				Candidates:          []*Candidate{candidate},
-				PoolDisruptionCosts: computePoolDisruptionCosts([]*Candidate{candidate}),
-				Reboot:              true,
-			}}, nil
+			return []*Move{r.newRebootMove(candidate)}, nil
 		}
 		terminateFirstEnabled := options.FromContext(ctx).FeatureGates.TerminateFirstRepair
 
@@ -203,11 +229,9 @@ func (r *Repair) computeCommands(ctx context.Context, disruptionBudgetMapping ma
 			}
 			limit, ok := np.Spec.Limits[resources.Node]
 			nodeLimit := lo.Ternary(ok, limit.Value(), int64(math.MaxInt64))
-			// Atomic accounting, not a naive count: deleting/already-reserved nodes would otherwise let repair burst
-			// past limits.nodes when commands race. A zero result reserves nothing, so the delete-only path leaks no
-			// reservation; a non-zero result's slot is consumed by the replacement staged below. Full reservations are
-			// checked first so the delete-only path never takes a slot.
-			if reservationsFull || r.cluster.NodePoolState.ReserveNodeCount(np.Name, nodeLimit, 1) == 0 {
+			// Planning only reads the remaining node count (deleting and already-reserved nodes included). The queue
+			// reserves the slot when it launches the replacement staged below. Full reservations are checked first.
+			if reservationsFull || r.cluster.NodePoolState.RemainingNodeCount(np.Name, nodeLimit) == 0 {
 				// Static provisioning refuses NotReady or deleting NodePools, so terminating first there would strand
 				// the workload with no replacement.
 				refillable := np.StatusConditions().Root().IsTrue() && np.DeletionTimestamp.IsZero()
@@ -217,19 +241,10 @@ func (r *Repair) computeCommands(ctx context.Context, disruptionBudgetMapping ma
 						"static NodePool is at its node limit and cannot stage a replacement"))...)
 					continue
 				}
-				return []Command{{
-					Candidates:           []*Candidate{candidate},
-					PoolDisruptionCosts:  computePoolDisruptionCosts([]*Candidate{candidate}),
-					TerminateFirstReason: lo.Ternary(reservationsFull, TerminateFirstNoReservedCapacity, TerminateFirstStaticAtLimit),
-				}}, nil
+				return []*Move{r.newMove(candidate, nil, pscheduling.Results{}, lo.Ternary(reservationsFull, TerminateFirstNoReservedCapacity, TerminateFirstStaticAtLimit))}, nil
 			}
 			result := pscheduling.Results{NewNodeClaims: []*pscheduling.NodeClaim{{NodeClaimTemplate: *nct}}}
-			return []Command{{
-				Candidates:          []*Candidate{candidate},
-				Replacements:        replacementsFromNodeClaims(result.NewNodeClaims...),
-				Results:             result,
-				PoolDisruptionCosts: computePoolDisruptionCosts([]*Candidate{candidate}),
-			}}, nil
+			return []*Move{r.newMove(candidate, replacementsFromNodeClaims(result.NewNodeClaims...), result, "")}, nil
 		}
 		// Repair pre-spins for all reschedulable workload, including pods whose eviction is currently blocked.
 		results, terminateFirst, err := SimulateSchedulingWithReservedFallback(ctx, r.kubeClient, r.cluster, r.provisioner, r.clock, r.recorder, candidate,
@@ -238,40 +253,45 @@ func (r *Repair) computeCommands(ctx context.Context, disruptionBudgetMapping ma
 			if errors.Is(err, errCandidateDeleting) {
 				continue
 			}
-			return []Command{}, err
+			return nil, err
 		}
 		if terminateFirst {
 			// Carry the Results (no Replacements) so nodes that can absorb the freed pods get nominated.
-			return []Command{{
-				Candidates:           []*Candidate{candidate},
-				Results:              results,
-				PoolDisruptionCosts:  computePoolDisruptionCosts([]*Candidate{candidate}),
-				TerminateFirstReason: TerminateFirstNoReservedCapacity,
-			}}, nil
+			return []*Move{r.newMove(candidate, nil, results, TerminateFirstNoReservedCapacity)}, nil
 		}
 		if !results.AllNonPendingPodsScheduled() {
 			r.recorder.Publish(disruptionevents.Blocked(candidate.Node, candidate.NodeClaim, pretty.Sentence(results.NonPendingPodSchedulingErrors()))...)
 			continue
 		}
-		return []Command{{
-			Candidates:          []*Candidate{candidate},
-			Replacements:        replacementsFromNodeClaims(results.NewNodeClaims...),
-			Results:             results,
-			PoolDisruptionCosts: computePoolDisruptionCosts([]*Candidate{candidate}),
-		}}, nil
+		return []*Move{r.newMove(candidate, replacementsFromNodeClaims(results.NewNodeClaims...), results, "")}, nil
 	}
-	return []Command{}, nil
+	return nil, nil
 }
 
-// commitReboot hands the candidate to the reboot controller and returns false if it is already rebooting or deleting.
-func (r *Repair) commitReboot(ctx context.Context, candidate *Candidate) (bool, error) {
+// rebootable reports whether a reboot can be handed off for the candidate: its NodeClaim isn't already rebooting or
+// deleting. It only reads.
+func rebootable(ctx context.Context, kubeClient client.Client, candidate *Candidate) (bool, error) {
 	// Re-read in case cluster state lags the API server.
 	nodeClaim := &v1.NodeClaim{}
-	if err := r.kubeClient.Get(ctx, client.ObjectKeyFromObject(candidate.NodeClaim), nodeClaim); err != nil {
+	if err := kubeClient.Get(ctx, client.ObjectKeyFromObject(candidate.NodeClaim), nodeClaim); err != nil {
 		return false, client.IgnoreNotFound(err)
 	}
-	if nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting).IsTrue() || !nodeClaim.DeletionTimestamp.IsZero() {
-		return false, nil
+	return !rebootingOrDeleting(nodeClaim), nil
+}
+
+// rebootingOrDeleting reports whether a NodeClaim can't be handed to the reboot controller: it is already rebooting
+// or deleting.
+func rebootingOrDeleting(nodeClaim *v1.NodeClaim) bool {
+	return nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting).IsTrue() || !nodeClaim.DeletionTimestamp.IsZero()
+}
+
+// commitReboot hands the candidate to the reboot controller. The queue calls it when it executes a reboot move, after
+// the move's rebootable check passed. The NodeClaim is patched with an optimistic lock, so a NodeClaim that changed
+// since it was read fails the write instead of being overwritten.
+func (q *Queue) commitReboot(ctx context.Context, candidate *Candidate) error {
+	nodeClaim := &v1.NodeClaim{}
+	if err := q.kubeClient.Get(ctx, client.ObjectKeyFromObject(candidate.NodeClaim), nodeClaim); err != nil {
+		return err
 	}
 	// Fall back to the NodeClaim TGP; no TGP means an unbounded drain.
 	tgp := candidate.TerminationGracePeriod
@@ -288,23 +308,24 @@ func (r *Repair) commitReboot(ctx context.Context, candidate *Candidate) (bool, 
 		delete(nodeClaim.Annotations, v1.RebootTerminationGracePeriodAnnotationKey)
 	}
 	if !equality.Semantic.DeepEqual(stored.Annotations, nodeClaim.Annotations) {
-		if err := r.kubeClient.Patch(ctx, nodeClaim, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil {
-			return false, err
+		if err := q.kubeClient.Patch(ctx, nodeClaim, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil {
+			return err
 		}
 	}
 	stored = nodeClaim.DeepCopy()
+	reason := string(v1.DisruptionReasonUnhealthy)
 	// Attribute reboot drain evictions to repair.
-	nodeClaim.StatusConditions(status.WithClock(r.clock)).SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(r.Reason()), string(r.Reason()))
-	nodeClaim.StatusConditions(status.WithClock(r.clock)).SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonRequested,
+	nodeClaim.StatusConditions(status.WithClock(q.clock)).SetTrueWithReason(v1.ConditionTypeDisruptionReason, reason, reason)
+	nodeClaim.StatusConditions(status.WithClock(q.clock)).SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonRequested,
 		fmt.Sprintf("rebooting for %s/%s", candidate.RepairPolicyResult.Condition, candidate.RepairPolicyResult.Reason))
-	if err := r.kubeClient.Status().Patch(ctx, nodeClaim, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil {
-		return false, err
+	if err := q.kubeClient.Status().Patch(ctx, nodeClaim, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil {
+		return err
 	}
 	// Make the reboot visible before the informer catches up.
-	r.cluster.UpdateNodeClaim(nodeClaim)
-	r.rebootHistory.RecordCommittedReboot(nodeClaim.UID)
+	q.cluster.UpdateNodeClaim(nodeClaim)
+	q.rebootHistory.RecordCommittedReboot(nodeClaim.UID)
 	log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(nodeClaim)).Info("committed node reboot")
-	return true, nil
+	return nil
 }
 
 // breakerTrippedPools returns the NodePools whose unhealthy-node fraction exceeds repairUnhealthyThreshold. A node
@@ -340,7 +361,7 @@ func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, erro
 	return tripped, nil
 }
 
-// effectiveDrainBound returns the drain bound for the candidate, carried on the Command and applied by the queue
+// effectiveDrainBound returns the drain bound for the candidate, carried on the move's source and applied by the queue
 // immediately before requesting deletion: min(matched policy TGP, NodeClaim TGP), or 0 for a forceful policy. nil
 // means the policy sets no bound, so the NodeClaim's own TerminationGracePeriod is inherited (the default disruption
 // behavior).
@@ -362,3 +383,8 @@ func (r *Repair) Reason() v1.DisruptionReason { return v1.DisruptionReasonUnheal
 func (r *Repair) Class() string { return RepairDisruptionClass }
 
 func (r *Repair) ConsolidationType() string { return "" }
+
+func (r *Repair) Priority() Priority { return PriorityRepair }
+
+// Delay is 0: repair moves start as soon as they are generated, as today.
+func (r *Repair) Delay() time.Duration { return 0 }

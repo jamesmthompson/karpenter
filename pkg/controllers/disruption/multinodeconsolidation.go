@@ -29,26 +29,39 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 )
 
 const MultiNodeConsolidationTimeoutDuration = 1 * time.Minute
 
 type MultiNodeConsolidation struct {
 	consolidation
-	validator Validator
+	delay time.Duration
 }
 
 func NewMultiNodeConsolidation(c consolidation, opts ...option.Function[MethodOptions]) *MultiNodeConsolidation {
-	o := option.Resolve(append([]option.Function[MethodOptions]{WithValidator(NewMultiConsolidationValidator(c))}, opts...)...)
-	return &MultiNodeConsolidation{
-		consolidation: c,
-		validator:     o.validator,
-	}
+	return &MultiNodeConsolidation{consolidation: c, delay: moveDelay(opts...)}
 }
 
-func (m *MultiNodeConsolidation) ComputeCommands(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]Command, error) {
+// newMove builds a multi-node consolidation move. It is rechecked for its sources, budget, limits, destinations, pods
+// and Balanced score. A replacement of one of the sources' own instance types must cost less than that source, or
+// deleting only the others would disrupt less (filterOutSameInstanceType); if no instance type is left, there is no
+// move.
+func (m *MultiNodeConsolidation) newMove(sources []*Candidate, launches []*Replacement, results pscheduling.Results) *Move {
+	if len(launches) == 1 {
+		replacement, err := filterOutSameInstanceType(launches[0], sources)
+		if err != nil || len(replacement.InstanceTypeOptions) == 0 {
+			return nil
+		}
+	}
+	return NewMove(m, []Check{m.Sources(m.recheckFilter), m.Budget(), m.Limits(), m.Destinations(), m.Pods(), m.Balanced(false)}, sources, launches, results)
+}
+
+// Generate returns at most one move: the largest prefix of the candidates, in order, that can be deleted or replaced
+// together.
+func (m *MultiNodeConsolidation) Generate(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]*Move, error) {
 	if m.IsConsolidated() {
-		return []Command{}, nil
+		return nil, nil
 	}
 	candidates = m.sortCandidates(ctx, candidates)
 
@@ -77,54 +90,50 @@ func (m *MultiNodeConsolidation) ComputeCommands(ctx context.Context, disruption
 	// This could be further configurable in the future.
 	maxParallel := lo.Clamp(len(disruptableCandidates), 0, 100)
 
-	cmd, perPoolResults, err := m.firstNConsolidationOption(ctx, disruptableCandidates, maxParallel)
+	totals, err := m.totals(ctx)
 	if err != nil {
-		return []Command{}, err
+		return nil, err
+	}
+	cmd, perPoolResults, err := m.firstNConsolidationOption(ctx, disruptableCandidates, maxParallel, totals)
+	if err != nil {
+		return nil, err
 	}
 
-	if cmd.Decision() == NoOpDecision {
+	if cmd == nil {
 		// if there are no candidates because of a budget, don't mark
 		// as consolidated, as it's possible it should be consolidatable
 		// the next time we try to disrupt.
 		if !constrainedByBudgets {
 			m.markConsolidated()
 		}
-		return []Command{}, nil
+		return nil, nil
 	}
 
 	// Emit balanced scoring events per NodePool
 	if perPoolResults != nil {
-		m.evaluator.EmitMultiNodeEvents(ctx, cmd, perPoolResults, true)
+		emitMultiNodeEvents(m.recorder, cmd, perPoolResults, true)
 	}
 
-	if cmd, err = m.validator.Validate(ctx, cmd, commandValidationDelay); err != nil {
-		if IsValidationError(err) {
-			reason := getValidationFailureReason(err)
-			cmd.EmitRejectedEvents(m.recorder, reason)
-			return []Command{}, nil
-		}
-		return []Command{}, fmt.Errorf("validating consolidation, %w", err)
-	}
-	return []Command{cmd}, nil
+	return []*Move{cmd}, nil
 }
 
 // firstNConsolidationOption looks at the first N NodeClaims to determine if they can all be consolidated at once.  The
 // NodeClaims are sorted by increasing disruption order which correlates to likelihood of being able to consolidate the node
-func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, candidates []*Candidate, max int) (Command, map[string]ScoreResult, error) {
+func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, candidates []*Candidate, max int, totals map[string]NodePoolTotals) (*Move, map[string]ScoreResult, error) {
 	// we always operate on at least two NodeClaims at once, for single NodeClaims standard consolidation will find all solutions
 	if len(candidates) < 2 {
-		return Command{}, nil, nil
+		return nil, nil, nil
 	}
 	min := 1
 	if len(candidates) <= max {
 		max = len(candidates) - 1
 	}
 
-	lastSavedCommand := Command{}
+	var lastSavedMove *Move
 	var lastSavedPerPool map[string]ScoreResult
 	// Defer rejection events until search completes to avoid log2(N) * pools
 	// duplicate emissions.
-	var lastRejectedCmd Command
+	var lastRejectedCmd *Move
 	var lastRejectedPerPool map[string]ScoreResult
 	// Set a timeout
 	timeoutCtx, cancel := context.WithTimeout(ctx, MultiNodeConsolidationTimeoutDuration)
@@ -134,34 +143,26 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 		candidatesToConsolidate := candidates[0 : mid+1]
 
 		// Pass the timeout context to ensure sub-operations can be canceled
-		cmd, err := m.computeConsolidation(timeoutCtx, candidatesToConsolidate...)
+		cmd, err := m.computeConsolidation(timeoutCtx, m.newMove, candidatesToConsolidate...)
 		// context deadline exceeded will return to the top of the loop and either return nothing or the last saved command
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				ConsolidationTimeoutsTotal.Inc(map[string]string{ConsolidationTypeLabel: m.ConsolidationType()})
-				if lastSavedCommand.Candidates == nil {
+				if lastSavedMove == nil {
 					log.FromContext(ctx).V(1).Info("failed to find a multi-node consolidation after timeout", "last_batch_size", (min+max)/2)
-					return Command{}, nil, nil
+					return nil, nil, nil
 				}
-				log.FromContext(ctx).V(1).WithValues(lastSavedCommand.LogValues()...).Info("stopping multi-node consolidation after timeout, returning last valid command")
-				return lastSavedCommand, lastSavedPerPool, nil
+				log.FromContext(ctx).V(1).WithValues(lastSavedMove.LogValues()...).Info("stopping multi-node consolidation after timeout, returning last valid command")
+				return lastSavedMove, lastSavedPerPool, nil
 
 			}
-			return Command{}, nil, err
+			return nil, nil, err
 		}
-		// ensure that the action is sensical for replacements, see explanation on filterOutSameType for why this is
-		// required
-		validDecision := cmd.Decision() == DeleteDecision
-		if cmd.Decision() == ReplaceDecision {
-			cmd.Replacements[0], err = filterOutSameInstanceType(cmd.Replacements[0], candidatesToConsolidate)
-			// we check the error before the replacement instanceTypeOptions since we return nil for the replacement if we get an error
-			if err == nil && len(cmd.Replacements[0].InstanceTypeOptions) > 0 {
-				validDecision = true
-			}
-		}
+		// newMove already dropped a replacement that only makes sense as a delete (filterOutSameInstanceType).
+		validDecision := cmd != nil
 		// Score the move: Balanced pools may reject; other policies pass through.
 		if validDecision {
-			if approved, perPool := m.evaluator.ApproveCommand(ctx, cmd); !approved {
+			if approved, perPool := approveBalanced(ctx, m.recorder, cmd, totals); !approved {
 				validDecision = false
 				lastRejectedCmd = cmd
 				lastRejectedPerPool = perPool
@@ -171,7 +172,7 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 		}
 		if validDecision {
 			// We can consolidate NodeClaims [0,mid]
-			lastSavedCommand = cmd
+			lastSavedMove = cmd
 			min = mid + 1
 		} else {
 			max = mid - 1
@@ -180,10 +181,10 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 	// If binary search found no valid command and balanced scoring rejected at
 	// least one iteration, emit rejection metrics once using the final (smallest
 	// failing window) results rather than at every iteration.
-	if lastSavedCommand.Candidates == nil && lastRejectedPerPool != nil {
-		m.evaluator.EmitMultiNodeEvents(ctx, lastRejectedCmd, lastRejectedPerPool, false)
+	if lastSavedMove == nil && lastRejectedPerPool != nil {
+		emitMultiNodeEvents(m.recorder, lastRejectedCmd, lastRejectedPerPool, false)
 	}
-	return lastSavedCommand, lastSavedPerPool, nil
+	return lastSavedMove, lastSavedPerPool, nil
 }
 
 // filterOutSameInstanceType filters out instance types that are more expensive than the cheapest instance type that is being
@@ -251,3 +252,7 @@ func (m *MultiNodeConsolidation) Class() string {
 func (m *MultiNodeConsolidation) ConsolidationType() string {
 	return MultiNodeConsolidationType.Name
 }
+
+func (m *MultiNodeConsolidation) Priority() Priority { return PriorityCost }
+
+func (m *MultiNodeConsolidation) Delay() time.Duration { return m.delay }

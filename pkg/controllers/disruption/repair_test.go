@@ -160,8 +160,7 @@ var _ = Describe("Repair", func() {
 	// so specs that change policies with useRepairPolicies must call this again.
 	newRepairController := func() {
 		repair = disruption.NewRepair(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
-		repairController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-			disruption.WithMethods(repair))
+		repairController = newController(env.Client, prov, queue, false, repair)
 	}
 
 	BeforeEach(func() {
@@ -186,24 +185,24 @@ var _ = Describe("Repair", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		cmds := queue.GetCommands()
+		cmds := queue.GetMoves()
 		Expect(cmds).To(HaveLen(1))
 		// Pre-spin: the command carries a replacement (replace-then-terminate), it is NOT a bare delete.
 		Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
-		Expect(cmds[0].Replacements).To(HaveLen(1))
+		Expect(cmds[0].Launches()).To(HaveLen(1))
 
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).DeletionTimestamp.IsZero()).To(BeTrue())
 		metricLabels := map[string]string{
 			"condition":     "bad_node",
 			"nodepool":      nodePool.Name,
 			"capacity_type": v1.CapacityTypeOnDemand,
-			"image_id":      cmds[0].Candidates[0].NodeClaim.Status.ImageID,
+			"image_id":      cmds[0].Sources()[0].NodeClaim.Status.ImageID,
 		}
 		_, found := FindMetricWithLabelValues("karpenter_nodeclaims_unhealthy_disrupted_total", metricLabels)
 		Expect(found).To(BeFalse())
 
 		ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-		ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+		ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 		ExpectMetricCounterValue(disruption.NodeClaimsUnhealthyDisruptedTotal, 1, metricLabels)
 		ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 		ExpectNotFound(ctx, env.Client, nodeClaim)
@@ -216,10 +215,10 @@ var _ = Describe("Repair", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		cmds := queue.GetCommands()
+		cmds := queue.GetMoves()
 		Expect(cmds).To(HaveLen(1))
 		Expect(cmds[0].Decision()).To(Equal(disruption.DeleteDecision))
-		Expect(cmds[0].Replacements).To(BeEmpty())
+		Expect(cmds[0].Launches()).To(BeEmpty())
 	})
 
 	It("should commit an in-place reboot (no replacement, no termination) for a RebootNode policy", func() {
@@ -237,7 +236,7 @@ var _ = Describe("Repair", func() {
 		Expect(result.RequeueAfter).To(Equal(singleton.RequeueImmediately))
 
 		// Reboot is in-place, so nothing is queued.
-		Expect(queue.GetCommands()).To(BeEmpty())
+		Expect(queue.GetMoves()).To(BeEmpty())
 
 		// The NodeClaim is handed off to the reboot controller
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
@@ -344,7 +343,7 @@ var _ = Describe("Repair", func() {
 			// NodeClaim, so the sweep clearing the finished reboot's DisruptionReason in the same pass can't conflict.
 			result := ExpectSingletonReconciled(ctx, repairController)
 			Expect(result.RequeueAfter).To(Equal(singleton.RequeueImmediately))
-			Expect(queue.GetCommands()).To(BeEmpty())
+			Expect(queue.GetMoves()).To(BeEmpty())
 			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting).Reason).To(Equal(v1.RebootReasonRequested))
 			nodeClaim.StatusConditions().SetFalse(v1.ConditionTypeRebooting, v1.RebootReasonSucceeded, "node rebooted and rejoined the cluster")
@@ -367,7 +366,7 @@ var _ = Describe("Repair", func() {
 
 			// A third occurrence within the window replaces the node instead of rebooting it again.
 			ExpectSingletonReconciled(ctx, repairController)
-			Expect(queue.GetCommands()).To(HaveLen(1))
+			Expect(queue.GetMoves()).To(HaveLen(1))
 			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting).Reason).To(Equal(v1.RebootReasonSucceeded))
 		})
@@ -390,7 +389,7 @@ var _ = Describe("Repair", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		Expect(queue.GetCommands()).To(HaveLen(0))
+		Expect(queue.GetMoves()).To(HaveLen(0))
 	})
 
 	It("should use a matching reason-specific policy instead of the fallback", func() {
@@ -415,7 +414,7 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(11 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		Expect(queue.GetCommands()).To(HaveLen(1))
+		Expect(queue.GetMoves()).To(HaveLen(1))
 	})
 
 	It("should preserve condition age across a reason-only change", func() {
@@ -449,7 +448,7 @@ var _ = Describe("Repair", func() {
 		ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(storedNode))
 
 		ExpectSingletonReconciled(ctx, repairController)
-		Expect(queue.GetCommands()).To(BeEmpty())
+		Expect(queue.GetMoves()).To(BeEmpty())
 
 		storedNode = ExpectExists(ctx, env.Client, node)
 		for i := range storedNode.Status.Conditions {
@@ -461,7 +460,7 @@ var _ = Describe("Repair", func() {
 		ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(storedNode))
 
 		ExpectSingletonReconciled(ctx, repairController)
-		Expect(queue.GetCommands()).To(HaveLen(1))
+		Expect(queue.GetMoves()).To(HaveLen(1))
 	})
 
 	It("should suppress an eligible fallback while a matching reason-specific policy is waiting", func() {
@@ -485,7 +484,7 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(10 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		Expect(queue.GetCommands()).To(HaveLen(0))
+		Expect(queue.GetMoves()).To(HaveLen(0))
 	})
 
 	It("should use the condition fallback for an unknown reason", func() {
@@ -510,7 +509,7 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		Expect(queue.GetCommands()).To(HaveLen(1))
+		Expect(queue.GetMoves()).To(HaveLen(1))
 	})
 
 	// do-not-repair blocks repair; do-not-disrupt does NOT (no behavior change for that annotation).
@@ -521,7 +520,7 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		Expect(queue.GetCommands()).To(HaveLen(0))
+		Expect(queue.GetMoves()).To(HaveLen(0))
 		// The veto is reported on both the Node and the NodeClaim, and again on the next pass, so it stays visible.
 		vetoEvents := lo.Filter(recorder.Events(), func(e karpenterevents.Event, _ int) bool {
 			return e.Reason == karpenterevents.DisruptionBlocked && e.Message == `repair is blocked through the "karpenter.sh/do-not-repair" annotation`
@@ -558,7 +557,7 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		Expect(queue.GetCommands()).To(HaveLen(0))
+		Expect(queue.GetMoves()).To(HaveLen(0))
 		Expect(recorder.DetectedEvent(`repair is blocked through the "karpenter.sh/do-not-repair" annotation`)).To(BeTrue())
 		Expect(recorder.DetectedEvent("repair requires a termination grace period to bypass blocking pods")).To(BeFalse())
 	})
@@ -569,7 +568,7 @@ var _ = Describe("Repair", func() {
 		markUnhealthy(node, "BadNode")
 
 		ExpectSingletonReconciled(ctx, repairController)
-		Expect(queue.GetCommands()).To(HaveLen(0))
+		Expect(queue.GetMoves()).To(HaveLen(0))
 		Expect(recorder.Calls(karpenterevents.DisruptionBlocked)).To(Equal(0))
 	})
 
@@ -581,7 +580,7 @@ var _ = Describe("Repair", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 		// do-not-disrupt does not block repair: a command is still produced.
-		Expect(queue.GetCommands()).To(HaveLen(1))
+		Expect(queue.GetMoves()).To(HaveLen(1))
 	})
 
 	// do-not-repair blocks only on the literal value "true"; any other value does not block repair.
@@ -592,7 +591,7 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		Expect(queue.GetCommands()).To(HaveLen(1))
+		Expect(queue.GetMoves()).To(HaveLen(1))
 	})
 
 	It("should not repair when an Unhealthy disruption budget is zero", func() {
@@ -604,7 +603,7 @@ var _ = Describe("Repair", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		Expect(queue.GetCommands()).To(BeEmpty())
+		Expect(queue.GetMoves()).To(BeEmpty())
 	})
 
 	It("should repair when a disruption budget without reasons is zero", func() {
@@ -616,7 +615,7 @@ var _ = Describe("Repair", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		Expect(queue.GetCommands()).To(HaveLen(1))
+		Expect(queue.GetMoves()).To(HaveLen(1))
 	})
 
 	It("should repair with the full policy decision once a blocking budget lifts", func() {
@@ -630,15 +629,15 @@ var _ = Describe("Repair", func() {
 		markUnhealthy(node, "BadNode")
 		env.Clock.Step(31 * time.Minute)
 		ExpectSingletonReconciled(ctx, repairController)
-		Expect(queue.GetCommands()).To(BeEmpty())
+		Expect(queue.GetMoves()).To(BeEmpty())
 
 		// The second pass reaches the same decision, which must still carry the policy's action and drain bound.
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "100%"}}
 		ExpectApplied(ctx, env.Client, nodePool)
 		ExpectSingletonReconciled(ctx, repairController)
-		cmds := queue.GetCommands()
+		cmds := queue.GetMoves()
 		Expect(cmds).To(HaveLen(1))
-		Expect(*cmds[0].Candidates[0].TerminationGracePeriod).To(Equal(5 * time.Minute))
+		Expect(*cmds[0].Sources()[0].TerminationGracePeriod).To(Equal(5 * time.Minute))
 	})
 
 	It("should stop repairing a NodePool when more than 20% of its nodes are unhealthy", func() {
@@ -656,7 +655,7 @@ var _ = Describe("Repair", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		Expect(queue.GetCommands()).To(BeEmpty())
+		Expect(queue.GetMoves()).To(BeEmpty())
 		blockedEvents := lo.Filter(recorder.Events(), func(event karpenterevents.Event, _ int) bool {
 			return event.Reason == karpenterevents.NodeRepairBlocked
 		})
@@ -679,7 +678,7 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		Expect(queue.GetCommands()).To(HaveLen(1))
+		Expect(queue.GetMoves()).To(HaveLen(1))
 	})
 
 	// Ordering is prioritizable — a higher-priority fault repairs before a lower-priority one in the same pass.
@@ -703,10 +702,10 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		cmds := queue.GetCommands()
+		cmds := queue.GetMoves()
 		Expect(cmds).To(HaveLen(1))
 		// The budget allows one; ordering must pick the high-priority node.
-		Expect(cmds[0].Candidates[0].Node.Name).To(Equal(highNode.Name))
+		Expect(cmds[0].Sources()[0].Node.Name).To(Equal(highNode.Name))
 	})
 
 	// Two nodes that broke at the same moment have equal repair scores, so repair should pick the one whose name sorts
@@ -737,10 +736,10 @@ var _ = Describe("Repair", func() {
 		Expect(repair.ShouldDisrupt(ctx, candidates[1])).To(BeTrue())
 
 		// Pass the other node first, so repair has to compare the two to pick the winner.
-		cmds, err := repair.ComputeCommands(ctx, map[string]int{nodePool.Name: 1}, candidates[1], candidates[0])
+		cmds, err := repair.Generate(ctx, map[string]int{nodePool.Name: 1}, candidates[1], candidates[0])
 		Expect(err).NotTo(HaveOccurred())
 		Expect(cmds).To(HaveLen(1))
-		Expect(cmds[0].Candidates[0].Name()).To(Equal(candidates[0].Name()))
+		Expect(cmds[0].Sources()[0].Name()).To(Equal(candidates[0].Name()))
 	})
 
 	// Repair breaks score ties on disruption cost, and a node's cost depends on how much of its lifetime is left. So
@@ -792,9 +791,9 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		cmds := queue.GetCommands()
+		cmds := queue.GetMoves()
 		Expect(cmds).To(HaveLen(1))
-		Expect(cmds[0].Candidates[0].Node.Name).To(Equal(mediumNode.Name))
+		Expect(cmds[0].Sources()[0].Node.Name).To(Equal(mediumNode.Name))
 	})
 
 	It("should not score a node using a matching policy whose toleration has not elapsed", func() {
@@ -817,9 +816,9 @@ var _ = Describe("Repair", func() {
 		markUnhealthy(mediumNode, "MediumPriority")
 
 		ExpectSingletonReconciled(ctx, repairController)
-		cmds := queue.GetCommands()
+		cmds := queue.GetMoves()
 		Expect(cmds).To(HaveLen(1))
-		Expect(cmds[0].Candidates[0].Node.Name).To(Equal(mediumNode.Name))
+		Expect(cmds[0].Sources()[0].Node.Name).To(Equal(mediumNode.Name))
 	})
 
 	It("should resolve the governing condition using only policies matching its reason", func() {
@@ -841,10 +840,10 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		cmds := queue.GetCommands()
+		cmds := queue.GetMoves()
 		Expect(cmds).To(HaveLen(1))
-		Expect(cmds[0].Candidates[0].TerminationGracePeriod).NotTo(BeNil())
-		Expect(*cmds[0].Candidates[0].TerminationGracePeriod).To(Equal(mediumGracePeriod))
+		Expect(cmds[0].Sources()[0].TerminationGracePeriod).NotTo(BeNil())
+		Expect(*cmds[0].Sources()[0].TerminationGracePeriod).To(Equal(mediumGracePeriod))
 	})
 
 	// A node's score is the argmax of rank+age/τ over ALL its matching conditions, not the score of its
@@ -875,11 +874,11 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(33 * time.Minute)     // now: A.low age=5τ (score 5), A.high age≈0.1τ (score 1.1), B.high age=3τ (score 4)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		cmds := queue.GetCommands()
+		cmds := queue.GetMoves()
 		Expect(cmds).To(HaveLen(1))
 		// argmax(A)=5 (its starving low-priority condition) > score(B)=4; scoring A off its fresh high-priority
 		// condition (1.1) would have picked B.
-		Expect(cmds[0].Candidates[0].Node.Name).To(Equal(aNode.Name))
+		Expect(cmds[0].Sources()[0].Node.Name).To(Equal(aNode.Name))
 	})
 
 	// After any required replacements are ready, the drain deadline is stamped immediately before the delete
@@ -896,13 +895,13 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		cmds := queue.GetCommands()
+		cmds := queue.GetMoves()
 		Expect(cmds).To(HaveLen(1))
 		// Not stamped at command-computation time...
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).Annotations).ToNot(HaveKey(v1.NodeClaimTerminationTimestampAnnotationKey))
 		// ...stamped immediately before the queue requests candidate deletion.
 		ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-		ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+		ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).Annotations).To(
 			HaveKeyWithValue(v1.NodeClaimTerminationTimestampAnnotationKey, env.Clock.Now().Format(time.RFC3339)))
 	})
@@ -918,7 +917,7 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		cmds := queue.GetCommands()
+		cmds := queue.GetMoves()
 		Expect(cmds).To(HaveLen(1))
 		ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 
@@ -929,7 +928,7 @@ var _ = Describe("Repair", func() {
 		})
 		Expect(env.Client.Update(ctx, current)).To(Succeed())
 
-		ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+		ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).Annotations).To(
 			HaveKeyWithValue(v1.NodeClaimTerminationTimestampAnnotationKey, deadline.Format(time.RFC3339)))
 	})
@@ -942,8 +941,7 @@ var _ = Describe("Repair", func() {
 		failingClient := &terminationTimestampPatchErrorClient{Client: env.Client, err: injectedErr, failNext: true}
 		failingQueue := disruption.NewQueue(failingClient, recorder, cluster, env.Clock, prov, nodePoolBackoff)
 		failingRepair := disruption.NewRepair(disruption.MakeConsolidation(env.Clock, cluster, failingClient, prov, cloudProvider, recorder, failingQueue))
-		failingController := disruption.NewController(ctx, env.Clock, failingClient, prov, cloudProvider, recorder, cluster, failingQueue, clusterCost,
-			disruption.WithMethods(failingRepair))
+		failingController := newController(failingClient, prov, failingQueue, false, failingRepair)
 
 		nodeClaim.Finalizers = append(nodeClaim.Finalizers, "karpenter.sh/test-finalizer")
 		initNode(nodeClaim, node)
@@ -951,19 +949,19 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, failingController)
-		cmds := failingQueue.GetCommands()
+		cmds := failingQueue.GetMoves()
 		Expect(cmds).To(HaveLen(1))
 		ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 
-		result := ExpectObjectReconciled(ctx, failingClient, failingQueue, cmds[0].Candidates[0].NodeClaim)
+		result := ExpectObjectReconciled(ctx, failingClient, failingQueue, cmds[0].Sources()[0].NodeClaim)
 		Expect(result.RequeueAfter).To(BeNumerically(">", 0))
 		Expect(failingClient.failNext).To(BeFalse())
-		Expect(cmds[0].Candidates[0].NodeClaim.Annotations).ToNot(HaveKey(v1.NodeClaimTerminationTimestampAnnotationKey))
+		Expect(cmds[0].Sources()[0].NodeClaim.Annotations).ToNot(HaveKey(v1.NodeClaimTerminationTimestampAnnotationKey))
 		current := ExpectExists(ctx, env.Client, nodeClaim)
 		Expect(current.Annotations).ToNot(HaveKey(v1.NodeClaimTerminationTimestampAnnotationKey))
 		Expect(current.DeletionTimestamp.IsZero()).To(BeTrue())
 
-		ExpectObjectReconciled(ctx, failingClient, failingQueue, cmds[0].Candidates[0].NodeClaim)
+		ExpectObjectReconciled(ctx, failingClient, failingQueue, cmds[0].Sources()[0].NodeClaim)
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).Annotations).To(
 			HaveKeyWithValue(v1.NodeClaimTerminationTimestampAnnotationKey, env.Clock.Now().Format(time.RFC3339)))
 	})
@@ -981,10 +979,10 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		cmds := queue.GetCommands()
+		cmds := queue.GetMoves()
 		Expect(cmds).To(HaveLen(1))
 		ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-		ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+		ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 		// min(20m, 5m) -> 5m, stamped immediately before the delete request.
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).Annotations).To(
 			HaveKeyWithValue(v1.NodeClaimTerminationTimestampAnnotationKey, env.Clock.Now().Add(5*time.Minute).Format(time.RFC3339)))
@@ -1004,9 +1002,9 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		cmds := queue.GetCommands()
+		cmds := queue.GetMoves()
 		Expect(cmds).To(HaveLen(1))
-		ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+		ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 		Expect(ExpectExists(ctx, env.Client, nodeClaim).Annotations).To(
 			HaveKeyWithValue(v1.NodeClaimTerminationTimestampAnnotationKey, env.Clock.Now().Add(5*time.Minute).Format(time.RFC3339)))
 		ExpectMetricCounterValue(disruption.NodeClaimsUnhealthyDisruptedTotal, 1, map[string]string{
@@ -1031,10 +1029,10 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		cmds := queue.GetCommands()
+		cmds := queue.GetMoves()
 		Expect(cmds).To(HaveLen(1))
 		// Do NOT make the replacement ready; reconciling the queue must neither terminate nor stamp the original.
-		ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+		ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 		nc := ExpectExists(ctx, env.Client, nodeClaim)
 		Expect(nc.DeletionTimestamp.IsZero()).To(BeTrue())
 		Expect(nc.Annotations).ToNot(HaveKey(v1.NodeClaimTerminationTimestampAnnotationKey))
@@ -1047,7 +1045,7 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		Expect(queue.GetCommands()).To(HaveLen(0))
+		Expect(queue.GetMoves()).To(HaveLen(0))
 		Expect(recorder.DetectedEvent("repair requires a termination grace period to bypass blocking pods")).To(BeTrue())
 	})
 
@@ -1068,12 +1066,11 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		cmds := queue.GetCommands()
+		cmds := queue.GetMoves()
 		Expect(cmds).To(HaveLen(1))
 		Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
-		Expect(cmds[0].Replacements).To(HaveLen(1))
-		Expect(cmds[0].Results.NewNodeClaims).To(HaveLen(1))
-		Expect(lo.Map(cmds[0].Results.NewNodeClaims[0].Pods, func(p *corev1.Pod, _ int) string {
+		Expect(cmds[0].Launches()).To(HaveLen(1))
+		Expect(lo.Map(cmds[0].Launches()[0].Pods, func(p *corev1.Pod, _ int) string {
 			return p.Name
 		})).To(ContainElement(blockingPod.Name))
 	})
@@ -1097,12 +1094,12 @@ var _ = Describe("Repair", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		cmds := queue.GetCommands()
+		cmds := queue.GetMoves()
 		Expect(cmds).To(HaveLen(1))
-		Expect(cmds[0].Candidates[0].NodePool.Name).To(Equal(nodePool.Name))
-		Expect(cmds[0].Replacements).To(HaveLen(1))
-		Expect(cmds[0].Replacements[0].NodePoolName).To(Equal(nodePool.Name))
-		Expect(cmds[0].Replacements[0].IsStaticNodeClaim).To(BeTrue())
+		Expect(cmds[0].Sources()[0].NodePool.Name).To(Equal(nodePool.Name))
+		Expect(cmds[0].Launches()).To(HaveLen(1))
+		Expect(cmds[0].Launches()[0].NodePoolName).To(Equal(nodePool.Name))
+		Expect(cmds[0].Launches()[0].IsStaticNodeClaim).To(BeTrue())
 	})
 
 	It("should honor a static NodePool node limit before reserving replacement capacity", func() {
@@ -1125,7 +1122,7 @@ var _ = Describe("Repair", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		Expect(queue.GetCommands()).To(BeEmpty())
+		Expect(queue.GetMoves()).To(BeEmpty())
 	})
 
 	It("should release a static replacement reservation when command admission loses a race", func() {
@@ -1148,20 +1145,58 @@ var _ = Describe("Repair", func() {
 		candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, repair.ShouldDisrupt, disruption.RepairDisruptionClass, queue)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(candidates).To(HaveLen(1))
-		commands, err := repair.ComputeCommands(ctx, map[string]int{nodePool.Name: 1}, candidates...)
+		commands, err := repair.Generate(ctx, map[string]int{nodePool.Name: 1}, candidates...)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(commands).To(HaveLen(1))
 
 		queue.Lock()
-		queue.ProviderIDToCommand[candidates[0].ProviderID()] = &commands[0]
+		queue.ProviderIDToMove[candidates[0].ProviderID()] = commands[0]
 		queue.Unlock()
-		Expect(queue.StartCommand(ctx, &commands[0])).To(MatchError("candidate is being disrupted"))
+		// The queue no longer refuses the move itself: its sources check, before step 2, finds the node already being
+		// disrupted, stops the move and removes its taint, before anything is reserved.
+		err = startCommand(queue, commands[0])
+		Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckSources), "%v", err)
+		Expect(err).To(MatchError(ContainSubstring("candidate is already being disrupted")))
+		Expect(ExpectExists(ctx, env.Client, nodes[0]).Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
 		queue.Lock()
-		delete(queue.ProviderIDToCommand, candidates[0].ProviderID())
+		delete(queue.ProviderIDToMove, candidates[0].ProviderID())
 		queue.Unlock()
 
 		Expect(cluster.NodePoolState.ReserveNodeCount(nodePool.Name, 6, 1)).To(Equal(int64(1)))
 		cluster.NodePoolState.ReleaseNodeCount(nodePool.Name, 1)
+	})
+
+	It("rechecks the Unhealthy budget before it starts a repair move", func() {
+		nodePool = test.StaticNodePool(v1.NodePool{
+			Spec: v1.NodePoolSpec{
+				Replicas: lo.ToPtr[int64](5),
+				Limits:   v1.Limits{resources.Node: resource.MustParse("6")},
+				Disruption: v1.Disruption{
+					Budgets: []v1.Budget{{Nodes: "100%"}},
+				},
+			},
+		})
+		ExpectApplied(ctx, env.Client, nodePool)
+		nodeClaims, nodes := test.NodeClaimsAndNodes(5, v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: labels()}})
+		for i := range nodes {
+			initNode(nodeClaims[i], nodes[i])
+		}
+		markUnhealthy(nodes[0], "BadNode")
+		env.Clock.Step(31 * time.Minute)
+		candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, repair.ShouldDisrupt, disruption.RepairDisruptionClass, queue)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(candidates).To(HaveLen(1))
+		commands, err := repair.Generate(ctx, map[string]int{nodePool.Name: 1}, candidates...)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(commands).To(HaveLen(1))
+		// The unhealthy (NotReady) node doesn't count against the Unhealthy budget, so the move passes.
+		Expect(commands[0].Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+
+		// The Unhealthy budget drops to zero after the move was planned.
+		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "0", Reasons: []v1.DisruptionReason{v1.DisruptionReasonUnhealthy}}}
+		ExpectApplied(ctx, env.Client, nodePool)
+		err = commands[0].Check(ctx, nil, disruption.StepTaint)
+		Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckBudget), "%v", err)
 	})
 
 	It("should propagate replacement simulation errors", func() {
@@ -1194,7 +1229,7 @@ var _ = Describe("Repair", func() {
 			queue,
 		))
 
-		commands, err := failingRepair.ComputeCommands(ctx, map[string]int{nodePool.Name: 1}, candidates...)
+		commands, err := failingRepair.Generate(ctx, map[string]int{nodePool.Name: 1}, candidates...)
 		Expect(commands).To(BeEmpty())
 		Expect(err).To(MatchError(ContainSubstring(injectedErr.Error())))
 	})
@@ -1210,7 +1245,7 @@ var _ = Describe("Repair", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		Expect(queue.GetCommands()).To(BeEmpty())
+		Expect(queue.GetMoves()).To(BeEmpty())
 		Expect(recorder.DetectedEvent("repair requires a NodePool to construct and budget a safe replacement")).To(BeTrue())
 	})
 
@@ -1221,7 +1256,7 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		Expect(queue.GetCommands()).To(HaveLen(0))
+		Expect(queue.GetMoves()).To(HaveLen(0))
 	})
 
 	// Feature-gate off: repair does nothing even for an unhealthy node past toleration.
@@ -1232,7 +1267,7 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		Expect(queue.GetCommands()).To(HaveLen(0))
+		Expect(queue.GetMoves()).To(HaveLen(0))
 	})
 
 	It("should not repair when --legacy-node-repair is set", func() {
@@ -1242,7 +1277,7 @@ var _ = Describe("Repair", func() {
 		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		Expect(queue.GetCommands()).To(HaveLen(0))
+		Expect(queue.GetMoves()).To(HaveLen(0))
 	})
 
 	Context("uninitialized nodes", func() {
@@ -1263,11 +1298,11 @@ var _ = Describe("Repair", func() {
 			env.Clock.Step(31 * time.Minute)
 
 			ExpectSingletonReconciled(ctx, repairController)
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			Expect(cmds[0].Decision()).To(Equal(disruption.DeleteDecision))
 
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 			ExpectNotFound(ctx, env.Client, nodeClaim)
 			ExpectMetricCounterValue(disruption.NodeClaimsUnhealthyDisruptedTotal, 1, map[string]string{
@@ -1286,7 +1321,7 @@ var _ = Describe("Repair", func() {
 			env.Clock.Step(31 * time.Minute)
 
 			ExpectSingletonReconciled(ctx, repairController)
-			Expect(queue.GetCommands()).To(BeEmpty())
+			Expect(queue.GetMoves()).To(BeEmpty())
 			Expect(recorder.DetectedEvent("Node isn't initialized nor registered")).To(BeTrue())
 		})
 
@@ -1296,7 +1331,7 @@ var _ = Describe("Repair", func() {
 			env.Clock.Step(29 * time.Minute)
 
 			ExpectSingletonReconciled(ctx, repairController)
-			Expect(queue.GetCommands()).To(BeEmpty())
+			Expect(queue.GetMoves()).To(BeEmpty())
 		})
 
 		It("should repair without disruption budget", func() {
@@ -1307,7 +1342,7 @@ var _ = Describe("Repair", func() {
 			env.Clock.Step(31 * time.Minute)
 
 			ExpectSingletonReconciled(ctx, repairController)
-			Expect(queue.GetCommands()).To(HaveLen(1))
+			Expect(queue.GetMoves()).To(HaveLen(1))
 		})
 
 		It("should not consume disruption budget for initialized nodes", func() {
@@ -1317,7 +1352,7 @@ var _ = Describe("Repair", func() {
 			markUnhealthy(node, "BadNode")
 			env.Clock.Step(31 * time.Minute)
 			ExpectSingletonReconciled(ctx, repairController)
-			Expect(queue.GetCommands()).To(HaveLen(1))
+			Expect(queue.GetMoves()).To(HaveLen(1))
 
 			// Five healthy nodes keep the second repair under the 20% circuit breaker.
 			nodeClaims, nodes := test.NodeClaimsAndNodes(5, v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: labels()}})
@@ -1327,7 +1362,7 @@ var _ = Describe("Repair", func() {
 			markUnhealthy(nodes[0], "BadNode")
 			env.Clock.Step(31 * time.Minute)
 			ExpectSingletonReconciled(ctx, repairController)
-			Expect(queue.GetCommands()).To(HaveLen(2))
+			Expect(queue.GetMoves()).To(HaveLen(2))
 		})
 
 		It("should measure the toleration from when the last reboot finished", func() {
@@ -1341,11 +1376,11 @@ var _ = Describe("Repair", func() {
 
 			env.Clock.Step(29 * time.Minute)
 			ExpectSingletonReconciled(ctx, repairController)
-			Expect(queue.GetCommands()).To(BeEmpty())
+			Expect(queue.GetMoves()).To(BeEmpty())
 
 			env.Clock.Step(2 * time.Minute)
 			ExpectSingletonReconciled(ctx, repairController)
-			Expect(queue.GetCommands()).To(HaveLen(1))
+			Expect(queue.GetMoves()).To(HaveLen(1))
 		})
 
 		It("should not repair a rebooting node", func() {
@@ -1358,7 +1393,7 @@ var _ = Describe("Repair", func() {
 			env.Clock.Step(31 * time.Minute)
 
 			ExpectSingletonReconciled(ctx, repairController)
-			Expect(queue.GetCommands()).To(BeEmpty())
+			Expect(queue.GetMoves()).To(BeEmpty())
 		})
 
 		It("should repair a node nominated for pending pods", func() {
@@ -1368,7 +1403,7 @@ var _ = Describe("Repair", func() {
 			cluster.NominateNodeForPod(ctx, node.Spec.ProviderID)
 
 			ExpectSingletonReconciled(ctx, repairController)
-			Expect(queue.GetCommands()).To(HaveLen(1))
+			Expect(queue.GetMoves()).To(HaveLen(1))
 		})
 
 		It("should not repair a node carrying the do-not-repair annotation", func() {
@@ -1378,7 +1413,7 @@ var _ = Describe("Repair", func() {
 			env.Clock.Step(31 * time.Minute)
 
 			ExpectSingletonReconciled(ctx, repairController)
-			Expect(queue.GetCommands()).To(BeEmpty())
+			Expect(queue.GetMoves()).To(BeEmpty())
 		})
 
 		It("should stop repairing a NodePool when more than 20% of its nodes are unhealthy", func() {
@@ -1391,7 +1426,7 @@ var _ = Describe("Repair", func() {
 			env.Clock.Step(31 * time.Minute)
 
 			ExpectSingletonReconciled(ctx, repairController)
-			Expect(queue.GetCommands()).To(BeEmpty())
+			Expect(queue.GetMoves()).To(BeEmpty())
 		})
 	})
 })

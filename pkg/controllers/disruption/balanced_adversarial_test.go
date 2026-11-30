@@ -55,7 +55,7 @@ var _ = Describe("Adversarial", func() {
 			makeCandidate("node-good-2", np, normalIT, []*corev1.Pod{pod}),
 		}
 
-		totals := computeNodePoolTotals(context.Background(), candidates, candidateNodes(candidates), nil)
+		totals := poolTotals(context.Background(), candidates, candidateNodes(candidates), nil, nil)
 		poolTotals := totals[np.Name]
 
 		// NaN should not propagate into totals.
@@ -96,12 +96,12 @@ var _ = Describe("Adversarial", func() {
 		}
 
 		allCandidates := append(poolACandidates, poolBCandidates...)
-		nodePoolTotals := computeNodePoolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil)
+		nodePoolTotals := poolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil, nil)
 
 		// Command deletes the heavy node from pool A and one node from pool B.
-		cmd := Command{
+		cmd := testMove{
 			Candidates: []*Candidate{poolACandidates[0], poolBCandidates[0]},
-		}
+		}.build()
 
 		_, perPool := EvaluateBalancedMove(ctx, cmd, nodePoolTotals)
 
@@ -127,7 +127,7 @@ var _ = Describe("Adversarial", func() {
 		}
 
 		// sumCandidatePrices sums Price across all candidates; nil instanceType means Price=0
-		totalCost := sumCandidatePrices(candidates)
+		totalCost := SumPrice(candidates)
 		Expect(totalCost).To(BeNumerically("~", 9.68, 0.01))
 	})
 
@@ -165,7 +165,7 @@ var _ = Describe("Adversarial", func() {
 
 		// Source pricing should use $1.00 -- the node's actual cost, not the cost of
 		// a hypothetical new launch.
-		sourcePrice := sumCandidatePrices([]*Candidate{candidate})
+		sourcePrice := SumPrice([]*Candidate{candidate})
 		expectedPrice := 1.00
 
 		Expect(sourcePrice).To(Equal(expectedPrice),
@@ -182,12 +182,12 @@ var _ = Describe("Adversarial", func() {
 		// Pool has exactly 1 node
 		candidate := makeCandidate("only-node", np, it, []*corev1.Pod{pod})
 		allCandidates := []*Candidate{candidate}
-		nodePoolTotals := computeNodePoolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil)
+		nodePoolTotals := poolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil, nil)
 
 		// DELETE the only node
-		cmd := Command{
+		cmd := testMove{
 			Candidates: []*Candidate{candidate},
-		}
+		}.build()
 
 		allApproved, perPool := EvaluateBalancedMove(ctx, cmd, nodePoolTotals)
 		result := perPool["pool-single"]

@@ -103,7 +103,17 @@ type Cluster struct {
 	// into the pending set. Any replacement must fit both real and virtual pods.
 	bufferPodCountsMu sync.RWMutex
 	bufferPodCounts   map[string]int
+
+	// version counts the changes to cluster state (changed). NodePoolState counts its changes in it too.
+	version *atomic.Uint64
 }
+
+// Version is a counter that every change to cluster state increments: nodes, NodeClaims, pods, nominations, marks for
+// deletion, buffer pod counts and NodePool node counts. Two readings with the same version saw the same state.
+func (c *Cluster) Version() uint64 { return c.version.Load() }
+
+// changed records a change to cluster state.
+func (c *Cluster) changed() { c.version.Add(1) }
 
 type ClusterOptions struct {
 	repairPolicyMatcher *health.RepairPolicyMatcher
@@ -119,7 +129,11 @@ func WithRepairPolicyMatcher(matcher *health.RepairPolicyMatcher) option.Functio
 
 func NewCluster(clk clock.Clock, client client.Client, cloudProvider cloudprovider.CloudProvider, opts ...option.Function[ClusterOptions]) *Cluster {
 	o := option.Resolve(opts...)
+	version := &atomic.Uint64{}
+	nodePoolState := NewNodePoolState()
+	nodePoolState.version = version
 	return &Cluster{
+		version:                   version,
 		repairPolicyMatcher:       o.repairPolicyMatcher,
 		clock:                     clk,
 		kubeClient:                client,
@@ -131,7 +145,7 @@ func NewCluster(clk clock.Clock, client client.Client, cloudProvider cloudprovid
 		nodeClaimNameToProviderID: map[string]string{},
 		nodePoolResources:         map[string]corev1.ResourceList{},
 
-		NodePoolState: NewNodePoolState(),
+		NodePoolState: nodePoolState,
 
 		bufferPodCounts: map[string]int{},
 
@@ -311,6 +325,7 @@ func (c *Cluster) IsNodeNominated(providerID string) bool {
 func (c *Cluster) NominateNodeForPod(ctx context.Context, providerID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer c.changed()
 
 	if n, ok := c.nodes[providerID]; ok {
 		n.Nominate(ctx, c.clock) // extends nomination window if already nominated
@@ -328,6 +343,7 @@ func (c *Cluster) NominateNodeForPod(ctx context.Context, providerID string) {
 func (c *Cluster) UpdateBufferPodCounts(counts map[string]int) {
 	c.bufferPodCountsMu.Lock()
 	defer c.bufferPodCountsMu.Unlock()
+	defer c.changed()
 	c.bufferPodCounts = counts
 }
 
@@ -348,6 +364,7 @@ func (c *Cluster) BufferPodCount(providerID string) int {
 func (c *Cluster) UnmarkForDeletion(providerIDs ...string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer c.changed()
 
 	for _, id := range providerIDs {
 		if n, ok := c.nodes[id]; ok {
@@ -365,6 +382,7 @@ func (c *Cluster) UnmarkForDeletion(providerIDs ...string) {
 func (c *Cluster) MarkForDeletion(providerIDs ...string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer c.changed()
 
 	for _, id := range providerIDs {
 		if n, ok := c.nodes[id]; ok {
@@ -381,6 +399,7 @@ func (c *Cluster) MarkForDeletion(providerIDs ...string) {
 func (c *Cluster) UpdateNodeClaim(nodeClaim *v1.NodeClaim) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer c.changed()
 
 	// If the nodeclaim has a providerID, create a StateNode for it, and populate the data.
 	// We only need to do this for a nodeclaim with a providerID as nodeclaims without provider IDs haven't
@@ -406,6 +425,7 @@ func (c *Cluster) UpdateNodeClaim(nodeClaim *v1.NodeClaim) {
 func (c *Cluster) DeleteNodeClaim(name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer c.changed()
 
 	c.cleanupNodeClaim(name)
 	ClusterStateNodesCount.Set(float64(len(c.nodes)), nil)
@@ -414,6 +434,7 @@ func (c *Cluster) DeleteNodeClaim(name string) {
 func (c *Cluster) UpdateNode(ctx context.Context, node *corev1.Node) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer c.changed()
 
 	managed := node.Labels[v1.NodePoolLabelKey] != ""
 	initialized := node.Labels[v1.NodeInitializedLabelKey] != ""
@@ -442,6 +463,7 @@ func (c *Cluster) UpdateNode(ctx context.Context, node *corev1.Node) error {
 func (c *Cluster) DeleteNode(name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer c.changed()
 	c.cleanupNode(name)
 	ClusterStateNodesCount.Set(float64(len(c.nodes)), nil)
 }
@@ -449,6 +471,7 @@ func (c *Cluster) DeleteNode(name string) {
 func (c *Cluster) UpdatePod(ctx context.Context, pod *corev1.Pod) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer c.changed()
 
 	var err error
 	if podutils.IsTerminal(pod) {
@@ -612,6 +635,7 @@ func (c *Cluster) PodSchedulingSuccessTimeRegistrationHealthyCheck(podKey types.
 func (c *Cluster) DeletePod(podKey types.NamespacedName) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer c.changed()
 
 	c.antiAffinityPods.Delete(podKey)
 	c.updateNodeUsageFromPodCompletion(podKey)
@@ -671,6 +695,7 @@ func (c *Cluster) Reset() {
 	defer c.unsyncedTimeMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer c.changed()
 	c.clusterState = time.Time{}
 	c.unsyncedStartTime = time.Time{}
 	c.lastUnsyncedLogTime = time.Time{}

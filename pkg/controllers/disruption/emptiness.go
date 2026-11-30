@@ -19,49 +19,67 @@ package disruption
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/awslabs/operatorpkg/option"
-	"sigs.k8s.io/controller-runtime/pkg/log"
+	"github.com/samber/lo"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
+	"sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
+	"sigs.k8s.io/karpenter/pkg/events"
 )
 
 // Emptiness is a subreconciler that deletes empty candidates.
 type Emptiness struct {
 	consolidation
-	validator Validator
+	delay time.Duration
 }
 
 func NewEmptiness(c consolidation, opts ...option.Function[MethodOptions]) *Emptiness {
-	o := option.Resolve(append([]option.Function[MethodOptions]{WithValidator(NewEmptinessValidator(c))}, opts...)...)
-	return &Emptiness{consolidation: c, validator: o.validator}
+	return &Emptiness{consolidation: c, delay: moveDelay(opts...)}
 }
 
-// ShouldDisrupt is a predicate used to filter candidates
-func (e *Emptiness) ShouldDisrupt(_ context.Context, c *Candidate) bool {
+// newMove builds the move that deletes one empty node. It is rechecked for its source and budget. Its pods have no
+// eviction cost, so it is not simulated.
+func (e *Emptiness) newMove(c *Candidate) *Move {
+	return NewMove(e, []Check{e.Sources(e.recheckFilter), e.Budget()}, []*Candidate{c}, nil, scheduling.Results{})
+}
+
+// ShouldDisrupt is a predicate used to filter candidates. It publishes an Unconsolidatable event for a node it rejects.
+func (e *Emptiness) ShouldDisrupt(ctx context.Context, c *Candidate) bool {
+	return e.shouldDisrupt(ctx, c, e.recorder)
+}
+
+// recheckFilter is ShouldDisrupt without events, for the moves' sources check.
+func (e *Emptiness) recheckFilter(ctx context.Context, c *Candidate) bool {
+	return e.shouldDisrupt(ctx, c, discardEvents{})
+}
+
+func (e *Emptiness) shouldDisrupt(_ context.Context, c *Candidate, recorder events.Recorder) bool {
 	if c.OwnedByStaticNodePool() {
 		return false
 	}
 	// If consolidation is disabled, don't do anything. This emptiness should run for both WhenEmpty and WhenEmptyOrUnderutilized
 	if c.NodePool.Spec.Disruption.ConsolidateAfter.Duration == nil {
-		e.recorder.Publish(disruptionevents.Unconsolidatable(c.Node, c.NodeClaim, fmt.Sprintf("NodePool %q has consolidation disabled", c.NodePool.Name))...)
+		recorder.Publish(disruptionevents.Unconsolidatable(c.Node, c.NodeClaim, fmt.Sprintf("NodePool %q has consolidation disabled", c.NodePool.Name))...)
 		return false
 	}
 	// A node hosting virtual buffer pods is not empty — the provisioner placed
 	// buffer capacity here intentionally. Deleting it would trigger immediate
 	// re-provisioning (pointless churn).
 	if e.cluster.HasBufferPods(c.ProviderID()) {
-		e.recorder.Publish(disruptionevents.Unconsolidatable(c.Node, c.NodeClaim, fmt.Sprintf("Node %q has buffer pods", c.Node.Name))...)
+		recorder.Publish(disruptionevents.Unconsolidatable(c.Node, c.NodeClaim, fmt.Sprintf("Node %q has buffer pods", c.Node.Name))...)
 		return false
 	}
 	return c.IsEmpty() && c.NodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable).IsTrue()
 }
 
-// ComputeCommand generates a disruption command given candidates
-func (e *Emptiness) ComputeCommands(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]Command, error) {
+// Generate returns one move per empty candidate, as many as the Empty budgets allow. Each node is checked and deleted
+// on its own, so one that changes during the wait drops out alone.
+func (e *Emptiness) Generate(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]*Move, error) {
 	if e.IsConsolidated() {
-		return []Command{}, nil
+		return nil, nil
 	}
 	candidates = e.sortCandidates(ctx, candidates)
 
@@ -89,22 +107,9 @@ func (e *Emptiness) ComputeCommands(ctx context.Context, disruptionBudgetMapping
 		if !constrainedByBudgets {
 			e.markConsolidated()
 		}
-		return []Command{}, nil
+		return nil, nil
 	}
-
-	cmd := Command{
-		Candidates:          empty,
-		PoolDisruptionCosts: computePoolDisruptionCosts(empty),
-	}
-	validCmd, err := e.validator.Validate(ctx, cmd, commandValidationDelay)
-	if err != nil {
-		if IsValidationError(err) {
-			log.FromContext(ctx).V(1).WithValues(cmd.LogValues()...).Info("abandoning empty node consolidation attempt due to pod churn, command is no longer valid")
-			return []Command{}, nil
-		}
-		return []Command{}, err
-	}
-	return []Command{validCmd}, nil
+	return lo.Map(empty, func(c *Candidate, _ int) *Move { return e.newMove(c) }), nil
 }
 
 func (e *Emptiness) Reason() v1.DisruptionReason {
@@ -118,3 +123,7 @@ func (e *Emptiness) Class() string {
 func (e *Emptiness) ConsolidationType() string {
 	return EmptyConsolidationType.Name
 }
+
+func (e *Emptiness) Priority() Priority { return PriorityCost }
+
+func (e *Emptiness) Delay() time.Duration { return e.delay }

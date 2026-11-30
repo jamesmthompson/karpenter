@@ -1,0 +1,366 @@
+/*
+Copyright The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package disruption
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/samber/lo"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+)
+
+// Executor carries out moves (stages 3 and 4): it scores and orders a plan's moves, tries them in that order, and
+// defers a move that shares a node or pod with a move that started. Before each of a move's steps it evaluates the
+// move's predicate, and stops the move if the predicate is false.
+//
+// Moves run in parallel unless they share a node or pod, both recheck the same NodePool's limits, or a NodePool's
+// disruption budget is used up. A NodePool's budget is a count, not a lock: the executor admits as many moves that
+// remove nodes from a NodePool at once as its remaining budget allows, so every empty node's move can run together.
+//
+// One Executor is shared by the disruption controller and the provisioner. It tracks the moves that are executing, and
+// a move waits until it can be admitted alongside them. That is how plans from different copies are merged: by taking
+// their union at stage 4. Once a move's first two steps are done, its effect is visible in cluster state (sources
+// marked deleting, nodes nominated), so later moves' predicates see it and the executor stops counting it.
+//
+// A move's footprint lists only the destinations known when it was planned, but its destinations check may place its
+// pods on any node. So those checks run one at a time before step 1, and the nodes a passing check placed pods on are
+// claimed into the move's footprint before the next one runs (check).
+type Executor struct {
+	checks Checks
+
+	mu       sync.Mutex
+	cond     *sync.Cond
+	inflight map[uuid.UUID]*Move
+	// checkMu serializes the step-1 checks that claim destinations, and the claiming.
+	checkMu sync.Mutex
+}
+
+// NewExecutor returns an executor whose rounds take their snapshots with checks.
+func NewExecutor(checks Checks) *Executor {
+	e := &Executor{checks: checks, inflight: map[uuid.UUID]*Move{}}
+	e.cond = sync.NewCond(&e.mu)
+	return e
+}
+
+// Outcome reports what happened to each move of a plan.
+type Outcome struct {
+	// Started moves passed their predicates and completed steps 1 and 2. Step 3 runs asynchronously in the queue.
+	Started []*Move
+	// Stopped moves failed a predicate. Their earlier writes, if any, were cleaned up.
+	Stopped map[*Move]error
+	// Deferred moves shared a node or pod with a move that started or failed earlier in the pass. They were planned
+	// against a cluster that move changes, so they are left for the next pass.
+	Deferred []*Move
+	// Failed moves hit an error other than a predicate. They may have written something.
+	Failed map[*Move]error
+}
+
+// merge returns the outcomes of both plans.
+func (o Outcome) merge(other Outcome) Outcome {
+	out := Outcome{Started: append(append([]*Move(nil), o.Started...), other.Started...),
+		Deferred: append(append([]*Move(nil), o.Deferred...), other.Deferred...),
+		Stopped:  lo.Assign(o.Stopped, other.Stopped), Failed: lo.Assign(o.Failed, other.Failed)}
+	return out
+}
+
+func (o Outcome) String() string {
+	return fmt.Sprintf("started=%d stopped=%d deferred=%d failed=%d", len(o.Started), len(o.Stopped), len(o.Deferred), len(o.Failed))
+}
+
+// Execute is one execution round: stage 3 and 4 for one plan. It scores the moves with the cost bit against the
+// round's snapshot, puts the plan in ExecutionOrder, and walks that order:
+//
+//   - A move with no delay runs as soon as the moves ranked above it that it can't run alongside have finished.
+//   - A move with a delay waits once, for the plan's longest delay, before its first check. A higher-ranked move that
+//     is still waiting holds back every lower-ranked move that conflicts with it until its outcome is known.
+//   - A move that shares a node or pod with a higher-ranked move that started, or that failed (it may have written
+//     something), is deferred. A move that shares a node or pod only with moves their predicates stopped is still
+//     tried: it is the stopped move's fallback.
+//
+// earlier are the outcomes of plans executed earlier; their started and failed moves count as higher-ranked moves of
+// this plan. Moves that share no node, pod or rechecked limits run in parallel, as far as their NodePools' disruption
+// budgets allow (admit).
+func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...Outcome) Outcome {
+	round := &Round{checks: e.checks, executing: e.executingNodes, rank: map[*Move]int{}, awaiting: map[*Move]bool{}}
+	if lo.SomeBy(moves, scored) {
+		if totals, err := round.Snapshot().Totals(ctx); err == nil {
+			score(moves, totals)
+		}
+	}
+	ordered := ExecutionOrder(moves)
+	// Budget goes to moves in rank order: a move that will ask for budget awaits admission until it is admitted or
+	// gives up, and lower-ranked moves leave room for it (admit).
+	e.mu.Lock()
+	for i, m := range ordered {
+		round.rank[m] = i
+		if rechecked(m) && len(budgetNeed(m.Sources())) > 0 {
+			round.awaiting[m] = true
+		}
+	}
+	e.mu.Unlock()
+	var before []*Move
+	for _, o := range earlier {
+		before = append(before, o.Started...)
+		before = append(before, lo.Keys(o.Failed)...)
+	}
+	// Which higher-ranked moves each move waits for, and which of those it conflicts with, from the footprints as
+	// planned. They are computed before anything runs, because running a move adds the destinations it claims to its
+	// footprint.
+	waitFor, conflictsWith := make([][]int, len(ordered)), make([][]int, len(ordered))
+	blocked := make([]bool, len(ordered))
+	footprints := lo.Map(ordered, func(m *Move, _ int) Footprint { return m.Footprint() })
+	beforeFootprints := lo.Map(before, func(m *Move, _ int) Footprint { return m.Footprint() })
+	for i, f := range footprints {
+		blocked[i] = lo.SomeBy(beforeFootprints, func(b Footprint) bool { return b.SharesNodesOrPods(f) })
+		for j, prev := range footprints[:i] {
+			if prev.Overlaps(f) {
+				waitFor[i] = append(waitFor[i], j)
+			}
+			if prev.SharesNodesOrPods(f) {
+				conflictsWith[i] = append(conflictsWith[i], j)
+			}
+		}
+	}
+	waited := e.wait(ctx, round, lo.Max(lo.Map(ordered, func(m *Move, _ int) time.Duration { return m.Delay() })))
+
+	errs, deferred := make([]error, len(ordered)), make([]bool, len(ordered))
+	done := lo.Times(len(ordered), func(int) chan struct{} { return make(chan struct{}) })
+	var wg sync.WaitGroup
+	for i, m := range ordered {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(done[i])
+			defer e.stopAwaiting(round, m)
+			for _, j := range waitFor[i] {
+				<-done[j]
+			}
+			// A higher-ranked conflicting move that wasn't deferred and wasn't stopped by its predicate started or
+			// failed.
+			if blocked[i] || lo.SomeBy(conflictsWith[i], func(j int) bool { return !deferred[j] && !IsPredicateError(errs[j]) }) {
+				deferred[i] = true
+				return
+			}
+			if m.Delay() > 0 {
+				<-waited
+				if err := ctx.Err(); err != nil {
+					errs[i] = fmt.Errorf("interrupted while waiting, %w", err)
+					return
+				}
+				// A waiting move's creation time is when the wait ends.
+				m.CreatedAt = e.checks.clock.Now()
+			}
+			errs[i] = e.run(ctx, round, m)
+		}()
+	}
+	wg.Wait()
+
+	out := Outcome{Stopped: map[*Move]error{}, Failed: map[*Move]error{}}
+	for i, m := range ordered {
+		switch {
+		case deferred[i]:
+			out.Deferred = append(out.Deferred, m)
+			log.FromContext(ctx).V(1).Info("deferring move to the next pass, it conflicts with a move that started", "move", m.String())
+		case errs[i] == nil:
+			out.Started = append(out.Started, m)
+		case IsPredicateError(errs[i]):
+			out.Stopped[m] = errs[i]
+			log.FromContext(ctx).Info("planner move stopped, its predicate is false", "move", m.String(), "kind", m.Kind(),
+				"check", PredicateCheck(errs[i]), "reason", errs[i].Error())
+			e.reportStopped(m, errs[i])
+		default:
+			out.Failed[m] = errs[i]
+		}
+	}
+	return out
+}
+
+// wait returns a channel that is closed once d has passed, or the context ends. The wait ends the round's snapshot,
+// so the waiting moves' first checks read the cluster as it is after the wait. A plan whose moves don't wait starts no
+// timer.
+func (e *Executor) wait(ctx context.Context, round *Round, d time.Duration) <-chan struct{} {
+	out := make(chan struct{})
+	if d <= 0 {
+		close(out)
+		return out
+	}
+	timer := e.checks.clock.After(d)
+	go func() {
+		defer close(out)
+		select {
+		case <-ctx.Done():
+		case <-timer:
+		}
+		round.expire()
+	}()
+	return out
+}
+
+// run executes one move's steps 1 and 2 (and hands step 3 to the queue).
+func (e *Executor) run(ctx context.Context, round *Round, m *Move) error {
+	// A move that is not rechecked acts on its simulation at once, as today's provisioning does: it waits for nothing.
+	if !rechecked(m) {
+		return e.queue().Start(ctx, m, round)
+	}
+	if err := e.admit(ctx, round, m); err != nil {
+		return err
+	}
+	defer e.release(m)
+	// Step 1 of a move: nothing has been written yet, so a failing predicate needs no cleanup.
+	if err := e.check(ctx, round, m); err != nil {
+		return err
+	}
+	// The queue executes the move's actions, and evaluates the predicate before its two later steps.
+	return e.queue().Start(ctx, m, round)
+}
+
+func (e *Executor) queue() *Queue { return e.checks.queue }
+
+// reportStopped reports a consolidation or joint move that its predicate stopped before step 3 as today's
+// validation failures are: it is counted in FailedValidationsTotal, and its sources get ConsolidationRejected events
+// naming the failing check.
+func (e *Executor) reportStopped(m *Move, err error) {
+	if (m.Kind() != ConsolidationMove && m.Kind() != JointMove) || predicateStep(err) == StepDelete {
+		return
+	}
+	FailedValidationsTotal.Inc(map[string]string{ConsolidationTypeLabel: m.ConsolidationType()})
+	m.EmitRejectedEvents(e.queue().recorder, PredicateCheck(err))
+}
+
+// check evaluates the move's predicate before step 1. A move whose destinations check claims nodes is checked one at a
+// time with the other moves that claim: its check places the move's pods, refuses nodes other executing moves use,
+// and claims the nodes it used into the move's footprint before the next claiming check runs. Without that, two moves
+// checked together could both count the same free capacity on a node neither footprint lists. Moves that claim nothing
+// (emptiness, drift, repair) are checked in parallel.
+func (e *Executor) check(ctx context.Context, round *Round, m *Move) error {
+	if !runsBefore(m.Predicate, StepTaint) {
+		return nil
+	}
+	if claims(m.Predicate) {
+		e.checkMu.Lock()
+		defer e.checkMu.Unlock()
+	}
+	return m.Check(ctx, round.Snapshot(), StepTaint)
+}
+
+// executingNodes returns the existing nodes the moves executing now, other than self, use.
+func (e *Executor) executingNodes(self uuid.UUID) sets.Set[string] {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := sets.New[string]()
+	for id, other := range e.inflight {
+		if id != self {
+			out = out.Union(other.Footprint().Nodes())
+		}
+	}
+	return out
+}
+
+// rechecked reports whether a move has a check before step 1 or 2.
+func rechecked(m *Move) bool {
+	return runsBefore(m.Predicate, StepTaint) || runsBefore(m.Predicate, StepLaunch)
+}
+
+// stopAwaiting records that m no longer awaits admission: it was admitted, deferred or gave up.
+func (e *Executor) stopAwaiting(round *Round, m *Move) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if round.awaiting[m] {
+		delete(round.awaiting, m)
+		e.cond.Broadcast()
+	}
+}
+
+// admit blocks until m can run alongside the moves executing now, then records it as executing. It can run when no
+// executing move shares a node or pod with it or rechecks the same NodePool's limits, and every NodePool it removes
+// nodes from has budget left for it after the shares of the executing moves and of the higher-ranked moves of the
+// round still awaiting admission. So budget goes to moves in rank order, and moves that fit run together. Shares of
+// every reason count against a NodePool's budget, as a node marked for deletion counts against every reason's
+// budget. A NodePool's budget left is read from the round's snapshot, which counts the nodes already marked deleting.
+// If a NodePool's budget is used up and no executing or higher-ranked awaiting move holds any of it, m runs anyway,
+// and its budget check stops it. The budgets are read before the executor's lock is taken, since reading them can call
+// the API server.
+func (e *Executor) admit(ctx context.Context, round *Round, m *Move) error {
+	need := budgetNeed(m.Sources())
+	for {
+		var budgets map[string]int
+		if len(need) > 0 {
+			b, err := round.Snapshot().Budgets(ctx, m.Reason())
+			if err != nil {
+				return err
+			}
+			budgets = b
+		}
+		e.mu.Lock()
+		held := e.budgetHeld(round, m)
+		blocked := e.overlapsInflight(m) || lo.SomeBy(lo.Entries(need), func(n lo.Entry[string, int]) bool {
+			return held[n.Key] > 0 && budgets[n.Key]-held[n.Key] < n.Value
+		})
+		if !blocked {
+			e.inflight[m.ID] = m
+			if round.awaiting[m] {
+				delete(round.awaiting, m)
+				e.cond.Broadcast()
+			}
+			e.mu.Unlock()
+			return nil
+		}
+		e.cond.Wait()
+		e.mu.Unlock()
+	}
+}
+
+// budgetHeld is how many disruptions the executing moves, and the moves of the round ranked above m that still await
+// admission, take from each NodePool's budget.
+func (e *Executor) budgetHeld(round *Round, m *Move) map[string]int {
+	held := map[string]int{}
+	add := func(other *Move) {
+		for pool, n := range budgetNeed(other.Sources()) {
+			held[pool] += n
+		}
+	}
+	for _, other := range e.inflight {
+		add(other)
+	}
+	for other := range round.awaiting {
+		if round.rank[other] < round.rank[m] {
+			add(other)
+		}
+	}
+	return held
+}
+
+func (e *Executor) release(m *Move) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.inflight, m.ID)
+	e.cond.Broadcast()
+}
+
+func (e *Executor) overlapsInflight(m *Move) bool {
+	for id, other := range e.inflight {
+		if id != m.ID && other.Footprint().Overlaps(m.Footprint()) {
+			return true
+		}
+	}
+	return false
+}

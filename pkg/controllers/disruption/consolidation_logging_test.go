@@ -17,8 +17,6 @@ limitations under the License.
 package disruption
 
 import (
-	"errors"
-
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
@@ -40,63 +38,6 @@ const (
 	floatComparisonDelta = 0.001
 )
 
-var _ = Describe("getValidationFailureReason", func() {
-	It("maps validation errors to metric reasons", func() {
-		tests := []struct {
-			name     string
-			err      error
-			expected string
-		}{
-			{
-				name:     "nil error",
-				err:      nil,
-				expected: "unknown",
-			},
-			{
-				name:     "non-validation error",
-				err:      errors.New("some other error"),
-				expected: "unknown",
-			},
-			{
-				name:     "budget error - nominated",
-				err:      NewBudgetValidationError(errors.New("a candidate was nominated during validation")),
-				expected: "budget",
-			},
-			{
-				name:     "budget error - budget",
-				err:      NewBudgetValidationError(errors.New("can no longer be disrupted without violating budgets")),
-				expected: "budget",
-			},
-			{
-				name:     "scheduling error",
-				err:      NewSchedulingValidationError(errors.New("scheduling simulation produced new results")),
-				expected: "scheduling",
-			},
-			{
-				name:     "churn error - no longer valid",
-				err:      NewChurnValidationError(errors.New("candidates are no longer valid")),
-				expected: "churn",
-			},
-			{
-				name:     "churn error - churn",
-				err:      NewChurnValidationError(errors.New("pod churn detected")),
-				expected: "churn",
-			},
-			{
-				name:     "generic validation error",
-				err:      NewValidationError(errors.New("something unexpected")),
-				expected: "unknown",
-			},
-		}
-
-		for _, tt := range tests {
-			By(tt.name)
-			result := getValidationFailureReason(tt.err)
-			Expect(result).To(Equal(tt.expected), tt.name)
-		}
-	})
-})
-
 var _ = Describe("Command.EstimatedSavings", func() {
 	It("sums the cost of multiple replacement NodeClaims", func() {
 		// This test verifies that EstimatedSavings correctly sums costs from multiple
@@ -113,7 +54,7 @@ var _ = Describe("Command.EstimatedSavings", func() {
 		}
 		candidate1.Price = 0.50
 
-		cmd := Command{
+		cmd := testMove{
 			Candidates:   []*Candidate{candidate1},
 			Replacements: []*Replacement{{}, {}}, // 2 replacements
 			Results: scheduling.Results{
@@ -144,10 +85,10 @@ var _ = Describe("Command.EstimatedSavings", func() {
 					},
 				},
 			},
-		}
+		}.build()
 
 		// Expected: sourcePrice (0.50) - (destPrice1 (0.20) + destPrice2 (0.15)) = 0.15
-		savings := cmd.EstimatedSavings()
+		savings := cmd.Savings()
 		expectedSavings := 0.15
 
 		// Use tolerance for floating point comparison
@@ -198,7 +139,7 @@ var _ = Describe("Command.EstimatedSavings", func() {
 			pkgscheduling.NewRequirement(v1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, v1.CapacityTypeOnDemand),
 		)
 
-		cmd := Command{
+		cmd := testMove{
 			Candidates:   []*Candidate{candidate},
 			Replacements: []*Replacement{{}},
 			Results: scheduling.Results{
@@ -211,11 +152,11 @@ var _ = Describe("Command.EstimatedSavings", func() {
 					},
 				},
 			},
-		}
+		}.build()
 
 		// Expected: sourcePrice (0.50) - destPrice (0.40, the on-demand offering) = 0.10
 		// Without filtering: 0.50 - 0.10 = 0.40 (bug: spot price used as dest price)
-		savings := cmd.EstimatedSavings()
+		savings := cmd.Savings()
 		expectedSavings := 0.10
 
 		Expect(savings).To(BeNumerically("~", expectedSavings, floatComparisonDelta))
@@ -264,7 +205,7 @@ var _ = Describe("Command.EstimatedSavings", func() {
 			pkgscheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "us-west-2a"),
 		)
 
-		cmd := Command{
+		cmd := testMove{
 			Candidates:   []*Candidate{candidate},
 			Replacements: []*Replacement{{}},
 			Results: scheduling.Results{
@@ -277,11 +218,11 @@ var _ = Describe("Command.EstimatedSavings", func() {
 					},
 				},
 			},
-		}
+		}.build()
 
 		// Expected: sourcePrice (0.50) - destPrice (0.45, us-west-2a) = 0.05
 		// The us-west-2b offering (0.05) must be excluded because the NodePool requires us-west-2a.
-		savings := cmd.EstimatedSavings()
+		savings := cmd.Savings()
 		expectedSavings := 0.05
 
 		Expect(savings).To(BeNumerically("~", expectedSavings, floatComparisonDelta), "compatible filter must apply to non-capacity-type requirements")
@@ -330,7 +271,7 @@ var _ = Describe("Command.EstimatedSavings", func() {
 			pkgscheduling.NewRequirement(v1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, v1.CapacityTypeOnDemand, v1.CapacityTypeSpot),
 		)
 
-		cmd := Command{
+		cmd := testMove{
 			Candidates:   []*Candidate{candidate},
 			Replacements: []*Replacement{{}},
 			Results: scheduling.Results{
@@ -343,10 +284,10 @@ var _ = Describe("Command.EstimatedSavings", func() {
 					},
 				},
 			},
-		}
+		}.build()
 
 		// Expected: sourcePrice (0.50) - destPrice (0.10, spot is legal) = 0.40
-		savings := cmd.EstimatedSavings()
+		savings := cmd.Savings()
 		expectedSavings := 0.40
 
 		Expect(savings).To(BeNumerically("~", expectedSavings, floatComparisonDelta), "fix must not exclude legal offerings")
@@ -355,19 +296,19 @@ var _ = Describe("Command.EstimatedSavings", func() {
 	It("handles edge cases", func() {
 		tests := []struct {
 			name            string
-			cmd             Command
+			cmd             *Move
 			expectedSavings float64
 		}{
 			{
-				name: "empty NodeClaim list",
-				cmd: Command{
-					Replacements: []*Replacement{{}},
-				},
+				name: "replacement NodeClaim with nothing to launch",
+				cmd: testMove{
+					Replacements: []*Replacement{{NodeClaim: &scheduling.NodeClaim{}}},
+				}.build(),
 				expectedSavings: 0.0,
 			},
 			{
 				name: "NodeClaim with no InstanceTypeOptions",
-				cmd: Command{
+				cmd: testMove{
 					Replacements: []*Replacement{{}},
 					Results: scheduling.Results{
 						NewNodeClaims: []*scheduling.NodeClaim{
@@ -378,12 +319,12 @@ var _ = Describe("Command.EstimatedSavings", func() {
 							},
 						},
 					},
-				},
+				}.build(),
 				expectedSavings: 0.0,
 			},
 			{
 				name: "NodeClaim with empty Offerings",
-				cmd: Command{
+				cmd: testMove{
 					Replacements: []*Replacement{{}},
 					Results: scheduling.Results{
 						NewNodeClaims: []*scheduling.NodeClaim{
@@ -399,21 +340,21 @@ var _ = Describe("Command.EstimatedSavings", func() {
 							},
 						},
 					},
-				},
+				}.build(),
 				expectedSavings: 0.0,
 			},
 			{
 				name: "delete consolidation - no replacements",
-				cmd: Command{
+				cmd: testMove{
 					Replacements: []*Replacement{},
-				},
+				}.build(),
 				expectedSavings: 0.0, // No candidates, so sourcePrice = 0
 			},
 		}
 
 		for _, tt := range tests {
 			By(tt.name)
-			savings := tt.cmd.EstimatedSavings()
+			savings := tt.cmd.Savings()
 			Expect(savings).To(BeNumerically("~", tt.expectedSavings, floatComparisonDelta), tt.name)
 		}
 	})
@@ -423,47 +364,47 @@ var _ = Describe("Command.String", func() {
 	It("formats commands", func() {
 		tests := []struct {
 			name     string
-			cmd      Command
+			cmd      *Move
 			expected string
 		}{
 			{
 				name: "delete single node",
-				cmd: Command{
+				cmd: testMove{
 					Candidates:   []*Candidate{mockCandidate("node-1")},
 					Replacements: []*Replacement{},
-				},
+				}.build(),
 				expected: "delete: [node-1]",
 			},
 			{
 				name: "delete multiple nodes",
-				cmd: Command{
+				cmd: testMove{
 					Candidates:   []*Candidate{mockCandidate("node-1"), mockCandidate("node-2")},
 					Replacements: []*Replacement{},
-				},
+				}.build(),
 				expected: "delete: [node-1, node-2]",
 			},
 			{
 				name: "replace with single replacement",
-				cmd: Command{
+				cmd: testMove{
 					Candidates:   []*Candidate{mockCandidate("node-1")},
 					Replacements: []*Replacement{{}},
-				},
+				}.build(),
 				expected: "replace: [node-1] -> [1 replacement]",
 			},
 			{
 				name: "replace with multiple replacements",
-				cmd: Command{
+				cmd: testMove{
 					Candidates:   []*Candidate{mockCandidate("node-1")},
 					Replacements: []*Replacement{{}, {}},
-				},
+				}.build(),
 				expected: "replace: [node-1] -> [2 replacements]",
 			},
 			{
 				name: "empty command",
-				cmd: Command{
+				cmd: testMove{
 					Candidates:   []*Candidate{},
 					Replacements: []*Replacement{},
-				},
+				}.build(),
 				expected: "no-op: []",
 			},
 		}
@@ -506,10 +447,10 @@ var _ = Describe("Command.LogValues", func() {
 			{ObjectMeta: metav1.ObjectMeta{Name: "pod-5"}},
 		}
 
-		cmd := Command{
+		cmd := testMove{
 			Candidates:   []*Candidate{c1, c2},
 			Replacements: []*Replacement{},
-		}
+		}.build()
 
 		logValues := cmd.LogValues()
 		// LogValues returns key-value pairs: find the "pod-count" key and check its value
@@ -549,10 +490,10 @@ var _ = Describe("ConsolidationCandidate event", func() {
 		}
 
 		// Create a command with candidates but no replacements (delete consolidation)
-		cmd := Command{
+		cmd := testMove{
 			Candidates:   []*Candidate{candidate},
 			Replacements: []*Replacement{}, // Empty for delete consolidation
-		}
+		}.build()
 
 		// Publish the event
 		recorder.Publish(disruptionevents.ConsolidationCandidate(

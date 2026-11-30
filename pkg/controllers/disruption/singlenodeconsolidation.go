@@ -18,7 +18,6 @@ package disruption
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"time"
 
@@ -28,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 )
 
 var SingleNodeConsolidationTimeoutDuration = 3 * time.Minute
@@ -36,24 +36,29 @@ var SingleNodeConsolidationTimeoutDuration = 3 * time.Minute
 type SingleNodeConsolidation struct {
 	consolidation
 	PreviouslyUnseenNodePools sets.Set[string]
-	validator                 Validator
+	delay                     time.Duration
 }
 
 func NewSingleNodeConsolidation(c consolidation, opts ...option.Function[MethodOptions]) *SingleNodeConsolidation {
-	o := option.Resolve(append([]option.Function[MethodOptions]{WithValidator(NewSingleConsolidationValidator(c))}, opts...)...)
-	return &SingleNodeConsolidation{
-		consolidation:             c,
-		PreviouslyUnseenNodePools: sets.New[string](),
-		validator:                 o.validator,
-	}
+	return &SingleNodeConsolidation{consolidation: c, PreviouslyUnseenNodePools: sets.New[string](), delay: moveDelay(opts...)}
 }
 
-// ComputeCommand generates a disruption command given candidates
-func (s *SingleNodeConsolidation) ComputeCommands(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]Command, error) {
+// newMove builds a single-node consolidation move. It is rechecked for its source, budget, limits, destinations, pods
+// and Balanced score.
+func (s *SingleNodeConsolidation) newMove(sources []*Candidate, launches []*Replacement, results pscheduling.Results) *Move {
+	return NewMove(s, []Check{s.Sources(s.recheckFilter), s.Budget(), s.Limits(), s.Destinations(), s.Pods(), s.Balanced(false)}, sources, launches, results)
+}
+
+// Generate returns at most one move: the first candidate, in order, that can be deleted or replaced with a cheaper node.
+func (s *SingleNodeConsolidation) Generate(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]*Move, error) {
 	if s.IsConsolidated() {
-		return []Command{}, nil
+		return nil, nil
 	}
 	candidates = s.SortCandidates(ctx, candidates)
+	totals, err := s.totals(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	// Set a timeout
 	timeout := s.clock.Now().Add(SingleNodeConsolidationTimeoutDuration)
@@ -68,7 +73,7 @@ func (s *SingleNodeConsolidation) ComputeCommands(ctx context.Context, disruptio
 
 			s.PreviouslyUnseenNodePools = unseenNodePools
 
-			return []Command{}, nil
+			return nil, nil
 		}
 		// Track that we've seen this nodepool
 		unseenNodePools.Delete(candidate.NodePool.Name)
@@ -82,32 +87,24 @@ func (s *SingleNodeConsolidation) ComputeCommands(ctx context.Context, disruptio
 		}
 		// Skip candidates whose best-case score (delete ratio) cannot pass the
 		// threshold. A DELETE is the upper bound; if it fails, no REPLACE will pass.
-		if !s.evaluator.CanPassThreshold(candidate) {
+		if !canPassThreshold(candidate, totals) {
 			continue
 		}
 
 		// compute a possible consolidation option
-		cmd, err := s.computeConsolidation(ctx, candidate)
+		cmd, err := s.computeConsolidation(ctx, s.newMove, candidate)
 		if err != nil {
 			log.FromContext(ctx).Error(err, "failed computing consolidation")
 			continue
 		}
-		if cmd.Decision() == NoOpDecision {
+		if cmd == nil {
 			continue
 		}
 		// Score the move: Balanced pools may reject; other policies pass through.
-		if approved, _ := s.evaluator.ApproveCommand(ctx, cmd); !approved {
+		if approved, _ := approveBalanced(ctx, s.recorder, cmd, totals); !approved {
 			continue
 		}
-		if _, err = s.validator.Validate(ctx, cmd, commandValidationDelay); err != nil {
-			if IsValidationError(err) {
-				reason := getValidationFailureReason(err)
-				cmd.EmitRejectedEvents(s.recorder, reason)
-				return []Command{}, nil
-			}
-			return []Command{}, fmt.Errorf("validating consolidation, %w", err)
-		}
-		return []Command{cmd}, nil
+		return []*Move{cmd}, nil
 	}
 
 	if !constrainedByBudgets {
@@ -119,7 +116,7 @@ func (s *SingleNodeConsolidation) ComputeCommands(ctx context.Context, disruptio
 
 	s.PreviouslyUnseenNodePools = unseenNodePools
 
-	return []Command{}, nil
+	return nil, nil
 }
 
 func (s *SingleNodeConsolidation) Reason() v1.DisruptionReason {
@@ -133,6 +130,10 @@ func (s *SingleNodeConsolidation) Class() string {
 func (s *SingleNodeConsolidation) ConsolidationType() string {
 	return SingleNodeConsolidationType.Name
 }
+
+func (s *SingleNodeConsolidation) Priority() Priority { return PriorityCost }
+
+func (s *SingleNodeConsolidation) Delay() time.Duration { return s.delay }
 
 // SortCandidates applies the consolidation sort, then interweaves by NodePool.
 func (s *SingleNodeConsolidation) SortCandidates(ctx context.Context, candidates []*Candidate) []*Candidate {

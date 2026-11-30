@@ -41,7 +41,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
-	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
+	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
@@ -207,32 +207,34 @@ var _ = Describe("Consolidation", func() {
 				metrics.ReasonLabel: "underutilized",
 			})
 		})
-		DescribeTable("should correctly report invalidated commands for emptiness disruption", func(validatorOpt TestEmptinessValidatorOption) {
+		DescribeTable("should correctly report invalidated commands for emptiness disruption", func(invalidate func([]*corev1.Node, []*v1.NodeClaim, *v1.NodePool)) {
 			nodes := []*corev1.Node{node}
 			nodeClaims := []*v1.NodeClaim{nodeClaim}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
 
-			c := disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
-			emptyConsolidation := disruption.NewEmptiness(c, disruption.WithValidator(NewTestEmptinessValidator(nodes, nodeClaims, nodePool, validatorOpt)))
+			emptyConsolidation := plannerMethod[*disruption.Emptiness]()
 			budgets, err := disruption.BuildDisruptionBudgetMapping(ctx, cluster, env.Clock, env.Client, cloudProvider, recorder, emptyConsolidation.Reason())
 			Expect(err).To(Succeed())
 
 			candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, emptyConsolidation.ShouldDisrupt, emptyConsolidation.Class(), queue)
 			Expect(err).To(Succeed())
 
-			cmds, err := emptyConsolidation.ComputeCommands(ctx, budgets, candidates...)
+			cmds, err := emptyConsolidation.Generate(ctx, budgets, candidates...)
 			Expect(err).ToNot(HaveOccurred())
-			Expect(cmds).To(Equal([]disruption.Command{}))
+			Expect(cmds).To(HaveLen(1))
+			// The move's predicate notices the change made during the move's wait.
+			_, err = checkMove(cmds[0], func() { invalidate(nodes, nodeClaims, nodePool) })
+			Expect(disruption.IsPredicateError(err)).To(BeTrue(), "%v", err)
 
 			Expect(emptyConsolidation.IsConsolidated()).To(BeFalse())
 			ExpectMetricCounterValue(disruption.FailedValidationsTotal, 1, map[string]string{disruption.ConsolidationTypeLabel: emptyConsolidation.ConsolidationType()})
 		},
-			Entry("when a candidate is blocked by budgets", WithEmptinessBlockingBudget()),
-			Entry("when candidates are filtered out due to pod churn", WithEmptinessChurn()),
-			Entry("when candidates are filtered out due to candidate being nominated", WithEmptinessNodeNomination()),
+			Entry("when a candidate is blocked by budgets", blockingBudget),
+			Entry("when candidates are filtered out due to pod churn", churnNodes),
+			Entry("when candidates are filtered out due to candidate being nominated", nominatedNodes),
 		)
-		DescribeTable("should correctly report invalidated commands for multi node disruption", func(validatorOpt TestConsolidationValidatorOption) {
+		DescribeTable("should correctly report invalidated commands for multi node disruption", func(invalidate func([]*corev1.Node, []*v1.NodeClaim, *v1.NodePool)) {
 			rs := test.ReplicaSet()
 			ExpectApplied(ctx, env.Client, rs)
 			Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(rs), rs)).To(Succeed())
@@ -271,26 +273,29 @@ var _ = Describe("Consolidation", func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, node2)
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node, node2}, []*v1.NodeClaim{nodeClaim, nodeClaim2})
 
-			c := disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
-			multiNodeConsolidation := disruption.NewMultiNodeConsolidation(c, disruption.WithValidator(NewTestMultiConsolidationValidator(nodePool, validatorOpt)))
+			multiNodeConsolidation := plannerMethod[*disruption.MultiNodeConsolidation]()
 			budgets, err := disruption.BuildDisruptionBudgetMapping(ctx, cluster, env.Clock, env.Client, cloudProvider, recorder, multiNodeConsolidation.Reason())
 			Expect(err).To(Succeed())
 
 			candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, multiNodeConsolidation.ShouldDisrupt, multiNodeConsolidation.Class(), queue)
 			Expect(err).To(Succeed())
 
-			cmds, err := multiNodeConsolidation.ComputeCommands(ctx, budgets, candidates...)
+			cmds, err := multiNodeConsolidation.Generate(ctx, budgets, candidates...)
 			Expect(err).To(Succeed())
-			Expect(cmds).To(Equal([]disruption.Command{}))
+			Expect(cmds).To(HaveLen(1))
+			// The move's predicate notices the change made during the move's wait.
+			_, err = checkMove(cmds[0], func() { invalidateStateNodes(invalidate, nodePool) })
+			Expect(disruption.IsPredicateError(err)).To(BeTrue(), "%v", err)
 
 			Expect(multiNodeConsolidation.IsConsolidated()).To(BeFalse())
-			ExpectMetricCounterValue(disruption.FailedValidationsTotal, 2, map[string]string{disruption.ConsolidationTypeLabel: multiNodeConsolidation.ConsolidationType()})
+			// One stopped move counts once, however many nodes it deletes.
+			ExpectMetricCounterValue(disruption.FailedValidationsTotal, 1, map[string]string{disruption.ConsolidationTypeLabel: multiNodeConsolidation.ConsolidationType()})
 		},
-			Entry("when candidates are blocked by budgets", WithUnderutilizedBlockingBudget()),
-			Entry("when candidates are filtered out due to pod churn", WithUnderutilizedChurn()),
-			Entry("when candidates are filtered out due to candidate being nominated", WithUnderutilizedNodeNomination()),
+			Entry("when candidates are blocked by budgets", blockingBudget),
+			Entry("when candidates are filtered out due to pod churn", churnNodes),
+			Entry("when candidates are filtered out due to candidate being nominated", nominatedNodes),
 		)
-		DescribeTable("should correctly report invalidated commands for single node disruption", func(validatorOpt TestConsolidationValidatorOption) {
+		DescribeTable("should correctly report invalidated commands for single node disruption", func(invalidate func([]*corev1.Node, []*v1.NodeClaim, *v1.NodePool)) {
 			rs := test.ReplicaSet()
 			ExpectApplied(ctx, env.Client, rs)
 			Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(rs), rs)).To(Succeed())
@@ -314,24 +319,26 @@ var _ = Describe("Consolidation", func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 
-			c := disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
-			singleNodeConsolidation := disruption.NewSingleNodeConsolidation(c, disruption.WithValidator(NewTestSingleConsolidationValidator(nodePool, validatorOpt)))
+			singleNodeConsolidation := plannerMethod[*disruption.SingleNodeConsolidation]()
 			budgets, err := disruption.BuildDisruptionBudgetMapping(ctx, cluster, env.Clock, env.Client, cloudProvider, recorder, singleNodeConsolidation.Reason())
 			Expect(err).To(Succeed())
 
 			candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, singleNodeConsolidation.ShouldDisrupt, singleNodeConsolidation.Class(), queue)
 			Expect(err).To(Succeed())
 
-			cmds, err := singleNodeConsolidation.ComputeCommands(ctx, budgets, candidates...)
+			cmds, err := singleNodeConsolidation.Generate(ctx, budgets, candidates...)
 			Expect(err).To(Succeed())
-			Expect(cmds).To(Equal([]disruption.Command{}))
+			Expect(cmds).To(HaveLen(1))
+			// The move's predicate notices the change made during the move's wait.
+			_, err = checkMove(cmds[0], func() { invalidateStateNodes(invalidate, nodePool) })
+			Expect(disruption.IsPredicateError(err)).To(BeTrue(), "%v", err)
 
 			Expect(singleNodeConsolidation.IsConsolidated()).To(BeFalse())
 			ExpectMetricCounterValue(disruption.FailedValidationsTotal, 1, map[string]string{disruption.ConsolidationTypeLabel: singleNodeConsolidation.ConsolidationType()})
 		},
-			Entry("when a candidate is blocked by budgets", WithUnderutilizedBlockingBudget()),
-			Entry("when candidates are filtered out due to pod churn", WithUnderutilizedChurn()),
-			Entry("when candidates are filtered out due to candidate being nominated", WithUnderutilizedNodeNomination()),
+			Entry("when a candidate is blocked by budgets", blockingBudget),
+			Entry("when candidates are filtered out due to pod churn", churnNodes),
+			Entry("when candidates are filtered out due to candidate being nominated", nominatedNodes),
 		)
 	})
 	Context("Budgets", func() {
@@ -381,9 +388,8 @@ var _ = Describe("Consolidation", func() {
 			Expect(metric.GetGauge().GetValue()).To(BeNumerically("==", 3))
 
 			// Execute command, thus deleting 3 nodes
-			cmds := queue.GetCommands()
-			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			// Emptiness makes one move per empty node.
+			expectEachMoveReconciled(3)
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(7))
 		})
 		It("should allow all empty nodes to be disrupted", func() {
@@ -404,9 +410,8 @@ var _ = Describe("Consolidation", func() {
 			Expect(metric.GetGauge().GetValue()).To(BeNumerically("==", 10))
 
 			// Execute command, thus deleting all nodes
-			cmds := queue.GetCommands()
-			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			// Emptiness makes one move per empty node.
+			expectEachMoveReconciled(10)
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(0))
 		})
 		It("should allow no empty nodes to be disrupted", func() {
@@ -426,7 +431,7 @@ var _ = Describe("Consolidation", func() {
 			Expect(metric.GetGauge().GetValue()).To(BeNumerically("==", 0))
 
 			// There should be no commands in the queue
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(0))
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(numNodes))
 			Expect(numNodes).To(Equal(numNodes))
@@ -469,9 +474,9 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Execute command, thus deleting 3 nodes
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(7))
 		})
 		It("should only allow 3 nodes to be deleted in single node consolidation delete", func() {
@@ -514,9 +519,9 @@ var _ = Describe("Consolidation", func() {
 				ExpectSingletonReconciled(ctx, disruptionController)
 			}
 			// Execute all commands in the queue, only deleting 3 nodes
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			for _, cmd := range cmds {
-				ExpectObjectReconciled(ctx, env.Client, queue, cmd.Candidates[0].NodeClaim)
+				ExpectObjectReconciled(ctx, env.Client, queue, cmd.Sources()[0].NodeClaim)
 			}
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(7))
 		})
@@ -580,9 +585,8 @@ var _ = Describe("Consolidation", func() {
 			}
 
 			// Execute the command in the queue, only deleting 20 node claims
-			cmds := queue.GetCommands()
-			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			// Emptiness makes one move per empty node.
+			expectEachMoveReconciled(20)
 
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(10))
 		})
@@ -645,9 +649,8 @@ var _ = Describe("Consolidation", func() {
 			}
 
 			// Execute the command in the queue, deleting all node claims
-			cmds := queue.GetCommands()
-			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			// Emptiness makes one move per empty node.
+			expectEachMoveReconciled(30)
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(0))
 		})
 		It("should allow no nodes from each nodePool to be deleted", func() {
@@ -708,7 +711,7 @@ var _ = Describe("Consolidation", func() {
 			}
 
 			// There should be no commands in the queue
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(0))
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(30))
 		})
@@ -730,9 +733,9 @@ var _ = Describe("Consolidation", func() {
 			candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, emptyConsolidation.ShouldDisrupt, emptyConsolidation.Class(), queue)
 			Expect(err).To(Succeed())
 
-			cmds, err := emptyConsolidation.ComputeCommands(ctx, budgets, candidates...)
+			cmds, err := emptyConsolidation.Generate(ctx, budgets, candidates...)
 			Expect(err).To(Succeed())
-			Expect(cmds).To(Equal([]disruption.Command{}))
+			Expect(cmds).To(BeEmpty())
 
 			Expect(emptyConsolidation.IsConsolidated()).To(BeFalse())
 		})
@@ -793,10 +796,10 @@ var _ = Describe("Consolidation", func() {
 			candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, emptyConsolidation.ShouldDisrupt, emptyConsolidation.Class(), queue)
 			Expect(err).To(Succeed())
 
-			cmds, err := emptyConsolidation.ComputeCommands(ctx, budgets, candidates...)
+			cmds, err := emptyConsolidation.Generate(ctx, budgets, candidates...)
 			Expect(err).To(Succeed())
 			Expect(cmds).To(HaveLen(0))
-			Expect(cmds).To(Equal([]disruption.Command{}))
+			Expect(cmds).To(BeEmpty())
 
 			Expect(emptyConsolidation.IsConsolidated()).To(BeFalse())
 		})
@@ -825,9 +828,9 @@ var _ = Describe("Consolidation", func() {
 			candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, multiConsolidation.ShouldDisrupt, multiConsolidation.Class(), queue)
 			Expect(err).To(Succeed())
 
-			cmds, err := multiConsolidation.ComputeCommands(ctx, budgets, candidates...)
+			cmds, err := multiConsolidation.Generate(ctx, budgets, candidates...)
 			Expect(err).To(Succeed())
-			Expect(cmds).To(Equal([]disruption.Command{}))
+			Expect(cmds).To(BeEmpty())
 
 			Expect(multiConsolidation.IsConsolidated()).To(BeFalse())
 		})
@@ -895,9 +898,9 @@ var _ = Describe("Consolidation", func() {
 			candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, multiConsolidation.ShouldDisrupt, multiConsolidation.Class(), queue)
 			Expect(err).To(Succeed())
 
-			cmds, err := multiConsolidation.ComputeCommands(ctx, budgets, candidates...)
+			cmds, err := multiConsolidation.Generate(ctx, budgets, candidates...)
 			Expect(err).To(Succeed())
-			Expect(cmds).To(Equal([]disruption.Command{}))
+			Expect(cmds).To(BeEmpty())
 
 			Expect(multiConsolidation.IsConsolidated()).To(BeFalse())
 		})
@@ -926,9 +929,9 @@ var _ = Describe("Consolidation", func() {
 			candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, singleConsolidation.ShouldDisrupt, singleConsolidation.Class(), queue)
 			Expect(err).To(Succeed())
 
-			cmds, err := singleConsolidation.ComputeCommands(ctx, budgets, candidates...)
+			cmds, err := singleConsolidation.Generate(ctx, budgets, candidates...)
 			Expect(err).To(Succeed())
-			Expect(cmds).To(Equal([]disruption.Command{}))
+			Expect(cmds).To(BeEmpty())
 
 			Expect(singleConsolidation.IsConsolidated()).To(BeFalse())
 		})
@@ -996,9 +999,9 @@ var _ = Describe("Consolidation", func() {
 			candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, singleConsolidation.ShouldDisrupt, singleConsolidation.Class(), queue)
 			Expect(err).To(Succeed())
 
-			cmds, err := singleConsolidation.ComputeCommands(ctx, budgets, candidates...)
+			cmds, err := singleConsolidation.Generate(ctx, budgets, candidates...)
 			Expect(err).To(Succeed())
-			Expect(cmds).To(Equal([]disruption.Command{}))
+			Expect(cmds).To(BeEmpty())
 
 			Expect(singleConsolidation.IsConsolidated()).To(BeFalse())
 		})
@@ -1035,7 +1038,7 @@ var _ = Describe("Consolidation", func() {
 				ExpectSingletonReconciled(ctx, disruptionController)
 
 				// Process the item so that the nodes can be deleted.
-				cmds := queue.GetCommands()
+				cmds := queue.GetMoves()
 				Expect(cmds).To(HaveLen(1))
 				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 				ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
@@ -1118,9 +1121,9 @@ var _ = Describe("Consolidation", func() {
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ctReq := cmds[0].Replacements[0].Requirements.Get(v1.CapacityTypeLabelKey)
+			ctReq := cmds[0].Launches()[0].Requirements.Get(v1.CapacityTypeLabelKey)
 			Expect(ctReq.Has(v1.CapacityTypeSpot)).To(Equal(spotAvailable))
 			Expect(ctReq.Has(v1.CapacityTypeOnDemand)).To(Equal(!spotAvailable))
 		},
@@ -1144,27 +1147,25 @@ var _ = Describe("Consolidation", func() {
 		It("should not replace a node that the NodeClaimPriceProvider prices below every replacement", func() {
 			cloudprovider.SetNodeClaimPriceProvider(fixedPricer(0.0001))
 			DeferCleanup(test.ResetNodeClaimPriceProvider)
-			disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-				disruption.WithMethods(NewMethodsWithNopValidator()...))
+			disruptionController = newController(env.Client, prov, queue, false)
 			pod := replicaSetPod()
 			ExpectApplied(ctx, env.Client, pod, node, nodeClaim, nodePool)
 			ExpectManualBinding(ctx, env.Client, pod, node)
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			Expect(queue.GetCommands()).To(BeEmpty())
+			Expect(queue.GetMoves()).To(BeEmpty())
 			ExpectExists(ctx, env.Client, nodeClaim)
 		})
 		It("should replace the same node when it's priced by its offering", func() {
-			disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-				disruption.WithMethods(NewMethodsWithNopValidator()...))
+			disruptionController = newController(env.Client, prov, queue, false)
 			pod := replicaSetPod()
 			ExpectApplied(ctx, env.Client, pod, node, nodeClaim, nodePool)
 			ExpectManualBinding(ctx, env.Client, pod, node)
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			Expect(queue.GetCommands()).To(HaveLen(1))
+			Expect(queue.GetMoves()).To(HaveLen(1))
 		})
 		It("cannot replace spot with spot if less than minimum InstanceTypes flexibility", func() {
 			// Forcefully shrink the possible instanceTypes to be lower than 15 to replace a nodeclaim
@@ -1270,7 +1271,7 @@ var _ = Describe("Consolidation", func() {
 
 			// consolidation won't delete the old nodeclaim until the new nodeclaim is ready
 			ExpectSingletonReconciled(ctx, disruptionController)
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(0))
 
 			// shouldn't delete the node
@@ -1429,7 +1430,7 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 			ExpectObjectReconciled(ctx, env.Client, queue, spotNodeClaim)
@@ -1547,7 +1548,7 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 			ExpectObjectReconciled(ctx, env.Client, queue, spotNodeClaim)
@@ -1666,9 +1667,9 @@ var _ = Describe("Consolidation", func() {
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
 			ExpectSingletonReconciled(ctx, disruptionController)
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims...)
 
 			// Eventually expect consolidation to evaluate that it can delete one of the first two nodes
@@ -1760,7 +1761,7 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 			ExpectObjectReconciled(ctx, env.Client, queue, spotNodeClaim)
@@ -1921,7 +1922,7 @@ var _ = Describe("Consolidation", func() {
 				ExpectSingletonReconciled(ctx, disruptionController)
 
 				// Process the item so that the nodes can be deleted.
-				cmds := queue.GetCommands()
+				cmds := queue.GetMoves()
 				Expect(cmds).To(HaveLen(1))
 				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 				ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
@@ -2065,7 +2066,7 @@ var _ = Describe("Consolidation", func() {
 				ExpectSingletonReconciled(ctx, disruptionController)
 
 				// Process the item so that the nodes can be deleted.
-				cmds := queue.GetCommands()
+				cmds := queue.GetMoves()
 				Expect(cmds).To(HaveLen(1))
 				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 				ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
@@ -2134,7 +2135,7 @@ var _ = Describe("Consolidation", func() {
 				ExpectSingletonReconciled(ctx, disruptionController)
 
 				// Process the item so that the nodes can be deleted.
-				cmds := queue.GetCommands()
+				cmds := queue.GetMoves()
 				Expect(cmds).To(HaveLen(1))
 				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 				ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
@@ -2225,7 +2226,7 @@ var _ = Describe("Consolidation", func() {
 				ExpectSingletonReconciled(ctx, disruptionController)
 
 				// Process the item so that the nodes can be deleted.
-				cmds := queue.GetCommands()
+				cmds := queue.GetMoves()
 				Expect(cmds).To(HaveLen(1))
 				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 				ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
@@ -2313,7 +2314,7 @@ var _ = Describe("Consolidation", func() {
 				ExpectSingletonReconciled(ctx, disruptionController)
 
 				// Process the item so that the nodes can be deleted.
-				cmds := queue.GetCommands()
+				cmds := queue.GetMoves()
 				Expect(cmds).To(HaveLen(1))
 				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 				ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
@@ -2565,9 +2566,9 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
@@ -2590,24 +2591,29 @@ var _ = Describe("Consolidation", func() {
 
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
 
-			c := disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
-			emptyConsolidation := disruption.NewEmptiness(c, disruption.WithValidator(NewTestEmptinessValidator(nodes, nodeClaims, nodePool, WithEmptinessChurn())))
+			emptyConsolidation := plannerMethod[*disruption.Emptiness]()
 			budgets, err := disruption.BuildDisruptionBudgetMapping(ctx, cluster, env.Clock, env.Client, cloudProvider, recorder, emptyConsolidation.Reason())
 			Expect(err).To(Succeed())
 
 			candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, emptyConsolidation.ShouldDisrupt, emptyConsolidation.Class(), queue)
 			Expect(err).To(Succeed())
 
-			// this test validator invalidates the command because it creates pod churn during validaiton
-			cmds, err := emptyConsolidation.ComputeCommands(ctx, budgets, candidates...)
+			cmds, err := emptyConsolidation.Generate(ctx, budgets, candidates...)
 			Expect(err).To(Succeed())
-			Expect(len(cmds)).To(Equal(1))
+			// one move per empty node
+			Expect(cmds).To(HaveLen(2))
+			// a pod binds to nodes[0] during the moves' wait, so only nodes[0]'s move is stopped
+			churn(nodes, nodeClaims)
 			for _, cmd := range cmds {
-				Expect(cmd.Results).To(Equal(pscheduling.Results{}))
-				Expect(cmd.Candidates).To(HaveLen(1))
-				// the test validator manually binds a pod to nodes[0], causing it to no longer be eligible
-				Expect(cmd.Candidates[0].StateNode.Node.Name).To(Equal(nodes[1].Name))
+				Expect(cmd.Launches()).To(BeEmpty())
+				Expect(cmd.Sources()).To(HaveLen(1))
 				Expect(cmd.Decision()).To(Equal(disruption.DeleteDecision))
+				err := cmd.Check(ctx, nil, disruption.StepTaint)
+				if cmd.Sources()[0].Node.Name == nodes[0].Name {
+					Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckSources), "%v", err)
+				} else {
+					Expect(err).To(Succeed())
+				}
 			}
 
 			Expect(emptyConsolidation.IsConsolidated()).To(BeFalse())
@@ -2642,9 +2648,9 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
@@ -2882,7 +2888,7 @@ var _ = Describe("Consolidation", func() {
 			// inform cluster state about nodes and nodeClaims
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{nodes[0], nodes[1]}, []*v1.NodeClaim{nodeClaims[0], nodeClaims[1]})
 			ExpectSingletonReconciled(ctx, disruptionController)
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(0))
 
 			// Cascade any deletion of the nodeclaim to the node
@@ -2930,7 +2936,7 @@ var _ = Describe("Consolidation", func() {
 			// inform cluster state about nodes and nodeClaims
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{nodes[0], nodes[1]}, []*v1.NodeClaim{nodeClaims[0], nodeClaims[1]})
 			ExpectSingletonReconciled(ctx, disruptionController)
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(0))
 
 			// Cascade any deletion of the nodeclaim to the node
@@ -2973,9 +2979,9 @@ var _ = Describe("Consolidation", func() {
 
 			// Grace period is still active on pod[2], so nodes[1] should not be consolidated
 			// Only nodes[0] (no annotated pods) can be consolidated
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0])
 
 			// nodes[0] deleted, nodes[1] still protected
@@ -3017,7 +3023,7 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// All pods have active grace periods, no consolidation should happen
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(0))
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(2))
 			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(2))
@@ -3029,7 +3035,7 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Grace periods expired, consolidation should now proceed
-			cmds = queue.GetCommands()
+			cmds = queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 		})
 		It("can delete nodes, considers invalid do-not-disrupt annotation format as not blocking", func() {
@@ -3063,9 +3069,9 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Invalid annotation format should not block consolidation
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
 
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
@@ -3106,9 +3112,9 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
@@ -3149,7 +3155,7 @@ var _ = Describe("Consolidation", func() {
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{nodes[1]}, []*v1.NodeClaim{nodeClaims[1]})
 
 			ExpectSingletonReconciled(ctx, disruptionController)
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(0))
 
 			// shouldn't delete the node
@@ -3206,7 +3212,7 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// No consolidation should happen — destination node is under consolidateAfter
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(0))
 			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(2))
 
@@ -3223,14 +3229,13 @@ var _ = Describe("Consolidation", func() {
 			}
 			// Reset the disruption controller so consolidation methods are not cached as consolidated
 			*queue = lo.FromPtr(disruption.NewQueue(env.Client, recorder, cluster, env.Clock, prov, nodePoolBackoff))
-			disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-				disruption.WithMethods(NewMethodsWithNopValidator()...))
+			disruptionController = newController(env.Client, prov, queue, false)
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Now consolidation should proceed — consolidateAfter window has expired
-			cmds = queue.GetCommands()
+			cmds = queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
 
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
@@ -3299,9 +3304,9 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Consolidation should succeed — destination node accepts pods regardless of time
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0])
 
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
@@ -3347,7 +3352,7 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Should create a replacement — the replace path is not blocked by consolidateAfter
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
@@ -3489,9 +3494,9 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, consolidatableNodeClaim)
 			// Expect no events that state that the pods would schedule against a uninitialized node
@@ -3541,9 +3546,9 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
@@ -3646,9 +3651,9 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
@@ -3665,7 +3670,7 @@ var _ = Describe("Consolidation", func() {
 		var nodes []*corev1.Node
 
 		BeforeEach(func() {
-			disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost, disruption.WithMethods(NewMethodsWithRealValidator()...))
+			disruptionController = newController(env.Client, prov, queue, true)
 			nodeClaims, nodes = test.NodeClaimsAndNodes(2, v1.NodeClaim{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{
@@ -3761,9 +3766,9 @@ var _ = Describe("Consolidation", func() {
 			)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
@@ -3893,7 +3898,7 @@ var _ = Describe("Consolidation", func() {
 				},
 			)
 
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(0))
 
 			// nothing should be removed since the node is no longer empty
@@ -4099,6 +4104,9 @@ var _ = Describe("Consolidation", func() {
 			}
 		})
 		DescribeTable("can merge 3 nodes into 1", func(spotToSpot bool) {
+			// Single-node consolidation's delete of one of these nodes scores higher than the merge, and the plan is now
+			// ranked by score across methods, so the spec runs multi-node consolidation alone to test the merge.
+			disruptionController = newController(env.Client, prov, queue, false, plannerMethod[*disruption.MultiNodeConsolidation]())
 			nodeClaims = lo.Ternary(spotToSpot, spotNodeClaims, nodeClaims)
 			nodes = lo.Ternary(spotToSpot, spotNodes, nodes)
 			// create our RS so we can link a pod to it
@@ -4130,10 +4138,10 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0], nodeClaims[1], nodeClaims[2])
@@ -4147,6 +4155,9 @@ var _ = Describe("Consolidation", func() {
 			Entry("if the candidate is spot node", true),
 		)
 		DescribeTable("can merge 3 nodes into 1 without available Spot offerings", func(requirements []v1.NodeSelectorRequirementWithMinValues, includeUnavailableSpot bool) {
+			// Single-node consolidation's delete of one of these nodes scores higher than the merge, and the plan is now
+			// ranked by score across methods, so the spec runs multi-node consolidation alone to test the merge.
+			disruptionController = newController(env.Client, prov, queue, false, plannerMethod[*disruption.MultiNodeConsolidation]())
 			if requirements != nil {
 				nodePool.Spec.Template.Spec.Requirements = requirements
 			}
@@ -4221,13 +4232,13 @@ var _ = Describe("Consolidation", func() {
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{nodes[0], nodes[1], nodes[2]}, []*v1.NodeClaim{nodeClaims[0], nodeClaims[1], nodeClaims[2]})
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Replacements[0].Requirements.Get(v1.CapacityTypeLabelKey).Has(v1.CapacityTypeOnDemand)).To(BeTrue())
-			Expect(cmds[0].Replacements[0].Requirements.Get(v1.CapacityTypeLabelKey).Has(v1.CapacityTypeSpot)).To(BeFalse())
+			Expect(cmds[0].Launches()[0].Requirements.Get(v1.CapacityTypeLabelKey).Has(v1.CapacityTypeOnDemand)).To(BeTrue())
+			Expect(cmds[0].Launches()[0].Requirements.Get(v1.CapacityTypeLabelKey).Has(v1.CapacityTypeSpot)).To(BeFalse())
 
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0], nodeClaims[1], nodeClaims[2])
 
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
@@ -4242,6 +4253,9 @@ var _ = Describe("Consolidation", func() {
 			}}, true),
 		)
 		It("can merge 3 nodes into 1 if the candidates have both spot and on-demand", func() {
+			// Single-node consolidation's delete of one of these nodes scores higher than the merge, and the plan is now
+			// ranked by score across methods, so the spec runs multi-node consolidation alone to test the merge.
+			disruptionController = newController(env.Client, prov, queue, false, plannerMethod[*disruption.MultiNodeConsolidation]())
 			// By default all the 3 nodeClaims are OD.
 			nodeClaims = lo.Ternary(false, spotNodeClaims, nodeClaims)
 			nodes = lo.Ternary(false, spotNodes, nodes)
@@ -4285,10 +4299,10 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0], nodeClaims[1], nodeClaims[2])
@@ -4354,9 +4368,9 @@ var _ = Describe("Consolidation", func() {
 				ExpectSingletonReconciled(ctx, disruptionController)
 
 				// Process the item so that the nodes can be deleted.
-				cmds := queue.GetCommands()
+				cmds := queue.GetMoves()
 				Expect(cmds).To(HaveLen(1))
-				ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+				ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 
 				// Cascade any deletion of the nodeclaim to the node
 				ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0])
@@ -4379,7 +4393,7 @@ var _ = Describe("Consolidation", func() {
 		)
 		DescribeTable("should wait for the node TTL for non-empty nodes before consolidating (multi-node)",
 			func(spotToSpot bool) {
-				disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost, disruption.WithMethods(NewMethodsWithRealValidator()...))
+				disruptionController = newController(env.Client, prov, queue, true)
 				nodeClaims = lo.Ternary(spotToSpot, nodeClaims, spotNodeClaims)
 				nodes = lo.Ternary(spotToSpot, nodes, spotNodes)
 				// create our RS so we can link a pod to it
@@ -4431,27 +4445,31 @@ var _ = Describe("Consolidation", func() {
 					},
 				)
 
-				// Process the item so that the nodes can be deleted.
-				cmds := queue.GetCommands()
+				// Process the item so that the node can be deleted. Both the multi-node replacement of the two nodes and the
+				// single-node delete of the node with one pod wait out the TTL. The delete has the better Balanced score
+				// (half the savings for well under half the disruption), so it runs and the overlapping replacement is
+				// deferred.
+				cmds := queue.GetMoves()
 				Expect(cmds).To(HaveLen(1))
-				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-				ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+				Expect(cmds[0].ConsolidationType()).To(Equal(disruption.SingleNodeConsolidationType.Name))
+				Expect(cmds[0].Decision()).To(Equal(disruption.DeleteDecision))
+				ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 
 				// Cascade any deletion of the nodeclaim to the node
-				ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0], nodeClaims[1])
+				ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
 
-				// should launch a single smaller replacement node
+				// the node with one pod is deleted and its pod fits on the other
 				Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
 				Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(1))
-				// and delete the two large ones
-				ExpectNotFound(ctx, env.Client, nodeClaims[0], nodes[0], nodeClaims[1], nodes[1])
+				ExpectNotFound(ctx, env.Client, nodeClaims[1], nodes[1])
+				ExpectExists(ctx, env.Client, nodeClaims[0])
 			},
 			Entry("if the candidate is on-demand node", false),
 			Entry("if the candidate is spot node", true),
 		)
 		DescribeTable("should consolidate multiple empty nodes via multi-nodeclaim consolidation",
 			func(spotToSpot bool) {
-				disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost, disruption.WithMethods(NewMethodsWithRealValidator()...))
+				disruptionController = newController(env.Client, prov, queue, true)
 				nodeClaims = lo.Ternary(spotToSpot, nodeClaims, spotNodeClaims)
 				nodes = lo.Ternary(spotToSpot, nodes, spotNodes)
 				// create our RS so we can link a pod to it
@@ -4496,12 +4514,8 @@ var _ = Describe("Consolidation", func() {
 					},
 				)
 
-				// Process the item so that the nodes can be deleted.
-				cmds := queue.GetCommands()
-				Expect(cmds).To(HaveLen(1))
-
-				// Multi-node consolidation deletes all empty nodes
-				ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+				// Process the items so that the nodes can be deleted: emptiness makes one move per empty node.
+				expectEachMoveReconciled(3)
 
 				// Cascade any deletion of the nodeclaim to the node
 				ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0], nodeClaims[1], nodeClaims[2])
@@ -4514,7 +4528,7 @@ var _ = Describe("Consolidation", func() {
 		)
 		DescribeTable("should continue to single nodeclaim consolidation when multi-nodeclaim consolidation fails validation after the node ttl",
 			func(spotToSpot bool) {
-				disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost, disruption.WithMethods(NewMethodsWithRealValidator()...))
+				disruptionController = newController(env.Client, prov, queue, true)
 				nodeClaims = lo.Ternary(spotToSpot, nodeClaims, spotNodeClaims)
 				nodes = lo.Ternary(spotToSpot, nodes, spotNodes)
 				// create our RS so we can link a pod to it
@@ -4580,12 +4594,8 @@ var _ = Describe("Consolidation", func() {
 						ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(nodes[0]))
 						ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(nodes[1]))
 
-						// advance the clock so that the timeout expires for multi-nodeclaim consolidation
-						env.Clock.Step(31 * time.Second)
-
-						// wait for the controller to block on the validation timeout for single nodeclaim consolidation
-						Eventually(env.Clock.HasWaiters, time.Second*5).Should(BeTrue())
-						// advance the clock so that the timeout expires for single nodeclaim consolidation
+						// advance the clock past the pass's one wait: the multi-nodeclaim move's predicate now fails, and
+						// the single-nodeclaim move, planned in the same pass, runs in its place
 						env.Clock.Step(31 * time.Second)
 
 						// controller should finish
@@ -4594,18 +4604,22 @@ var _ = Describe("Consolidation", func() {
 				)
 
 				// Process the item so that the nodes can be deleted.
-				cmds := queue.GetCommands()
+				cmds := queue.GetMoves()
 				Expect(cmds).To(HaveLen(1))
-				ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+				Expect(cmds[0].ConsolidationType()).To(Equal("single"))
+				deleted := cmds[0].Sources()[0].NodeClaim
+				ExpectObjectReconciled(ctx, env.Client, queue, deleted)
 
 				// Cascade any deletion of the nodeclaim to the node
 				ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0], nodeClaims[1], nodeClaims[2])
 
-				// should have 2 nodes after single nodeclaim consolidation deletes one
+				// should have 2 nodes after single nodeclaim consolidation deletes one. The single-nodeclaim move was
+				// planned in the same pass as the multi-nodeclaim one, before the extra pods bound, so which node it
+				// deletes depends on that pass's state; its predicate checked that the node's pods, including the
+				// extra pod, still have somewhere to go.
 				Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(2))
 				Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(2))
-				// and delete node3 in single nodeclaim consolidation
-				ExpectNotFound(ctx, env.Client, nodeClaims[2], nodes[2])
+				ExpectNotFound(ctx, env.Client, deleted)
 			},
 			Entry("if the candidate is on-demand node", false),
 			Entry("if the candidate is spot node", true),
@@ -4780,10 +4794,10 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
@@ -4904,7 +4918,7 @@ var _ = Describe("Consolidation", func() {
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 
 			ExpectSingletonReconciled(ctx, disruptionController)
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 
@@ -5076,7 +5090,7 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 			ExpectObjectReconciled(ctx, env.Client, queue, reservedNodeClaim)
@@ -5136,7 +5150,7 @@ var _ = Describe("Consolidation", func() {
 				ExpectSingletonReconciled(ctx, disruptionController)
 
 				// Process the item so that the nodes can be deleted.
-				cmds := queue.GetCommands()
+				cmds := queue.GetMoves()
 				Expect(cmds).To(HaveLen(1))
 				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 				ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
@@ -5217,9 +5231,9 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
@@ -5254,7 +5268,7 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
@@ -5401,7 +5415,7 @@ var _ = Describe("Consolidation", func() {
 
 			// The node is on the most expensive instance type with only 1 CPU pod.
 			// Consolidation should propose a cheaper replacement.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(len(cmds)).To(BeNumerically(">=", 1))
 		})
 
@@ -5448,9 +5462,9 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// node1 (buffer-only) should never be in a consolidation command
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			for _, cmd := range cmds {
-				for _, c := range cmd.Candidates {
+				for _, c := range cmd.Sources() {
 					Expect(c.Name()).ToNot(Equal(nodes[0].Name),
 						"buffer-only node should not be a consolidation candidate")
 				}
@@ -5516,7 +5530,7 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Should not consolidate static NodeClaims
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(0))
 		})
 	})
@@ -5545,4 +5559,30 @@ type fixedPricer float64
 
 func (p fixedPricer) NodeClaimPrice(context.Context, *v1.NodeClaim, *cloudprovider.InstanceType) (float64, bool) {
 	return float64(p), true
+}
+
+// checkMove makes the changes during, and then executes a method's move, as a disruption pass does once the move's
+// wait is over. It returns the error that stopped or failed the move.
+func checkMove(m *disruption.Move, during func()) (*disruption.Move, error) {
+	during()
+	out := disruption.NewExecutor(disruption.NewChecks(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost)).Execute(ctx, []*disruption.Move{m})
+	if err, ok := out.Stopped[m]; ok {
+		return m, err
+	}
+	return m, out.Failed[m]
+}
+
+func churnNodes(nodes []*corev1.Node, nodeClaims []*v1.NodeClaim, _ *v1.NodePool) {
+	churn(nodes, nodeClaims)
+}
+
+func nominatedNodes(nodes []*corev1.Node, nodeClaims []*v1.NodeClaim, _ *v1.NodePool) {
+	nominated(nodes, nodeClaims)
+}
+
+// invalidateStateNodes applies invalidate to every node in cluster state.
+func invalidateStateNodes(invalidate func([]*corev1.Node, []*v1.NodeClaim, *v1.NodePool), nodePool *v1.NodePool) {
+	stateNodes := cluster.DeepCopyNodes()
+	invalidate(lo.Map(stateNodes, func(n *state.StateNode, _ int) *corev1.Node { return n.Node }),
+		lo.Map(stateNodes, func(n *state.StateNode, _ int) *v1.NodeClaim { return n.NodeClaim }), nodePool)
 }

@@ -18,18 +18,23 @@ package disruption_test
 
 import (
 	"context"
-	"time"
 
+	"github.com/awslabs/operatorpkg/option"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/health"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
+	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/test"
@@ -45,19 +50,19 @@ var _ = Describe("Repair Method Registration", func() {
 	})
 
 	It("registers repair when the feature gate is enabled", func() {
-		methods := disruption.NewMethods(enabledCtx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
+		methods := disruption.NewMethods(enabledCtx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost)
 		Expect(repairMethodCount(methods)).To(Equal(1))
 	})
 
 	It("panics when repair is enabled on cluster state built without a matcher", func() {
 		withoutMatcher := state.NewCluster(env.Clock, env.Client, cloudProvider)
 		Expect(func() {
-			disruption.NewMethods(enabledCtx, env.Clock, withoutMatcher, env.Client, prov, cloudProvider, recorder, queue)
+			disruption.NewMethods(enabledCtx, env.Clock, withoutMatcher, env.Client, prov, cloudProvider, recorder, queue, clusterCost)
 		}).To(PanicWith("node repair requires cluster state built with a repair policy matcher"))
 	})
 
 	It("does not register repair when the feature gate is disabled", func() {
-		methods := disruption.NewMethods(disabledCtx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
+		methods := disruption.NewMethods(disabledCtx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost)
 		Expect(repairMethodCount(methods)).To(BeZero())
 	})
 
@@ -96,153 +101,24 @@ func repairMethodCount(methods []disruption.Method) int {
 	return count
 }
 
-func NewMethodsWithRealValidator() []disruption.Method {
-	return disruption.NewMethods(ctx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
+// newController builds the disruption controller as the operator does: through a planner, which also becomes the
+// provisioner's planner. Unless wait is true, the consolidation methods' moves don't wait before they are checked.
+// methods, when given, replace the default methods.
+func newController(c client.Client, p *provisioning.Provisioner, q *disruption.Queue, wait bool, methods ...disruption.Method) *disruption.Controller {
+	pl := planner.New(env.Clock, c, cluster, p, cloudProvider, recorder, q, clusterCost, planner.DefaultOptions())
+	if len(methods) == 0 {
+		methods = disruption.NewMethods(ctx, env.Clock, cluster, c, p, cloudProvider, recorder, q, clusterCost,
+			lo.Ternary(wait, []option.Function[disruption.MethodOptions]{}, []option.Function[disruption.MethodOptions]{disruption.WithDelay(0)})...)
+	}
+	return disruption.NewController(ctx, env.Clock, c, p, cloudProvider, recorder, cluster, q, clusterCost, pl.Install(ctx, methods...)...)
 }
 
-type NopValidator struct{}
-
-func (n NopValidator) Validate(_ context.Context, command disruption.Command, _ time.Duration) (disruption.Command, error) {
-	return command, nil
-}
-
-func NewMethodsWithNopValidator() []disruption.Method {
-	c := disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
-	emptiness := disruption.NewEmptiness(c, disruption.WithValidator(NopValidator{}))
-	multiNodeConsolidation := disruption.NewMultiNodeConsolidation(c, disruption.WithValidator(NopValidator{}))
-	singleNodeConsolidation := disruption.NewSingleNodeConsolidation(c, disruption.WithValidator(NopValidator{}))
-	return []disruption.Method{
-		disruption.NewStaticDrift(cluster, prov, cloudProvider, recorder, nodePoolBackoff),
-		disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
-		emptiness,
-		multiNodeConsolidation,
-		singleNodeConsolidation,
-	}
-}
-
-type TestEmptinessValidator struct {
-	blocked    bool
-	churn      bool
-	nominated  bool
-	nodes      []*corev1.Node
-	nodeClaims []*v1.NodeClaim
-	nodePool   *v1.NodePool
-	emptiness  *disruption.EmptinessValidator
-}
-
-type TestEmptinessValidatorOption func(*TestEmptinessValidator)
-
-func WithEmptinessChurn() TestEmptinessValidatorOption {
-	return func(v *TestEmptinessValidator) {
-		v.churn = true
-	}
-}
-
-func WithEmptinessBlockingBudget() TestEmptinessValidatorOption {
-	return func(v *TestEmptinessValidator) {
-		v.blocked = true
-	}
-}
-
-func WithEmptinessNodeNomination() TestEmptinessValidatorOption {
-	return func(v *TestEmptinessValidator) {
-		v.nominated = true
-	}
-}
-
-func NewTestEmptinessValidator(nodes []*corev1.Node, nodeClaims []*v1.NodeClaim, nodePool *v1.NodePool, opts ...TestEmptinessValidatorOption) disruption.Validator {
-	v := &TestEmptinessValidator{
-		nodes:      nodes,
-		nodeClaims: nodeClaims,
-		nodePool:   nodePool,
-		emptiness:  disruption.NewEmptinessValidator(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)),
-	}
-	for _, opt := range opts {
-		opt(v)
-	}
-	return v
-}
-
-func (t *TestEmptinessValidator) Validate(ctx context.Context, cmd disruption.Command, _ time.Duration) (disruption.Command, error) {
-	if t.blocked {
-		blockingBudget(t.nodes, t.nodeClaims, t.nodePool)
-	}
-	if t.churn {
-		churn(t.nodes, t.nodeClaims)
-	}
-	if t.nominated {
-		nominated(t.nodes, t.nodeClaims)
-	}
-	return t.emptiness.Validate(ctx, cmd, 0)
-}
-
-type TestConsolidationValidator struct {
-	blocked       bool
-	churn         bool
-	nominated     bool
-	cluster       *state.Cluster
-	nodePool      *v1.NodePool
-	consolidation *disruption.ConsolidationValidator
-}
-
-type TestConsolidationValidatorOption func(*TestConsolidationValidator)
-
-func WithUnderutilizedChurn() TestConsolidationValidatorOption {
-	return func(v *TestConsolidationValidator) {
-		v.churn = true
-	}
-}
-
-func WithUnderutilizedBlockingBudget() TestConsolidationValidatorOption {
-	return func(v *TestConsolidationValidator) {
-		v.blocked = true
-	}
-}
-
-func WithUnderutilizedNodeNomination() TestConsolidationValidatorOption {
-	return func(v *TestConsolidationValidator) {
-		v.nominated = true
-	}
-}
-
-func NewTestSingleConsolidationValidator(nodePool *v1.NodePool, opts ...TestConsolidationValidatorOption) disruption.Validator {
-	return newTestConsolidationValidator(nodePool, disruption.NewSingleConsolidationValidator(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)), opts...)
-}
-
-func NewTestMultiConsolidationValidator(nodePool *v1.NodePool, opts ...TestConsolidationValidatorOption) disruption.Validator {
-	return newTestConsolidationValidator(nodePool, disruption.NewMultiConsolidationValidator(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)), opts...)
-}
-
-func newTestConsolidationValidator(nodePool *v1.NodePool, c *disruption.ConsolidationValidator, opts ...TestConsolidationValidatorOption) disruption.Validator {
-	v := &TestConsolidationValidator{
-		cluster:       cluster,
-		nodePool:      nodePool,
-		consolidation: c,
-	}
-	for _, opt := range opts {
-		opt(v)
-	}
-	return v
-}
-
-func (t *TestConsolidationValidator) Validate(ctx context.Context, cmd disruption.Command, _ time.Duration) (disruption.Command, error) {
-	stateNodes := t.cluster.DeepCopyNodes()
-	nodes := make([]*corev1.Node, len(stateNodes))
-	nodeClaims := make([]*v1.NodeClaim, len(stateNodes))
-	for i, stateNode := range stateNodes {
-		nodes[i] = stateNode.Node
-		nodeClaims[i] = stateNode.NodeClaim
-	}
-	if t.blocked {
-		blockingBudget(nodes, nodeClaims, t.nodePool)
-	}
-	if t.churn {
-		churn(nodes, nodeClaims)
-	}
-	if t.nominated {
-		nominated(nodes, nodeClaims)
-	}
-	return t.consolidation.Validate(ctx, cmd, 0)
+// plannerMethod returns the default method of type T, whose moves don't wait.
+func plannerMethod[T disruption.Method]() T {
+	m, ok := lo.Find(disruption.NewMethods(ctx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost, disruption.WithDelay(0)),
+		func(m disruption.Method) bool { _, ok := m.(T); return ok })
+	Expect(ok).To(BeTrue())
+	return m.(T)
 }
 
 func churn(nodes []*corev1.Node, nodeClaims []*v1.NodeClaim) {
@@ -291,3 +167,46 @@ func nominated(nodes []*corev1.Node, nodeClaims []*v1.NodeClaim) {
 		Expect(cluster.UpdateNode(ctx, nodes[i])).To(Succeed())
 	}
 }
+
+var _ = Describe("Priority between methods", func() {
+	It("ranks the same plan whatever the order of NewMethods: drift beats emptiness on a drifted empty node", func() {
+		it := fake.InstanceTypesAssorted()[0]
+		nodePool := test.NodePool(v1.NodePool{Spec: v1.NodePoolSpec{Disruption: v1.Disruption{
+			ConsolidationPolicy: v1.ConsolidationPolicyWhenEmptyOrUnderutilized,
+			ConsolidateAfter:    v1.MustParseNillableDuration("0s"),
+			Budgets:             []v1.Budget{{Nodes: "100%"}},
+		}}})
+		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+				v1.NodePoolLabelKey:            nodePool.Name,
+				corev1.LabelInstanceTypeStable: it.Name,
+				v1.CapacityTypeLabelKey:        it.Offerings[0].Requirements.Get(v1.CapacityTypeLabelKey).Any(),
+				corev1.LabelTopologyZone:       it.Offerings[0].Requirements.Get(corev1.LabelTopologyZone).Any(),
+			}},
+			Status: v1.NodeClaimStatus{Allocatable: it.Allocatable(), Capacity: it.Capacity},
+		})
+		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
+		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
+		ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+
+		methods := disruption.NewMethods(ctx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost, disruption.WithDelay(0))
+		for _, order := range [][]disruption.Method{methods, lo.Reverse(append([]disruption.Method(nil), methods...))} {
+			ExpectSingletonReconciled(ctx, newController(env.Client, prov, queue, false, order...))
+			moves := queue.GetMoves()
+			Expect(moves).To(HaveLen(1))
+			Expect(moves[0].Reason()).To(Equal(v1.DisruptionReasonDrifted), "the drift bit outranks the cost bit")
+			// Undo the move, so the second order plans against the same cluster.
+			queue.Lock()
+			delete(queue.ProviderIDToMove, node.Spec.ProviderID)
+			queue.Unlock()
+			cluster.UnmarkForDeletion(node.Spec.ProviderID)
+			ExpectApplied(ctx, env.Client, nodePool)
+			for _, nc := range ExpectNodeClaims(ctx, env.Client) {
+				if nc.Name != nodeClaim.Name {
+					ExpectDeleted(ctx, env.Client, nc)
+				}
+			}
+		}
+	})
+})

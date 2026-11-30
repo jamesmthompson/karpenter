@@ -94,6 +94,7 @@ type Provisioner struct {
 	deviceAllocationController *deviceallocation.Controller
 	virtualPodCache            *virtualpods.Cache
 	predictionStore            *prediction.Store
+	planner                    Planner
 }
 
 func NewProvisioner(kubeClient client.Client, recorder events.Recorder,
@@ -147,9 +148,23 @@ func (p *Provisioner) Register(_ context.Context, m manager.Manager) error {
 		Complete(singleton.AsReconciler(p))
 }
 
+// Planner acts on a provisioning simulation. The single-actor planner implements it: it executes the batch's
+// provisioning move at once, as the provisioner did before.
+type Planner interface {
+	// PlanProvisioning receives the simulation of the current batch, which has not been recorded, and acts on it.
+	PlanProvisioning(ctx context.Context, results scheduler.Results) error
+}
+
+// SetPlanner installs the planner. It must be called before the provisioner starts reconciling.
+func (p *Provisioner) SetPlanner(planner Planner) { p.planner = planner }
+
 func (p *Provisioner) Reconcile(ctx context.Context) (result reconciler.Result, err error) {
 	ctx = injection.WithControllerName(ctx, p.Name())
 
+	// The provisioner acts on its simulations only through a planner; without one it has no way to act.
+	if p.planner == nil {
+		return reconciler.Result{}, fmt.Errorf("provisioner has no planner, SetPlanner must be called before it reconciles")
+	}
 	// Batch pods
 	if triggered := p.batcher.Wait(ctx); !triggered {
 		return reconciler.Result{RequeueAfter: singleton.RequeueImmediately}, nil
@@ -164,8 +179,9 @@ func (p *Provisioner) Reconcile(ctx context.Context) (result reconciler.Result, 
 		return reconciler.Result{RequeueAfter: singleton.RequeueImmediately}, nil
 	}
 
-	// Schedule pods to potential nodes, exit if nothing to do
-	results, err := p.Schedule(ctx)
+	// Simulate scheduling pods to potential nodes. The decision isn't recorded until the planner chooses which move to
+	// make.
+	results, err := p.Simulate(ctx)
 	if err != nil {
 		return reconciler.Result{}, err
 	}
@@ -181,10 +197,7 @@ func (p *Provisioner) Reconcile(ctx context.Context) (result reconciler.Result, 
 		}
 		p.cluster.UpdateBufferPodCounts(bufferPodCountsFromResults(results))
 	}
-	if len(results.NewNodeClaims) == 0 {
-		return reconciler.Result{RequeueAfter: singleton.RequeueImmediately}, nil
-	}
-	if _, err = p.CreateNodeClaims(ctx, results.NewNodeClaims, WithReason(metrics.ProvisionedReason), RecordPodNomination); err != nil {
+	if err := p.planner.PlanProvisioning(ctx, results); err != nil {
 		return reconciler.Result{}, err
 	}
 	return reconciler.Result{RequeueAfter: singleton.RequeueImmediately}, nil
@@ -382,7 +395,42 @@ func (p *Provisioner) NewScheduler(
 	return scheduler.NewScheduler(ctx, p.kubeClient, nodePools, p.cluster, stateNodes, topology, instanceTypes, daemonSetPods, p.recorder, p.clock, volumeReqs, allocator, deletingPodUIDs, predictionStore, opts...), nil
 }
 
+// Schedule simulates scheduling the pending pods and the pods on deleting nodes, then records the decision: which pods
+// were schedulable, and which existing nodes are nominated for them.
 func (p *Provisioner) Schedule(ctx context.Context) (scheduler.Results, error) {
+	results, err := p.Simulate(ctx)
+	if err != nil {
+		return scheduler.Results{}, err
+	}
+	p.RecordDecisions(ctx, results)
+	return results, nil
+}
+
+// RecordDecisions marks in cluster state when the results' pods were found schedulable, and nominates the existing
+// nodes the results place pods on. Schedule calls it; a planner that simulates first and decides later calls it once
+// it chooses to act on the results.
+func (p *Provisioner) RecordDecisions(ctx context.Context, results scheduler.Results) {
+	p.MarkSchedulingDecisions(ctx, results)
+	results.Record(ctx, p.recorder, p.cluster)
+}
+
+// MarkSchedulingDecisions marks in cluster state when the results' pods were found schedulable or unschedulable,
+// without nominating any node.
+func (p *Provisioner) MarkSchedulingDecisions(ctx context.Context, results scheduler.Results) {
+	// Mark in memory when these pods were marked as schedulable or when we made a decision on the pods.
+	// Virtual buffer pods are excluded — they never exist in etcd, so their entries would never be
+	// cleaned up and would leak memory when buffers are deleted or scaled down.
+	p.cluster.MarkPodSchedulingDecisions(ctx,
+		filterVirtualPodErrors(results.PodErrors),
+		filterVirtualPodMapping(results.NodePoolToPodMapping()),
+		// Only passing existing nodes here and not new nodeClaims because
+		// these nodeClaims don't have a name until they are created
+		filterVirtualPodMapping(results.ExistingNodeToPodMapping()))
+}
+
+// Simulate computes a provisioning decision without recording it: it writes nothing to the API server and nominates
+// nothing in cluster state.
+func (p *Provisioner) Simulate(ctx context.Context) (scheduler.Results, error) {
 	defer metrics.Measure(scheduler.DurationSeconds, map[string]string{scheduler.ControllerLabel: injection.GetControllerName(ctx)})()
 	start := time.Now()
 
@@ -438,6 +486,7 @@ func (p *Provisioner) Schedule(ctx context.Context) (scheduler.Results, error) {
 	if err != nil {
 		if errors.Is(err, ErrNodePoolsNotFound) {
 			log.FromContext(ctx).Info("no dynamic nodepools found")
+			// Recorded here, not by RecordDecisions, because the empty results returned below carry no pod errors.
 			p.cluster.MarkPodSchedulingDecisions(ctx, lo.SliceToMap(pods, func(p *corev1.Pod) (*corev1.Pod, error) {
 				return p, fmt.Errorf("no dynamic nodepools found")
 			}), nil, nil)
@@ -479,16 +528,6 @@ func (p *Provisioner) Schedule(ctx context.Context) (scheduler.Results, error) {
 			"duration", time.Since(start),
 		).Info("found provisionable pod(s)")
 	}
-	// Mark in memory when these pods were marked as schedulable or when we made a decision on the pods.
-	// Virtual buffer pods are excluded — they never exist in etcd, so their entries would never be
-	// cleaned up and would leak memory when buffers are deleted or scaled down.
-	p.cluster.MarkPodSchedulingDecisions(ctx,
-		filterVirtualPodErrors(results.PodErrors),
-		filterVirtualPodMapping(results.NodePoolToPodMapping()),
-		// Only passing existing nodes here and not new nodeClaims because
-		// these nodeClaims don't have a name until they are created
-		filterVirtualPodMapping(results.ExistingNodeToPodMapping()))
-	results.Record(ctx, p.recorder, p.cluster)
 	return results, nil
 }
 

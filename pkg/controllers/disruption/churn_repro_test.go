@@ -1,6 +1,8 @@
 package disruption_test
 
-// Reproduces the provisioning/consolidation churn mechanism against upstream code.
+// Reproduces the provisioning/consolidation churn mechanism with provisioning done outside the planner
+// (ExpectProvisioned), as upstream's separate provisioning loop does. pkg/controllers/planner/repros_test.go runs the
+// same scenario through the planner, which makes one joint move instead.
 //
 // Scenario (from the single-actor consolidation paper's worked example):
 //   - Node A (general purpose, 4 vCPU / 16 GiB) is underutilized: its two pods use 0.5 vCPU and 8 GiB.
@@ -13,7 +15,7 @@ package disruption_test
 //     it once, and deleted A.
 //
 // Uses the real provisioner, the real NodeClaim consolidatable-condition controller for N, and the real disruption
-// methods and validator (NewMethodsWithRealValidator), including the 15 s validation wait.
+// methods, whose moves wait 15 s before their predicates are checked.
 
 import (
 	"fmt"
@@ -79,8 +81,8 @@ func cheapestFitting(its []*cloudprovider.InstanceType, pods ...*corev1.Pod) *cl
 	return fitting[0]
 }
 
-// runDisruption runs one disruption reconcile with the real validator. If a method blocks on the 15 s validation
-// wait, it steps the fake clock past it.
+// runDisruption runs one disruption reconcile. If the pass blocks on the moves' 15 s wait, it steps the fake clock
+// past it.
 func runDisruption() {
 	GinkgoHelper()
 	finished := atomic.Bool{}
@@ -118,8 +120,7 @@ var _ = Describe("Churn repro", func() {
 		cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{general4x16, memory4x32, general8x32}
 		ExpectSingletonReconciled(ctx, pricingController)
 
-		disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-			disruption.WithMethods(NewMethodsWithRealValidator()...))
+		disruptionController = newController(env.Client, prov, queue, true)
 		nodePool = test.NodePool(v1.NodePool{
 			ObjectMeta: metav1.ObjectMeta{Name: "default"},
 			Spec: v1.NodePoolSpec{Disruption: v1.Disruption{
@@ -194,7 +195,7 @@ var _ = Describe("Churn repro", func() {
 		report("step1b: consolidation simulation of deleting A (P pending) -> 1 new NodeClaim for %v, options %v", simAPods, simAOptions)
 
 		runDisruption()
-		Expect(queue.GetCommands()).To(BeEmpty(), "consolidation does not act on A while P is pending")
+		Expect(queue.GetMoves()).To(BeEmpty(), "consolidation does not act on A while P is pending")
 		unconsolidatable := churnEvents(karpevents.Unconsolidatable)
 		report("step1b: disruption with P pending -> no command; Unconsolidatable events: %v", unconsolidatable)
 		Expect(unconsolidatable).To(ContainElement("Can't replace with a cheaper node"))
@@ -245,21 +246,21 @@ var _ = Describe("Churn repro", func() {
 		for _, m := range churnEvents(karpevents.ConsolidationRejected) {
 			report("step3: rejected: %s", m)
 		}
-		cmds := queue.GetCommands()
+		cmds := queue.GetMoves()
 		Expect(cmds).To(HaveLen(1))
 		cmd := cmds[0]
 		Expect(cmd.Decision()).To(Equal(disruption.ReplaceDecision))
-		Expect(lo.Map(cmd.Candidates, func(c *disruption.Candidate, _ int) string { return c.Name() })).
+		Expect(lo.Map(cmd.Sources(), func(c *disruption.Candidate, _ int) string { return c.Name() })).
 			To(ConsistOf(nodeA.Name, nodeN.Name))
-		Expect(cmd.Replacements).To(HaveLen(1))
+		Expect(cmd.Launches()).To(HaveLen(1))
 		method := cmd.ConsolidationType()
-		Expect(cmd.Method).To(BeAssignableToTypeOf(&disruption.MultiNodeConsolidation{}))
+		Expect(cmd.ConsolidationType()).To(Equal(disruption.MultiNodeConsolidationType.Name))
 
-		cOptions := cmd.Replacements[0].InstanceTypeOptions
+		cOptions := cmd.Launches()[0].InstanceTypeOptions
 		cNames := lo.Map(cOptions, func(it *cloudprovider.InstanceType, _ int) string { return it.Name })
 		Expect(cNames).To(Equal([]string{memory4x32.Name}), "only types cheaper than A+N survive the price filter")
 		cType := cOptions[0]
-		cPods := lo.Map(cmd.Replacements[0].Pods, func(p *corev1.Pod, _ int) string { return p.Name })
+		cPods := lo.Map(cmd.Launches()[0].Pods, func(p *corev1.Pod, _ int) string { return p.Name })
 		Expect(cPods).To(ConsistOf(aPods[0].Name, aPods[1].Name, podP.Name))
 
 		// Evictions: every reschedulable pod bound to a candidate node.
@@ -275,7 +276,7 @@ var _ = Describe("Churn repro", func() {
 		ncC, ok := lo.Find(ExpectNodeClaims(ctx, env.Client), func(nc *v1.NodeClaim) bool { return nc.Name != ncA.Name && nc.Name != ncN.Name })
 		Expect(ok).To(BeTrue(), "replacement NodeClaim C was created")
 		report("step3: method=%s decision=%s candidates=[A,N] (source $%.3f) -> C options=%v ($%.3f), C NodeClaim=%s; pods on C=%v; evicted=%v; estimated savings $%.3f",
-			method, cmd.Decision(), cmd.SourceCost(), cNames, churnPrice(cType), ncC.Name, cPods, evicted, cmd.EstimatedSavings())
+			method, cmd.Decision(), cmd.SourceCost(), cNames, churnPrice(cType), ncC.Name, cPods, evicted, cmd.Savings())
 
 		// ---- Step 4: compare with the single-planner alternative. ----
 		typeB := cheapestFitting(cloudProvider.InstanceTypes, append([]*corev1.Pod{podP}, aPods...)...)
