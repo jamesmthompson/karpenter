@@ -4709,6 +4709,38 @@ var _ = Describe("Consolidation", func() {
 			Entry("generating one after the other, single-nodeclaim consolidation doesn't generate", true),
 			Entry("generating at once, its moves are dropped", false),
 		)
+		It("returns the largest move found when the generation budget stops the search", func() {
+			// Without a budget the search merges all 3 nodes (previous spec). The budget allows one step of the binary
+			// search (the deadline, the check before the method and one check per step, one second each): the first
+			// 2 nodes consolidate, and the budget stops the search before it tries all 3.
+			rs := test.ReplicaSet()
+			ExpectApplied(ctx, env.Client, rs)
+			pods := test.Pods(3, test.PodOptions{
+				ObjectMeta: metav1.ObjectMeta{Labels: labels,
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion:         "apps/v1",
+							Kind:               "ReplicaSet",
+							Name:               rs.Name,
+							UID:                rs.UID,
+							Controller:         new(true),
+							BlockOwnerDeletion: new(true),
+						},
+					}}})
+			ExpectApplied(ctx, env.Client, rs, pods[0], pods[1], pods[2], nodeClaims[0], nodes[0], nodeClaims[1], nodes[1], nodeClaims[2], nodes[2], nodePool)
+			for i := range pods {
+				ExpectManualBinding(ctx, env.Client, pods[i], nodes[i])
+			}
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{nodes[0], nodes[1], nodes[2]}, []*v1.NodeClaim{nodeClaims[0], nodeClaims[1], nodeClaims[2]})
+			c := budgetedController(3*time.Second, plannerMethod[*disruption.MultiNodeConsolidation]())
+			ExpectSingletonReconciled(ctx, c)
+
+			Expect(c.LastGeneration()).To(Equal(disruption.GenerationOutcome{BudgetHit: true, StoppedIn: []string{"multi"}}))
+			moves := queue.GetMoves()
+			Expect(moves).To(HaveLen(1))
+			Expect(moves[0].ConsolidationType()).To(Equal("multi"))
+			Expect(moves[0].Sources()).To(HaveLen(2))
+		})
 	})
 	Context("Node Lifetime Consideration", func() {
 		var nodeClaims []*v1.NodeClaim
