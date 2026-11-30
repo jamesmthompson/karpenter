@@ -17,7 +17,6 @@ limitations under the License.
 package disruption
 
 import (
-	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -165,6 +164,10 @@ type Move struct {
 	// placed are source pods the move didn't plan for that a destinations check before step 1 or 2 found a place for.
 	// Before step 3 they are evicted with the rest.
 	placed sets.Set[types.UID]
+	// results are the passes of the move's checks that store them, by check name (Move.Check).
+	results map[string]*checkResult
+	// destKeys is what the move's last destinations check read.
+	destKeys read
 }
 
 // Reason is the disruption reason the move's deletions are budgeted against (its generator's).
@@ -550,28 +553,6 @@ func (m *Move) LogValues() []any {
 		"disrupted-nodes", candidateNodes,
 		"replacement-nodes", replacementNodes,
 	}
-}
-
-// Check evaluates the move's predicate before a step: the checks that run before that step, in order, all reading one
-// snapshot. s is the execution round's snapshot; if it is nil, the first check that runs takes one. The first failing
-// check stops the move with a *PredicateError naming it.
-func (m *Move) Check(ctx context.Context, s *Snapshot, step Step) error {
-	for _, c := range m.Predicate {
-		if !lo.Contains(c.Steps, step) {
-			continue
-		}
-		if s == nil && c.from != nil {
-			s = c.from.Snapshot()
-			s.v.sync(ctx, c.from.kubeClient)
-		}
-		if err := c.Run(ctx, s, m, step); err != nil {
-			if f, ok := lo.ErrorsAs[*checkFailure](err); ok {
-				return &PredicateError{Check: c.Name, Step: step, Err: f.err}
-			}
-			return err
-		}
-	}
-	return nil
 }
 
 // Footprint is everything a move reads or writes that another move could also touch. It is derived from the move's

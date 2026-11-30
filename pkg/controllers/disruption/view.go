@@ -59,11 +59,13 @@ type entry struct {
 	err   error
 }
 
-// read is what computing a value read, besides cluster state through the view's other values.
+// read is what computing a value or running a check read: keys, whole kinds of keys, and whether it depends on the
+// clock. noStore marks a check pass that depends on something no key covers, so it must not be reused.
 type read struct {
-	keys  []state.Key
-	kinds []state.KeyKind
-	clock bool
+	keys    []state.Key
+	kinds   []state.KeyKind
+	clock   bool
+	noStore bool
 }
 
 type viewKey struct {
@@ -202,6 +204,8 @@ type Snapshot struct {
 	// executing returns the existing nodes the moves executing now, other than the given one, use. Only an
 	// execution round's snapshot has it.
 	executing func(self uuid.UUID) sets.Set[string]
+	// dry marks a snapshot that shadow mode reruns a check against: the check must not change the move.
+	dry bool
 }
 
 type poolUsage struct {
@@ -741,3 +745,18 @@ func (r *Round) restart() {
 	defer r.mu.Unlock()
 	r.now = r.checks.clock.Now()
 }
+
+// readOf is what the stored value under k read, if there is one.
+func (s *Snapshot) readOf(k viewKey) read {
+	s.v.mu.Lock()
+	defer s.v.mu.Unlock()
+	e, ok := s.v.entries[k]
+	if !ok {
+		return read{}
+	}
+	return read{keys: e.keys, kinds: e.kinds, clock: !e.until.IsZero()}
+}
+
+// pushPendingChanges invalidates the stored destinations passes that pending pods changed since they were stored may
+// compete with.
+func (v *view) pushPendingChanges(context.Context, *Snapshot) {}

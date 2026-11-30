@@ -82,6 +82,40 @@ var _ = Describe("Emptiness", func() {
 		nodeClaim2.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
 		disruption.EligibleNodes.Reset()
 	})
+	Context("Stored check results", func() {
+		It("reuses the sources pass after the move's own taint, and runs it again when a pod binds", func() {
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+			emptiness := disruption.NewEmptiness(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
+			candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, emptiness.ShouldDisrupt, emptiness.Class(), queue)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(candidates).To(HaveLen(1))
+			moves, err := emptiness.Generate(ctx, map[string]int{nodePool.Name: 10}, candidates...)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(moves).To(HaveLen(1))
+			disruption.ResetCounters()
+			Expect(moves[0].Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+			Expect(disruption.Counters()["check-runs/sources"]).To(BeEquivalentTo(1))
+
+			// The move's own step 1: the disruption taint. The node's key changes, its fingerprint doesn't.
+			node = ExpectExists(ctx, env.Client, node)
+			node.Spec.Taints = append(node.Spec.Taints, v1.DisruptedNoScheduleTaint)
+			ExpectApplied(ctx, env.Client, node)
+			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
+			Expect(moves[0].Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+			Expect(disruption.Counters()["check-reused/sources"]).To(BeEquivalentTo(1))
+			Expect(disruption.Counters()["check-runs/sources"]).To(BeEquivalentTo(1))
+
+			// A pod binds: the fingerprint changes, the check runs again and the node is no longer empty.
+			pod := test.Pod()
+			ExpectApplied(ctx, env.Client, pod)
+			ExpectManualBinding(ctx, env.Client, pod, node)
+			ExpectPodsStateUpdated(pod)
+			err = moves[0].Check(ctx, nil, disruption.StepLaunch)
+			Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckSources), "%v", err)
+			Expect(disruption.Counters()["check-runs/sources"]).To(BeEquivalentTo(2))
+		})
+	})
 	Context("Metrics", func() {
 		It("should correctly report eligible nodes", func() {
 			pod := test.Pod()
