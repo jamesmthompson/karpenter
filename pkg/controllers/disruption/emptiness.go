@@ -127,3 +127,6 @@ func (e *Emptiness) ConsolidationType() string {
 func (e *Emptiness) Priority() Priority { return PriorityCost }
 
 func (e *Emptiness) Delay() time.Duration { return e.delay }
+
+// maxSources: an emptiness move deletes one node (skipGeneration).
+func (e *Emptiness) maxSources() int { return 1 }

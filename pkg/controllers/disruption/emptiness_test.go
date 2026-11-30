@@ -432,6 +432,38 @@ var _ = Describe("Emptiness", func() {
 				metrics.ReasonLabel: "drifted",
 			})
 		})
+		It("doesn't generate when a drift move needs the NodePool's whole budget", func() {
+			// node is drifted, node2 empty; the budget allows one disruption. The drift move outranks every emptiness
+			// move and needs that one, so emptiness doesn't generate.
+			nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "1"}}
+			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, nodeClaim2, node2)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node, node2}, []*v1.NodeClaim{nodeClaim, nodeClaim2})
+			disruption.ResetCounters()
+			ExpectSingletonReconciled(ctx, disruptionController)
+
+			Expect(disruption.Counters()["generation-skipped/empty"]).To(BeEquivalentTo(1))
+			moves := queue.GetMoves()
+			Expect(moves).To(HaveLen(1))
+			Expect(moves[0].Reason()).To(Equal(v1.DisruptionReasonDrifted))
+			Expect(moves[0].SourceNodeNames()).To(ConsistOf(node.Name))
+			ExpectTaintedNodeCount(ctx, env.Client, 1)
+		})
+		It("generates when the drift move leaves budget for an emptiness move", func() {
+			// As above, but the budget allows two disruptions: emptiness generates, and node2's move runs too.
+			nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "2"}}
+			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, nodeClaim2, node2)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node, node2}, []*v1.NodeClaim{nodeClaim, nodeClaim2})
+			disruption.ResetCounters()
+			ExpectSingletonReconciled(ctx, disruptionController)
+
+			Expect(disruption.Counters()).ToNot(HaveKey("generation-skipped/empty"))
+			moves := queue.GetMoves()
+			Expect(lo.Map(moves, func(m *disruption.Move, _ int) v1.DisruptionReason { return m.Reason() })).To(
+				ConsistOf(v1.DisruptionReasonDrifted, v1.DisruptionReasonEmpty))
+			ExpectTaintedNodeCount(ctx, env.Client, 2)
+		})
 		It("should ignore nodes without the consolidatable status condition", func() {
 			_ = nodeClaim.StatusConditions().Clear(v1.ConditionTypeConsolidatable)
 			ExpectApplied(ctx, env.Client, nodeClaim, node, nodePool)

@@ -141,6 +141,19 @@ higher-ranked one needs. Moves of every reason count against a NodePool's budget
 marked for deletion. Two moves that add nodes in the same NodePool and recheck its limits still run one
 after the other. A move that is not rechecked (a provisioning move) waits for nothing.
 
+**Generation that can't be admitted is skipped** (`skipGeneration`, controller.go). Before emptiness, multi-node or
+single-node consolidation generates, the controller checks whether the moves already in the pass's plan that rank
+above every move it could make need all the budget left for its reason in each NodePool of its candidates. If they do,
+it doesn't generate. A plan move ranks above all of them when its priority vector is higher, or the vector is the same
+and it places pending pods (these methods' moves place none), or the vector is the same and it saves more than any of
+their moves could: the sum of the highest candidate prices, one for emptiness and single-node, up to 100 for
+multi-node. Equal savings don't count, since score breaks that tie only once the round scores the plan. A candidate
+that is not initialized needs no budget, so a method with one always generates. When budgets don't bind, nothing
+changes. When they do, the skipped method's moves would each have waited for those higher-ranked moves and then been
+stopped by their budget check or deferred; they would have run only if a higher-ranked move gave its share back (its
+predicate stopped it, it was deferred or failed) or the budget grew during the wait. Those fallbacks now wait for the
+next pass.
+
 ## What a predicate checks
 
 A move's actions say what it depends on: the nodes it removes or reboots (with their candidates), the NodeClaims it
@@ -270,7 +283,7 @@ a spec that recorded one.
 
 **Counters** (`disruption.Counters`, for the benchmark and tests): `check-runs/<check>`, `check-reused/<check>`,
 `view-recomputes/<kind>`, `invalidations/<key kind>`, `fingerprint-matches/<kind>`, `step-reruns/<check>`,
-`claim-reruns`, `multinode-skipped-unchanged`, and for the inequalities `inequality-comparisons/<check>` (passes an
+`claim-reruns`, `multinode-skipped-unchanged`, `generation-skipped/<consolidation type>`, and for the inequalities `inequality-comparisons/<check>` (passes an
 inequality judged), `inequality-cheap-comparisons/<check>`, `kept-by-inequality/<check>`,
 `broken-by-inequality/<check>` and `fallbacks-to-full/<check>`.
 
@@ -349,6 +362,10 @@ fails on upstream main.
   narrowed savings.
 - **Static reservations at execution.** The node count is reserved in step 2, not while planning.
 - **Reboots at execution.** The reboot is handed off when the move executes, not while repair plans it.
+- **Skipped generation.** A cost method whose every move would need budget that higher-ranked moves of the pass already
+  need doesn't generate (see "Which moves run"). Today a later method still runs when an earlier one's command fails
+  validation in the same pass; here, when the higher-ranked moves need the whole budget, that fallback comes one
+  pass later, and the skipped method's moves emit no ConsolidationRejected events for the budget.
 - **Multi-node consolidation is bounded.** It searches for at most `MultiNodeTimeBudget` (2s) per pass instead of a
   minute, and skips the search when its candidates (each node with its pods, its queue membership and its NodePool)
   haven't changed since it last found nothing, for up to 5 minutes, as `ConsolidationState` forces a search at least
