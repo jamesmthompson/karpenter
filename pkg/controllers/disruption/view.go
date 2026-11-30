@@ -501,39 +501,46 @@ func (s *Snapshot) Source(ctx context.Context, src *Candidate, class string) (*C
 	return cand, nil
 }
 
-// Budgets returns the disruption budgets left for reason in each NodePool (disruptionBudgets). Each NodePool's budget
-// is computed from its own nodes, and recomputed only when one of them, or the NodePool, changed.
+// Budgets returns the disruption budgets left for reason in each NodePool (disruptionBudgets). The shared view reads
+// each NodePool's budget count as cluster state keeps it (state.Cluster.BudgetCount), so a read costs O(NodePools)
+// and waits for no other reader; a frozen view counts its own copies.
 func (s *Snapshot) Budgets(ctx context.Context, reason v1.DisruptionReason) (map[string]int, error) {
 	pools, err := s.nodePools(ctx)
 	if err != nil {
 		return nil, err
 	}
-	m, err := s.members()
-	if err != nil {
-		return nil, err
+	var m *members
+	if s.v.frozen {
+		if m, err = s.members(); err != nil {
+			return nil, err
+		}
+	} else if shadowEnabled() {
+		shadowCompared.Add(1)
+		if err := s.ch.cluster.VerifyBudgetCounts(); err != nil {
+			shadowMismatch("budget counts: %v", err)
+		}
 	}
 	out := make(map[string]int, len(pools.byName))
 	for name, np := range pools.byName {
-		val, err := s.v.get(viewKey{kind: "budget", a: string(reason), b: name}, s.now(), func() (any, read, error) {
-			numNodes, disrupting := s.poolBudgetStats(name, m.byPool[name], reason)
-			b := max(np.MustGetAllowedDisruptions(s.clock, numNodes, reason)-disrupting, 0)
-			return b, read{keys: []state.Key{state.PoolKey(name), state.NodePoolSpecKey(name), state.NodeSetKey}, clock: true}, nil
-		}, func(a, b any) bool { return a.(int) == b.(int) })
-		if err != nil {
-			return nil, err
+		var numNodes, disrupting int
+		if s.v.frozen {
+			numNodes, disrupting = s.poolBudgetStats(name, m.byPool[name], reason)
+		} else {
+			count := s.ch.cluster.BudgetCount(name)
+			numNodes, disrupting = count.Nodes, count.DisruptingFor(reason)
 		}
-		out[name] = val.(int)
+		out[name] = max(np.MustGetAllowedDisruptions(s.clock, numNodes, reason)-disrupting, 0)
 	}
 	return out, nil
 }
 
-// poolBudgetStats counts a NodePool's nodes towards its disruption budgets and those already being disrupted
-// (NodePoolStatsFromNodes). The shared view reads them from cluster state, under its read lock and without copying
-// nodes; a frozen view reads its own copies.
+// poolBudgetStats counts a frozen view's copies of a NodePool's nodes towards its disruption budgets, and those already
+// being disrupted (NodePoolStatsFromNodes).
 func (s *Snapshot) poolBudgetStats(pool string, ids []string, reason v1.DisruptionReason) (numNodes, disrupting int) {
-	add := func(n *state.StateNode) {
-		if n.Labels()[v1.NodePoolLabelKey] != pool {
-			return
+	for _, id := range ids {
+		n, ok := s.v.nodes[id]
+		if !ok || n.Labels()[v1.NodePoolLabelKey] != pool {
+			continue
 		}
 		if counts, disrupts := budgetFacts(n, reason); counts {
 			numNodes++
@@ -542,15 +549,6 @@ func (s *Snapshot) poolBudgetStats(pool string, ids []string, reason v1.Disrupti
 			}
 		}
 	}
-	if s.v.frozen {
-		for _, id := range ids {
-			if n, ok := s.v.nodes[id]; ok {
-				add(n)
-			}
-		}
-		return numNodes, disrupting
-	}
-	s.ch.cluster.ReadNodes(ids, add)
 	return numNodes, disrupting
 }
 
