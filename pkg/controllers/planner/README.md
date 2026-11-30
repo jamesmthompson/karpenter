@@ -242,7 +242,8 @@ The design is `scoped_invalidation_design.md` in the planner analysis notes. In 
   pending pods. Budgets are not stored: cluster state keeps each NodePool's budget count (its nodes that count towards
   its size, and those disrupting or not ready, `state.Cluster.BudgetCount`), recounting a node whenever a change records
   its key, under its own small lock. So reading a NodePool's budget costs O(1) and waits for no reader of cluster
-  state; shadow mode recounts every node and compares. Values that depend on the clock are
+  state; shadow mode recounts every node and compares. Planning's `BuildDisruptionBudgetMapping` reads the same counts
+  instead of copying every node. Values that depend on the clock are
   valid only at the instant they were computed: every check of an execution round reads at the round's start. The
   NodePools with their instance types, and the pending pods (which include capacity buffers' virtual pods and depend
   on volumes, which record no keys), are read again in every round.

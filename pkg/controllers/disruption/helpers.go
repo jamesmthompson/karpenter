@@ -366,40 +366,32 @@ func budgetFacts(node *state.StateNode, reason v1.DisruptionReason) (counts, dis
 	return f.Counts, f.DisruptingFor(reason)
 }
 
-// BuildDisruptionBudgetMapping returns the disruption budgets left for reason in each NodePool (disruptionBudgets), and
-// publishes them as metrics and NodePoolBlockedForDisruptionReason events. Planning calls it; checks read
-// Snapshot.Budgets, which publishes nothing.
+// BuildDisruptionBudgetMapping returns the disruption budgets left for reason in each NodePool: the most its budgets
+// allow, less the nodes already being disrupted, counted as NodePoolStatsFromNodes counts them (cluster state keeps
+// these counts, state.Cluster.BudgetCount). It publishes them as metrics and NodePoolBlockedForDisruptionReason
+// events. Planning calls it; checks read Snapshot.Budgets, which publishes nothing.
 func BuildDisruptionBudgetMapping(ctx context.Context, cluster *state.Cluster, clk clock.Clock, kubeClient client.Client, cloudProvider cloudprovider.CloudProvider, recorder events.Recorder, reason v1.DisruptionReason) (map[string]int, error) {
-	nodes := cluster.DeepCopyNodes()
 	nodePools, err := nodepoolutils.ListManaged(ctx, kubeClient, cloudProvider)
 	if err != nil {
 		return map[string]int{}, fmt.Errorf("listing node pools, %w", err)
 	}
-	numNodes, disrupting := NodePoolStatsFromNodes(nodes, reason)
+	out := map[string]int{}
 	for _, nodePool := range nodePools {
-		allowedDisruptions := nodePool.MustGetAllowedDisruptions(clk, numNodes[nodePool.Name], reason)
+		count := cluster.BudgetCount(nodePool.Name)
+		numNodes, disrupting := count.Nodes, count.DisruptingFor(reason)
+		allowedDisruptions := nodePool.MustGetAllowedDisruptions(clk, numNodes, reason)
 		NodePoolAllowedDisruptions.Set(float64(allowedDisruptions), map[string]string{
 			metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: strings.ToLower(string(reason)),
 		})
-		NodePoolNodesConsumingBudgets.Set(float64(disrupting[nodePool.Name]), map[string]string{
+		NodePoolNodesConsumingBudgets.Set(float64(disrupting), map[string]string{
 			metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: strings.ToLower(string(reason)),
 		})
-		if numNodes[nodePool.Name] != 0 && allowedDisruptions == 0 {
+		if numNodes != 0 && allowedDisruptions == 0 {
 			recorder.Publish(disruptionevents.NodePoolBlockedForDisruptionReason(nodePool, reason))
 		}
+		out[nodePool.Name] = max(allowedDisruptions-disrupting, 0)
 	}
-	return disruptionBudgets(clk, nodePools, nodes, reason), nil
-}
-
-// disruptionBudgets maps each NodePool to the number of disruptions for reason it still allows: the most its budgets
-// allow, less the nodes already being disrupted (NodePoolStatsFromNodes).
-func disruptionBudgets(clk clock.Clock, nodePools []*v1.NodePool, nodes []*state.StateNode, reason v1.DisruptionReason) map[string]int {
-	numNodes, disrupting := NodePoolStatsFromNodes(nodes, reason)
-	out := map[string]int{}
-	for _, nodePool := range nodePools {
-		out[nodePool.Name] = lo.Max([]int{nodePool.MustGetAllowedDisruptions(clk, numNodes[nodePool.Name], reason) - disrupting[nodePool.Name], 0})
-	}
-	return out
+	return out, nil
 }
 
 // templateCompatible reports whether the NodePool template could launch into the offering. An offering outside its
