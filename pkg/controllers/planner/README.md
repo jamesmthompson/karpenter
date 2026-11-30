@@ -238,8 +238,11 @@ The design is `scoped_invalidation_design.md` in the planner analysis notes. In 
 - **Pull.** A stored value or pass keeps the version read before its first read and its keys. It is valid while the
   epoch is the same and no key changed after that version: a check on reuse, O(keys), with no index to maintain.
 - **The view** (view.go). One per cluster, shared by every check. A node copy per `Node` key (checks no longer copy
-  every node), a candidate per node and class, a budget per NodePool and reason computed from that NodePool's nodes,
-  an in-flight candidate per node, each node's pods, PDBs, NodePools, pending pods. Values that depend on the clock are
+  every node), a candidate per node and class, an in-flight candidate per node, each node's pods, PDBs, NodePools,
+  pending pods. Budgets are not stored: cluster state keeps each NodePool's budget count (its nodes that count towards
+  its size, and those disrupting or not ready, `state.Cluster.BudgetCount`), recounting a node whenever a change records
+  its key, under its own small lock. So reading a NodePool's budget costs O(1) and waits for no reader of cluster
+  state; shadow mode recounts every node and compares. Values that depend on the clock are
   valid only at the instant they were computed: every check of an execution round reads at the round's start. The
   NodePools with their instance types, and the pending pods (which include capacity buffers' virtual pods and depend
   on volumes, which record no keys), are read again in every round.

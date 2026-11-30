@@ -188,3 +188,85 @@ var _ = Describe("Keyed changes", func() {
 		Expect(changed(state.PoolKey(nodePool.Name))).To(HaveLen(1))
 	})
 })
+
+var _ = Describe("Budget counts", func() {
+	var nodeClaim *v1.NodeClaim
+	var node *corev1.Node
+
+	// expectCount checks a NodePool's kept budget count, and that it matches a recount of every node.
+	expectCount := func(pool string, want state.BudgetCount) {
+		GinkgoHelper()
+		Expect(cluster.BudgetCount(pool)).To(Equal(want))
+		Expect(cluster.VerifyBudgetCounts()).To(Succeed())
+	}
+	// initialize marks the node initialized; ExpectMakeNodesInitialized replaces the node it is given.
+	initialize := func() {
+		nodes := []*corev1.Node{node}
+		ExpectMakeNodesInitialized(ctx, env.Client, env.Clock, nodes...)
+		node = nodes[0]
+	}
+	update := func() {
+		ExpectApplied(ctx, env.Client, nodeClaim, node)
+		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
+		ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
+	}
+
+	BeforeEach(func() {
+		nodeClaim, node = test.NodeClaimAndNode(v1.NodeClaim{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+				v1.NodePoolLabelKey:            nodePool.Name,
+				corev1.LabelInstanceTypeStable: cloudProvider.InstanceTypes[0].Name,
+			}},
+			Status: v1.NodeClaimStatus{ProviderID: test.RandomProviderID()},
+		})
+		ExpectApplied(ctx, env.Client, nodeClaim, node)
+		initialize()
+		update()
+	})
+
+	It("counts an initialized node, and follows marks for deletion and readiness", func() {
+		expectCount(nodePool.Name, state.BudgetCount{Nodes: 1})
+
+		cluster.MarkForDeletion(node.Spec.ProviderID)
+		expectCount(nodePool.Name, state.BudgetCount{Nodes: 1, Disrupting: 1, DisruptingOrNotReady: 1})
+		Expect(cluster.BudgetCount(nodePool.Name).DisruptingFor(v1.DisruptionReasonUnhealthy)).To(Equal(1))
+		cluster.UnmarkForDeletion(node.Spec.ProviderID)
+		expectCount(nodePool.Name, state.BudgetCount{Nodes: 1})
+
+		// A NotReady node counts against every reason's budget but Unhealthy's.
+		node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+		update()
+		expectCount(nodePool.Name, state.BudgetCount{Nodes: 1, DisruptingOrNotReady: 1})
+		Expect(cluster.BudgetCount(nodePool.Name).DisruptingFor(v1.DisruptionReasonUnhealthy)).To(Equal(0))
+		Expect(cluster.BudgetCount(nodePool.Name).DisruptingFor(v1.DisruptionReasonDrifted)).To(Equal(1))
+	})
+	It("moves a node's count when its NodePool label changes, and drops it when it is no longer managed", func() {
+		node.Labels[v1.NodePoolLabelKey] = "other"
+		nodeClaim.Labels[v1.NodePoolLabelKey] = "other"
+		update()
+		expectCount(nodePool.Name, state.BudgetCount{})
+		expectCount("other", state.BudgetCount{Nodes: 1})
+
+		cluster.DeleteNodeClaim(nodeClaim.Name)
+		expectCount("other", state.BudgetCount{})
+	})
+	It("drops a deleted node, and every count on Reset", func() {
+		cluster.MarkForDeletion(node.Spec.ProviderID)
+		cluster.DeleteNode(node.Name)
+		cluster.DeleteNodeClaim(nodeClaim.Name)
+		expectCount(nodePool.Name, state.BudgetCount{})
+
+		nodeClaim2, node2 := test.NodeClaimAndNode(v1.NodeClaim{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: nodePool.Name,
+				corev1.LabelInstanceTypeStable: cloudProvider.InstanceTypes[0].Name}},
+			Status: v1.NodeClaimStatus{ProviderID: test.RandomProviderID()},
+		})
+		nodeClaim, node = nodeClaim2, node2
+		ExpectApplied(ctx, env.Client, nodeClaim, node)
+		initialize()
+		update()
+		expectCount(nodePool.Name, state.BudgetCount{Nodes: 1})
+		cluster.Reset()
+		expectCount(nodePool.Name, state.BudgetCount{})
+	})
+})

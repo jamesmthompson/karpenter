@@ -108,6 +108,9 @@ type Cluster struct {
 	// changes records the version at which each key last changed (changed). NodePoolState records its changes in it
 	// too.
 	changes *changeLog
+	// budgets is each NodePool's nodes as its disruption budgets count them, recounted for every node a change
+	// touches (changed).
+	budgets *budgetCounts
 }
 
 // Version is the global sequence of changes: every change to cluster state increments it (nodes, NodeClaims, pods,
@@ -117,8 +120,12 @@ type Cluster struct {
 func (c *Cluster) Version() uint64 { return c.changes.version.Load() }
 
 // changed records a change to cluster state that touched keys. Callers hold c.mu, so a reader that read the version
-// before its first read sees either the old state or a newer version.
-func (c *Cluster) changed(keys ...Key) { c.changes.record(keys...) }
+// before its first read sees either the old state or a newer version. The NodePools' budget counts are recounted for
+// the nodes keys name before the version moves, so a reader never sees a newer version with older counts.
+func (c *Cluster) changed(keys ...Key) {
+	c.recountBudgets(keys)
+	c.changes.record(keys...)
+}
 
 // membership describes, for providerIDs, whether cluster state has each node and its NodePool. A change that changes it
 // also records NodeSet. c.mu must be held.
@@ -151,18 +158,6 @@ func (c *Cluster) DeepCopyNode(providerID string) *StateNode {
 		return n.DeepCopy()
 	}
 	return nil
-}
-
-// ReadNodes calls fn for each state node with one of providerIDs, under cluster state's read lock. fn must not keep
-// the node or change it.
-func (c *Cluster) ReadNodes(providerIDs []string, fn func(*StateNode)) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	for _, id := range providerIDs {
-		if n, ok := c.nodes[id]; ok {
-			fn(n)
-		}
-	}
 }
 
 // NodeMembers returns the provider ID of every state node with its NodePool ("" for none), without copying nodes.
@@ -209,6 +204,7 @@ func NewCluster(clk clock.Clock, client client.Client, cloudProvider cloudprovid
 	nodePoolState.changes = changes
 	return &Cluster{
 		changes:                   changes,
+		budgets:                   newBudgetCounts(),
 		repairPolicyMatcher:       o.repairPolicyMatcher,
 		clock:                     clk,
 		kubeClient:                client,
@@ -429,7 +425,8 @@ func (c *Cluster) UpdateBufferPodCounts(counts map[string]int) {
 			keys = append(keys, NodeKey(id))
 		}
 	}
-	defer c.changed(keys...)
+	// Buffer pod counts don't change budget counts, and c.mu isn't held, so this records the keys without changed.
+	defer c.changes.record(keys...)
 	c.bufferPodCounts = counts
 }
 
@@ -844,6 +841,7 @@ func (c *Cluster) Reset() {
 	c.podsSchedulableTimes = sync.Map{}
 	c.podToNodeClaim = sync.Map{}
 	c.bufferPodCounts = map[string]int{}
+	c.budgets.reset()
 }
 
 // sets the cluster to be synced or unsynced for unit testing

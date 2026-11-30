@@ -44,7 +44,6 @@ import (
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	operatorlogging "sigs.k8s.io/karpenter/pkg/operator/logging"
 	pkgscheduling "sigs.k8s.io/karpenter/pkg/scheduling"
-	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
 	nodepoolutils "sigs.k8s.io/karpenter/pkg/utils/nodepool"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
 )
@@ -360,42 +359,11 @@ func NodePoolStatsFromNodes(nodes []*state.StateNode, reason v1.DisruptionReason
 }
 
 // budgetFacts says whether a node counts towards its NodePool's total for disruption budgets, and whether it is
-// already being disrupted (NodePoolStatsFromNodes).
+// already being disrupted (NodePoolStatsFromNodes). Cluster state keeps the same facts summed per NodePool
+// (state.Cluster.BudgetCount).
 func budgetFacts(node *state.StateNode, reason v1.DisruptionReason) (counts, disrupts bool) {
-	// We only consider nodes that we own and are initialized towards the total.
-	// If a node is launched/registered, but not initialized, pods aren't scheduled
-	// to the node, and these are treated as unhealthy until they're cleaned up.
-	// This prevents odd roundup cases with percentages where replacement nodes that
-	// aren't initialized could be counted towards the total, resulting in more disruptions
-	// to active nodes than desired, where Karpenter should wait for these nodes to be
-	// healthy before continuing. Reboot resets Initialized at issuance, but the node
-	// still counts against the budget until it re-initializes after the reboot
-	// succeeds, so a stuck re-initialization keeps holding the budget.
-	rebootDisrupting := node.RebootInProgress() || node.RebootReinitializing()
-	if !node.Managed() || (!node.Initialized() && !rebootDisrupting) {
-		return false, false
-	}
-
-	// Additionally, don't consider nodeclaims that have the terminating condition. A nodeclaim should have
-	// the Terminating condition only when the node is drained and cloudprovider.Delete() was successful
-	// on the underlying cloud provider machine.
-	if node.NodeClaim.StatusConditions().Get(v1.ConditionTypeInstanceTerminating).IsTrue() {
-		return false, false
-	}
-
-	// A node is subtracted from the allowed disruptions when it is:
-	//   1. Marked for deletion (a disruption is already in flight),
-	//   2. Rebooting or re-initializing after a reboot (an in-place disruption is still in flight), for every reason, or
-	//   3. NotReady — EXCEPT for the Unhealthy (repair) budget.
-	// Repair must not count merely-unhealthy nodes: NotReady is precisely repair's trigger, so counting those
-	// nodes against the repair budget would let a wave of unhealthy nodes starve the very budget that repairs them
-	// (a node.health cohort could zero the budget and freeze repair). An in-flight repair still counts once its
-	// candidate is MarkedForDeletion. Other reasons keep the reason-agnostic "unhealthy nodes consume budget"
-	// semantics introduced for consolidation/drift (kubernetes-sigs/karpenter#981).
-	notReady := nodeutils.GetCondition(node.Node, corev1.NodeReady).Status != corev1.ConditionTrue
-	// Count reboots against every disruption budget until the node re-initializes, otherwise
-	// other methods could disrupt concurrently and exceed the NodePool budget.
-	return true, node.MarkedForDeletion() || rebootDisrupting || (notReady && reason != v1.DisruptionReasonUnhealthy)
+	f := node.BudgetFacts()
+	return f.Counts, f.DisruptingFor(reason)
 }
 
 // BuildDisruptionBudgetMapping returns the disruption budgets left for reason in each NodePool (disruptionBudgets), and
