@@ -228,6 +228,11 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 // lower-ranked moves they conflict with until their outcome is known.
 func (c *Controller) reconcileMoves(ctx context.Context) (reconciler.Result, error) {
 	start := c.clock.Now()
+	// Every method lists its candidates, and multi-node and single-node consolidation their totals, from one
+	// snapshot taken as the pass starts: each node's candidate for a class is computed, and its events published, once
+	// per pass.
+	ctx = withPassSnapshot(ctx, Checks{clock: c.clock, cluster: c.cluster, kubeClient: c.kubeClient, cloudProvider: c.cloudProvider,
+		recorder: c.recorder, queue: c.queue, clusterCost: c.clusterCost}.planningSnapshot())
 	var plan []*Move
 	var counts []string
 	var budget *generationBudget
@@ -304,7 +309,13 @@ func (c *Controller) generate(ctx context.Context, disruption Method, plan []*Mo
 		metrics.ReasonLabel:    strings.ToLower(string(disruption.Reason())),
 		ConsolidationTypeLabel: disruption.ConsolidationType(),
 	})()
-	candidates, err := GetCandidates(ctx, c.cluster, c.kubeClient, c.recorder, c.clock, c.cloudProvider, disruption.ShouldDisrupt, disruption.Class(), c.queue)
+	var candidates []*Candidate
+	var err error
+	if s := passSnapshot(ctx); s != nil {
+		candidates, err = s.Candidates(ctx, disruption.Class(), disruption.ShouldDisrupt)
+	} else {
+		candidates, err = GetCandidates(ctx, c.cluster, c.kubeClient, c.recorder, c.clock, c.cloudProvider, disruption.ShouldDisrupt, disruption.Class(), c.queue)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("determining candidates, %w", err)
 	}
@@ -399,6 +410,20 @@ func outranksAll(move *Move, p Priority, bound float64) bool {
 	default:
 		return move.Savings() > bound
 	}
+}
+
+type passSnapshotKey struct{}
+
+// withPassSnapshot gives the pass's methods its planning snapshot (passSnapshot).
+func withPassSnapshot(ctx context.Context, s *Snapshot) context.Context {
+	return context.WithValue(ctx, passSnapshotKey{}, s)
+}
+
+// passSnapshot is the planning snapshot of the pass a method generates in, or nil outside a pass (a method called
+// directly): then it takes its own.
+func passSnapshot(ctx context.Context) *Snapshot {
+	s, _ := ctx.Value(passSnapshotKey{}).(*Snapshot)
+	return s
 }
 
 // budgeted reports whether a method shares the pass's generation budget: emptiness, joint, multi-node and
