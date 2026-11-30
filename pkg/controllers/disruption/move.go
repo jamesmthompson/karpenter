@@ -166,8 +166,9 @@ type Move struct {
 	placed sets.Set[types.UID]
 	// results are the passes of the move's checks that store them, by check name (Move.Check).
 	results map[string]*checkResult
-	// destKeys is what the move's last destinations check read.
-	destKeys read
+	// destKeys is what the move's last destinations check read, and destNodes the existing nodes it placed pods on.
+	destKeys  read
+	destNodes sets.Set[string]
 }
 
 // Reason is the disruption reason the move's deletions are budgeted against (its generator's).

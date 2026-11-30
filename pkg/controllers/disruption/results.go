@@ -30,6 +30,7 @@ import (
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"sigs.k8s.io/karpenter/pkg/apis"
@@ -82,10 +83,17 @@ func (m *Move) invalidate(name string) {
 	}
 }
 
-func (m *Move) setDestinationKeys(r read) {
+// setDestinations records what the move's last destinations check read and the existing nodes it placed pods on.
+func (m *Move) setDestinations(r read, nodes sets.Set[string]) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.destKeys = r
+	m.destKeys, m.destNodes = r, nodes
+}
+
+func (m *Move) destinationNodes() sets.Set[string] {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.destNodes
 }
 
 func (m *Move) destinationKeys() read {
@@ -170,6 +178,9 @@ func (m *Move) runCheck(ctx context.Context, s *Snapshot, c Check, step Step, re
 	r := c.Keys(ctx, s, m)
 	if c.store && !r.noStore && !s.v.frozen {
 		m.storeResult(c.Name, s.newResult(ctx, m, epoch, at, r))
+		if c.Name == CheckDestinations {
+			s.v.watchDestinations(ctx, s, m, m.destinationNodes(), at)
+		}
 	}
 	return r, nil
 }
