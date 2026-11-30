@@ -4638,8 +4638,8 @@ var _ = Describe("Consolidation", func() {
 		DescribeTable("single-nodeclaim moves when the multi-nodeclaim move needs the whole budget", func(serial bool) {
 			// The multi-nodeclaim move deletes all 3 nodes, the whole budget (100%), and saves more than any
 			// single-nodeclaim move could. Generating one after the other, single-nodeclaim consolidation sees it and
-			// doesn't generate; had the multi-nodeclaim move been stopped, its fallback would come in the next pass.
-			// Generating at once, it sees only the moves of the methods without a budget, and generates.
+			// doesn't generate; generating at once, its moves are dropped for the same reason. Had the multi-nodeclaim
+			// move been stopped, its fallback would come in the next pass.
 			if serial {
 				disruptionController = newSerialController(env.Client, prov, queue)
 			}
@@ -4665,14 +4665,14 @@ var _ = Describe("Consolidation", func() {
 			disruption.ResetCounters()
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			Expect(disruption.Counters()["generation-skipped/single"]).To(BeEquivalentTo(lo.Ternary(serial, 1, 0)))
+			Expect(disruption.Counters()["generation-skipped/single"]).To(BeEquivalentTo(1))
 			moves := queue.GetMoves()
 			Expect(moves).To(HaveLen(1))
 			Expect(moves[0].ConsolidationType()).To(Equal("multi"))
 			Expect(moves[0].Sources()).To(HaveLen(3))
 		},
 			Entry("generating one after the other, single-nodeclaim consolidation doesn't generate", true),
-			Entry("generating at once, it generates", false),
+			Entry("generating at once, its moves are dropped", false),
 		)
 	})
 	Context("Node Lifetime Consideration", func() {
