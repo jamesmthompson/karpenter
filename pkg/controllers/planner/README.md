@@ -328,6 +328,10 @@ fails on upstream main.
   narrowed savings.
 - **Static reservations at execution.** The node count is reserved in step 2, not while planning.
 - **Reboots at execution.** The reboot is handed off when the move executes, not while repair plans it.
+- **Multi-node consolidation is bounded.** It searches for at most `MultiNodeTimeBudget` (2s) per pass instead of a
+  minute, and skips the search when its candidates (each node with its pods, its queue membership and its NodePool)
+  haven't changed since it last found nothing, for up to 5 minutes, as `ConsolidationState` forces a search at least
+  that often. A search that ran out of time doesn't count as finding nothing.
 - **EvaluationDurationSeconds** times a method's `Generate`, which no longer includes the 15s validation wait.
 - **Nominations come from the move's actions.** A disruption move nominates only the existing nodes its own pods are
   bound to, not every node its simulation placed pending pods on, and emits no scheduling-failure events for the
@@ -372,6 +376,7 @@ if a value doesn't parse. Unset or empty variables keep the default.
 |---|---|---|---|
 | `JointTimeBudget` | `2s` | `PLANNER_JOINT_TIME_BUDGET` | How long the joint generator searches in each consolidation pass (a Go duration, e.g. `500ms`). |
 | `MaxJointSources` | `8` | `PLANNER_MAX_JOINT_SOURCES` | The most nodes a joint move deletes, its in-flight NodeClaim included (at least 2). |
+| `MultiNodeTimeBudget` | `2s` | `PLANNER_MULTI_NODE_TIME_BUDGET` | How long multi-node consolidation searches in each consolidation pass (a Go duration). Today it has a minute, but runs only in a pass where no earlier method acted; here it runs every pass. At 5,000 nodes one simulation of its binary search takes about half a second, so 2s allows about four of its at most seven halvings, and it returns the largest move found so far. Below about 2,000 nodes the whole search fits. |
 
 The rest is fixed: provisioning always acts first, the consolidation copy always plans every method's moves together,
 joint moves included, and checks predicates instead of validating, and consolidation moves wait 15s before first

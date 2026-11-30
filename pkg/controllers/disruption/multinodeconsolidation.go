@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/awslabs/operatorpkg/option"
@@ -30,17 +31,70 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
+	"sigs.k8s.io/karpenter/pkg/controllers/state"
 )
 
-const MultiNodeConsolidationTimeoutDuration = 1 * time.Minute
+// MultiNodeConsolidationTimeoutDuration is how long multi-node consolidation searches in each pass, by default. Today
+// it runs only in a pass where no earlier method acted, with a minute to search. Here it runs in every pass, so its
+// search is bounded like the joint generator's (2s): at 5,000 nodes one simulation of its binary search takes about
+// half a second, so 2s allows about four of its at most seven halvings, and the search returns the largest move found
+// so far. Below about 2,000 nodes the whole search fits.
+const MultiNodeConsolidationTimeoutDuration = 2 * time.Second
+
+// unchangedFor is how long multi-node consolidation skips a search whose candidates haven't changed since it last found
+// nothing. Like ConsolidationState, it searches again at least this often, for changes it can't see (instance type
+// availability, room on nodes that aren't candidates).
+const unchangedFor = 5 * time.Minute
 
 type MultiNodeConsolidation struct {
 	consolidation
-	delay time.Duration
+	delay      time.Duration
+	timeBudget time.Duration
+	// lastEmpty is what the last search that found nothing searched, or nil. A search that ran out of time found nothing
+	// only for lack of time, so it isn't recorded (timedOut).
+	lastEmpty *emptySearch
+	timedOut  bool
+}
+
+// emptySearch is a search that found nothing: its candidates' provider IDs, sorted, the keys a change to them records, the cluster
+// state version and epoch read before it, and when it ran.
+type emptySearch struct {
+	ids   []string
+	keys  []state.Key
+	at    uint64
+	epoch uint64
+	when  time.Time
 }
 
 func NewMultiNodeConsolidation(c consolidation, opts ...option.Function[MethodOptions]) *MultiNodeConsolidation {
-	return &MultiNodeConsolidation{consolidation: c, delay: moveDelay(opts...)}
+	return &MultiNodeConsolidation{consolidation: c, delay: moveDelay(opts...),
+		timeBudget: lo.FromPtrOr(option.Resolve(opts...).multiNodeBudget, MultiNodeConsolidationTimeoutDuration)}
+}
+
+// unchanged reports whether candidates are the ones the last search that found nothing searched, and none of them, its
+// queue membership or its NodePool changed since.
+func (m *MultiNodeConsolidation) unchanged(candidates []*Candidate) bool {
+	e := m.lastEmpty
+	if e == nil || e.epoch != m.cluster.Epoch() || m.clock.Since(e.when) >= unchangedFor {
+		return false
+	}
+	// The order of the candidates comes from what they are, so the same candidates, unchanged, sort the same.
+	ids := lo.Map(candidates, func(c *Candidate, _ int) string { return NodeKey(c.StateNode) })
+	slices.Sort(ids)
+	if !slices.Equal(ids, e.ids) {
+		return false
+	}
+	_, changed := m.cluster.ChangedSince(e.at, e.keys...)
+	return !changed
+}
+
+func (m *MultiNodeConsolidation) searchKeys(candidates []*Candidate) []state.Key {
+	var keys []state.Key
+	for _, c := range candidates {
+		id := NodeKey(c.StateNode)
+		keys = append(keys, state.NodeKey(id), state.QueueKey(id), state.NodePoolSpecKey(c.NodePool.Name))
+	}
+	return keys
 }
 
 // newMove builds a multi-node consolidation move. It is rechecked for its sources, budget, limits, destinations, pods
@@ -90,6 +144,17 @@ func (m *MultiNodeConsolidation) Generate(ctx context.Context, disruptionBudgetM
 	// This could be further configurable in the future.
 	maxParallel := lo.Clamp(len(disruptableCandidates), 0, 100)
 
+	// The search is skipped when its candidates haven't changed since it last found nothing.
+	if m.unchanged(disruptableCandidates) {
+		count("multinode-skipped-unchanged")
+		return nil, nil
+	}
+	ids := lo.Map(disruptableCandidates, func(c *Candidate, _ int) string { return NodeKey(c.StateNode) })
+	slices.Sort(ids)
+	search := &emptySearch{ids: ids,
+		keys: m.searchKeys(disruptableCandidates), at: m.cluster.Version(), epoch: m.cluster.Epoch(), when: m.clock.Now()}
+	m.lastEmpty = nil
+
 	totals, err := m.totals(ctx)
 	if err != nil {
 		return nil, err
@@ -105,6 +170,9 @@ func (m *MultiNodeConsolidation) Generate(ctx context.Context, disruptionBudgetM
 		// the next time we try to disrupt.
 		if !constrainedByBudgets {
 			m.markConsolidated()
+		}
+		if !m.timedOut {
+			m.lastEmpty = search
 		}
 		return nil, nil
 	}
@@ -136,7 +204,8 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 	var lastRejectedCmd *Move
 	var lastRejectedPerPool map[string]ScoreResult
 	// Set a timeout
-	timeoutCtx, cancel := context.WithTimeout(ctx, MultiNodeConsolidationTimeoutDuration)
+	m.timedOut = false
+	timeoutCtx, cancel := context.WithTimeout(ctx, m.timeBudget)
 	defer cancel()
 	for min <= max {
 		mid := (min + max) / 2
@@ -147,6 +216,7 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 		// context deadline exceeded will return to the top of the loop and either return nothing or the last saved command
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
+				m.timedOut = true
 				ConsolidationTimeoutsTotal.Inc(map[string]string{ConsolidationTypeLabel: m.ConsolidationType()})
 				if lastSavedMove == nil {
 					log.FromContext(ctx).V(1).Info("failed to find a multi-node consolidation after timeout", "last_batch_size", (min+max)/2)
