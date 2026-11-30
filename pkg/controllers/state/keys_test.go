@@ -19,13 +19,16 @@ package state_test
 import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
+	"sigs.k8s.io/karpenter/pkg/controllers/state/informer"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
@@ -139,6 +142,43 @@ var _ = Describe("Keyed changes", func() {
 		epoch := cluster.Epoch()
 		cluster.Reset()
 		Expect(cluster.Epoch()).ToNot(Equal(epoch))
+	})
+	It("records the NodePool object when the NodePool informer sees it", func() {
+		ExpectReconcileSucceeded(ctx, nodePoolController, client.ObjectKeyFromObject(nodePool))
+		Expect(changed(state.NodePoolSpecKey(nodePool.Name))).To(HaveLen(1))
+	})
+	It("records instance types and prices when pricing refreshes", func() {
+		ExpectSingletonReconciled(ctx, informer.NewPricingController(env.Client, cloudProvider, clusterCost).WithCluster(cluster))
+		Expect(changed(state.InstanceTypesKey, state.PricingKey)).To(HaveLen(2))
+	})
+	It("records DaemonSets", func() {
+		cluster.DeleteDaemonSet(types.NamespacedName{Namespace: "ns", Name: "ds"})
+		Expect(changed(state.DaemonSetsKey)).To(HaveLen(1))
+	})
+	It("records a PDB, and its namespace when it is created, changes its spec or is deleted", func() {
+		pdbController := informer.NewPDBController(env.Client, cluster)
+		pdb := test.PodDisruptionBudget(test.PDBOptions{Labels: map[string]string{"app": "a"}, MaxUnavailable: lo.ToPtr(intstr.FromInt32(1))})
+		ExpectApplied(ctx, env.Client, pdb)
+		key, nsKey := state.PDBKey(client.ObjectKeyFromObject(pdb)), state.PDBInNamespaceKey(pdb.Namespace)
+		ExpectReconcileSucceeded(ctx, pdbController, client.ObjectKeyFromObject(pdb))
+		Expect(changed(key, nsKey)).To(HaveLen(2))
+
+		// A status change (same generation) changes only the PDB.
+		mark()
+		ExpectReconcileSucceeded(ctx, pdbController, client.ObjectKeyFromObject(pdb))
+		Expect(changed(key)).To(HaveLen(1))
+		Expect(changed(nsKey)).To(BeEmpty())
+
+		mark()
+		pdb.Spec.MaxUnavailable = lo.ToPtr(intstr.FromInt32(2))
+		ExpectApplied(ctx, env.Client, pdb)
+		ExpectReconcileSucceeded(ctx, pdbController, client.ObjectKeyFromObject(pdb))
+		Expect(changed(key, nsKey)).To(HaveLen(2))
+
+		mark()
+		ExpectDeleted(ctx, env.Client, pdb)
+		ExpectReconcileSucceeded(ctx, pdbController, client.ObjectKeyFromObject(pdb))
+		Expect(changed(key, nsKey)).To(HaveLen(2))
 	})
 	It("records the NodePool for NodePoolState changes", func() {
 		cluster.NodePoolState.ReserveNodeCount(nodePool.Name, 10, 1)

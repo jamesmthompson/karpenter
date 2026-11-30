@@ -64,6 +64,8 @@ func (c *NodePoolController) Name() string {
 func (c *NodePoolController) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	ctx = injection.WithControllerName(ctx, c.Name()) //nolint:ineffassign,staticcheck
 
+	// Results computed from the NodePool (the disruption checks' candidates, budgets and limits) read it again.
+	c.cluster.Changed(state.NodePoolSpecKey(req.Name))
 	np := &v1.NodePool{}
 	if err := c.kubeClient.Get(ctx, req.NamespacedName, np); err != nil {
 		if errors.IsNotFound(err) {
