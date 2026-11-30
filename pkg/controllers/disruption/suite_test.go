@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"k8s.io/apimachinery/pkg/types"
 
 	"sigs.k8s.io/karpenter/pkg/state/virtualpods"
@@ -159,7 +160,7 @@ var _ = BeforeEach(func() {
 	cluster.Reset()
 	nodePoolBackoff = nodepoolbackoff.NewState(env.Clock)
 	*queue = lo.FromPtr(disruption.NewQueue(env.Client, recorder, cluster, env.Clock, prov, nodePoolBackoff))
-	disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost, disruption.WithMethods(NewMethodsWithNopValidator()...))
+	disruptionController = newController(env.Client, prov, queue, false)
 	cluster.MarkUnconsolidated()
 
 	// Reset Feature Flags to test defaults
@@ -478,8 +479,8 @@ var _ = Describe("Simulate Scheduling", func() {
 		ExpectSingletonReconciled(ctx, disruptionController)
 
 		// disruption won't delete the old node until the new node is ready
-		Expect(queue.GetCommands()).To(HaveLen(1))
-		ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, queue.GetCommands()[0])
+		Expect(queue.GetMoves()).To(HaveLen(1))
+		ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, queue.GetMoves()[0])
 
 		// Process the item so that the nodes can be deleted.
 		ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
@@ -505,7 +506,7 @@ var _ = Describe("Simulate Scheduling", func() {
 
 		p := provisioning.NewProvisioner(hangCreateClient, recorder, cloudProvider, cluster, env.Clock, deviceallocation.NewController(hangCreateClient), virtualpods.NewVirtualPodCache(hangCreateClient), store)
 		q := disruption.NewQueue(hangCreateClient, recorder, cluster, env.Clock, p, nodepoolbackoff.NewState(env.Clock))
-		dc := disruption.NewController(ctx, env.Clock, hangCreateClient, p, cloudProvider, recorder, cluster, q, clusterCost)
+		dc := newController(hangCreateClient, p, q, false)
 
 		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{
@@ -676,7 +677,7 @@ var _ = Describe("Disruption Taints", func() {
 		ExpectSingletonReconciled(ctx, disruptionController)
 
 		// Process the item so that the nodes can be deleted.
-		cmds := queue.GetCommands()
+		cmds := queue.GetMoves()
 		Expect(cmds).To(HaveLen(1))
 
 		node = ExpectNodeExists(ctx, env.Client, node.Name)
@@ -2107,8 +2108,8 @@ var _ = Describe("Candidate Filtering", func() {
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 
 		Expect(cluster.DeepCopyNodes()).To(HaveLen(1))
-		cmd := &disruption.Command{Method: disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff), Results: pscheduling.Results{}, Candidates: []*disruption.Candidate{{StateNode: cluster.DeepCopyNodes()[0], NodePool: nodePool}}, Replacements: nil}
-		Expect(queue.StartCommand(ctx, cmd))
+		cmd := testMove{Method: disruption.NewDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)), Results: pscheduling.Results{}, Candidates: []*disruption.Candidate{{StateNode: cluster.DeepCopyNodes()[0], NodePool: nodePool}}, Replacements: nil}.build()
+		Expect(startCommand(queue, cmd))
 
 		_, err := disruption.NewCandidate(ctx, env.Client, recorder, env.Clock, cluster.DeepCopyNodes()[0], pdbLimits, nodePoolMap, nodePoolInstanceTypeMap, queue, disruption.GracefulDisruptionClass)
 		Expect(err).To(HaveOccurred())
@@ -2240,13 +2241,13 @@ var _ = Describe("Metrics", func() {
 		// inform cluster state about nodes and nodeclaims
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{nodes[0], nodes[1], nodes[2]}, []*v1.NodeClaim{nodeClaims[0], nodeClaims[1], nodeClaims[2]})
 		ExpectSingletonReconciled(ctx, disruptionController)
-		// Empty nodes are handled by the Emptiness method with reason "empty"
-		ExpectMetricCounterValue(disruption.DecisionsPerformedTotal, 1, map[string]string{
+		// Empty nodes are handled by the Emptiness method with reason "empty", one move (and one decision) per node
+		ExpectMetricCounterValue(disruption.DecisionsPerformedTotal, 3, map[string]string{
 			"decision":           "delete",
 			metrics.ReasonLabel:  "empty",
 			"consolidation_type": "empty",
 		})
-		ExpectMetricCounterValue(disruption.NodepoolDecisionsPerformed, 1, map[string]string{
+		ExpectMetricCounterValue(disruption.NodepoolDecisionsPerformed, 3, map[string]string{
 			metrics.NodePoolLabel: nodePool.Name,
 			"decision":            "delete",
 			metrics.ReasonLabel:   "empty",
@@ -2295,6 +2296,9 @@ var _ = Describe("Metrics", func() {
 		})
 	})
 	It("should fire metrics for multi-node replace disruption", func() {
+		// Single-node consolidation's delete of one of these nodes scores higher than the merge, and the plan is now
+		// ranked by score across methods, so the spec runs multi-node consolidation alone to test the merge.
+		disruptionController = newController(env.Client, prov, queue, false, plannerMethod[*disruption.MultiNodeConsolidation]())
 		nodeClaims, nodes = test.NodeClaimsAndNodes(3, v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Labels: map[string]string{
@@ -2448,10 +2452,10 @@ func ExpectTaintedNodeCount(ctx context.Context, c client.Client, numTainted int
 	return tainted
 }
 
-func ExpectMakeNewNodeClaimsReady(ctx context.Context, c client.Client, clk clock.Clock, cluster *state.Cluster, cloudProvider cloudprovider.CloudProvider, cmd *disruption.Command) {
+func ExpectMakeNewNodeClaimsReady(ctx context.Context, c client.Client, clk clock.Clock, cluster *state.Cluster, cloudProvider cloudprovider.CloudProvider, cmd *disruption.Move) {
 	GinkgoHelper()
 
-	for _, replacement := range cmd.Replacements {
+	for _, replacement := range cmd.Launches() {
 		nc := &v1.NodeClaim{}
 		Expect(c.Get(ctx, types.NamespacedName{Name: replacement.Name}, nc)).To(Succeed())
 		nc, n := ExpectNodeClaimDeployedAndStateUpdated(ctx, c, cluster, cloudProvider, nc)
@@ -2484,3 +2488,61 @@ func (h *hangCreateClient) Create(_ context.Context, _ client.Object, _ ...clien
 	h.hasWaiter.Store(false)
 	return nil
 }
+
+// expectEachMoveReconciled expects n moves in the queue and reconciles each, as the queue does for its first source.
+func expectEachMoveReconciled(n int) {
+	moves := queue.GetMoves()
+	Expect(moves).To(HaveLen(n))
+	for _, m := range moves {
+		ExpectObjectReconciled(ctx, env.Client, queue, m.Sources()[0].NodeClaim)
+	}
+}
+
+// newNodeBinds are the names of the pods a move binds to new nodes.
+func newNodeBinds(m *disruption.Move) []string {
+	return lo.FilterMap(m.Of(disruption.BindPod), func(a disruption.Action, _ int) (string, bool) {
+		return a.Pod.Name, disruption.IsNewNode(a.Node)
+	})
+}
+
+// startCommand starts a move on q, created now.
+func startCommand(q *disruption.Queue, m *disruption.Move) error {
+	m.CreatedAt = env.Clock.Now()
+	return q.Start(ctx, m, nil)
+}
+
+// testMove describes a move a test builds by hand. Method, when set, is its generator.
+type testMove struct {
+	Method               disruption.Method
+	ID                   uuid.UUID
+	Results              pscheduling.Results
+	Candidates           []*disruption.Candidate
+	Replacements         []*disruption.Replacement
+	TerminateFirstReason disruption.TerminateFirstReason
+}
+
+func (t testMove) build() *disruption.Move {
+	// A replacement given without its NodeClaim launches the simulation's NodeClaim at the same index, as the methods'
+	// replacements do.
+	for i, r := range t.Replacements {
+		if r.NodeClaim == nil && i < len(t.Results.NewNodeClaims) {
+			r.NodeClaim = t.Results.NewNodeClaims[i]
+		}
+	}
+	m := disruption.NewMove(lo.Ternary[disruption.Generator](t.Method != nil, t.Method, handBuilt{}), []disruption.Check{disruption.NotRechecked("built by hand in a test")}, t.Candidates, t.Replacements, t.Results)
+	if t.ID != uuid.Nil {
+		m.ID = t.ID
+	}
+	m.TerminateFirstReason = t.TerminateFirstReason
+	return m
+}
+
+// handBuilt is the generator of moves a test builds by hand without a method: they have no reason, class or labels,
+// and the cost bit.
+type handBuilt struct{}
+
+func (handBuilt) Reason() v1.DisruptionReason   { return "" }
+func (handBuilt) Class() string                 { return "" }
+func (handBuilt) ConsolidationType() string     { return "" }
+func (handBuilt) Priority() disruption.Priority { return disruption.PriorityCost }
+func (handBuilt) Delay() time.Duration          { return 0 }

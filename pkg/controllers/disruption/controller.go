@@ -30,11 +30,9 @@ import (
 	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/awslabs/operatorpkg/singleton"
 
-	"github.com/google/uuid"
 	"github.com/samber/lo"
 	"go.uber.org/multierr"
 	"k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/clock"
 	controllerruntime "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -64,6 +62,7 @@ type Controller struct {
 	cloudProvider cloudprovider.CloudProvider
 	clusterCost   *cost.ClusterCost
 	methods       []Method
+	executor      *Executor
 	mu            sync.Mutex
 	lastRun       map[string]time.Time
 }
@@ -72,19 +71,37 @@ type Controller struct {
 const pollingPeriod = 10 * time.Second
 
 type ControllerOptions struct {
-	methods []Method
+	methods  []Method
+	executor *Executor
 }
 
+// WithMethods replaces the disruption methods (NewMethods).
 func WithMethods(methods ...Method) option.Function[ControllerOptions] {
 	return func(o *ControllerOptions) {
 		o.methods = methods
 	}
 }
 
+// WithExecutor sets the executor that runs the controller's moves. The single-actor planner shares one with the
+// provisioner, so that moves from both run as one plan.
+func WithExecutor(e *Executor) option.Function[ControllerOptions] {
+	return func(o *ControllerOptions) {
+		o.executor = e
+	}
+}
+
+// NewController returns the disruption controller. It runs NewMethods unless WithMethods replaces them, on its own
+// executor unless WithExecutor shares one.
 func NewController(ctx context.Context, clk clock.Clock, kubeClient client.Client, provisioner *provisioning.Provisioner,
 	cp cloudprovider.CloudProvider, recorder events.Recorder, cluster *state.Cluster, queue *Queue, clusterCost *cost.ClusterCost, opts ...option.Function[ControllerOptions]) *Controller {
 
-	o := option.Resolve(append([]option.Function[ControllerOptions]{WithMethods(NewMethods(ctx, clk, cluster, kubeClient, provisioner, cp, recorder, queue)...)}, opts...)...)
+	o := option.Resolve(opts...)
+	if o.methods == nil {
+		o.methods = NewMethods(ctx, clk, cluster, kubeClient, provisioner, cp, recorder, queue, clusterCost)
+	}
+	if o.executor == nil {
+		o.executor = NewExecutor(NewChecks(clk, cluster, kubeClient, provisioner, cp, recorder, queue, clusterCost))
+	}
 	return &Controller{
 		queue:         queue,
 		clock:         clk,
@@ -96,11 +113,17 @@ func NewController(ctx context.Context, clk clock.Clock, kubeClient client.Clien
 		clusterCost:   clusterCost,
 		lastRun:       map[string]time.Time{},
 		methods:       o.methods,
+		executor:      o.executor,
 	}
 }
 
-func NewMethods(ctx context.Context, clk clock.Clock, cluster *state.Cluster, kubeClient client.Client, provisioner *provisioning.Provisioner, cp cloudprovider.CloudProvider, recorder events.Recorder, queue *Queue) []Method {
+// NewMethods returns the disruption methods in the order the controller generates their moves. The order doesn't
+// decide priority: every method's moves go into one plan, which ExecutionOrder ranks by the priority bits each method
+// declares (order.go), and complete ties are broken by move ID. methodOpts apply to the consolidation methods
+// (emptiness, multi-node and single-node consolidation) and the joint generator.
+func NewMethods(ctx context.Context, clk clock.Clock, cluster *state.Cluster, kubeClient client.Client, provisioner *provisioning.Provisioner, cp cloudprovider.CloudProvider, recorder events.Recorder, queue *Queue, clusterCost *cost.ClusterCost, methodOpts ...option.Function[MethodOptions]) []Method {
 	c := MakeConsolidation(clk, cluster, kubeClient, provisioner, cp, recorder, queue)
+	c.clusterCost = clusterCost
 	methods := []Method{}
 	// Repair runs first: fixing a fault outranks any discretionary rebalance. Do not register the method while the
 	// feature gate is disabled, since candidate construction performs cluster-wide API and scheduling work.
@@ -109,16 +132,18 @@ func NewMethods(ctx context.Context, clk clock.Clock, cluster *state.Cluster, ku
 		methods = append(methods, NewRepair(c))
 	}
 	return append(methods, []Method{
-		// Delete empty nodes across all consolidation policies (WhenEmpty, WhenEmptyOrUnderutilized, Balanced).
-		NewEmptiness(c),
 		// Terminate and create replacement for drifted NodeClaims in Static NodePool
-		NewStaticDrift(cluster, provisioner, cp, recorder, queue.backoff),
+		NewStaticDrift(c),
 		// Terminate any NodeClaims that have drifted from provisioning specifications, allowing the pods to reschedule.
-		NewDrift(kubeClient, cluster, provisioner, recorder, clk, queue.backoff),
+		NewDrift(c),
+		// Cancel in-flight NodeClaims together with underutilized nodes, and launch one node for both their pods.
+		NewJoint(c, methodOpts...),
+		// Delete empty nodes across all consolidation policies (WhenEmpty, WhenEmptyOrUnderutilized, Balanced).
+		NewEmptiness(c, methodOpts...),
 		// Attempt to identify multiple NodeClaims that we can consolidate simultaneously to reduce pod churn
-		NewMultiNodeConsolidation(c),
+		NewMultiNodeConsolidation(c, methodOpts...),
 		// And finally fall back our single NodeClaim consolidation to further reduce cluster cost.
-		NewSingleNodeConsolidation(c),
+		NewSingleNodeConsolidation(c, methodOpts...),
 	}...)
 }
 
@@ -177,33 +202,74 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 
 	clearUndriftedNodePoolBackoffs(ctx, c.cluster, c.queue.backoff)
 
-	// Attempt different disruption methods. We'll only let one method perform an action
+	return c.reconcileMoves(ctx)
+}
+
+// reconcileMoves generates every method's moves and runs them as one plan. The executor ranks the plan by
+// ExecutionOrder, priority bits first, so the methods' order here doesn't decide which move wins. Moves with no delay
+// (repair, static drift, drift, joint) run at once; the others wait once for the longest delay, and hold back the
+// lower-ranked moves they conflict with until their outcome is known.
+func (c *Controller) reconcileMoves(ctx context.Context) (reconciler.Result, error) {
+	start := c.clock.Now()
+	var plan []*Move
+	var counts []string
 	for _, m := range c.methods {
 		c.recordRun(fmt.Sprintf("%T", m))
-		success, err := c.disrupt(ctx, m)
+		moves, err := c.generate(ctx, m)
 		if err != nil {
 			if errors.IsConflict(err) {
 				return reconciler.Result{Requeue: true}, nil
 			}
 			return reconciler.Result{}, serrors.Wrap(fmt.Errorf("disrupting, %w", err), "reason", strings.ToLower(string(m.Reason())))
 		}
-		if success {
-			return reconciler.Result{RequeueAfter: singleton.RequeueImmediately}, nil
+		for _, mv := range moves {
+			mv.CreatedAt = c.clock.Now()
+		}
+		if len(moves) > 0 {
+			counts = append(counts, fmt.Sprintf("%s:%d", m.ConsolidationType()+string(m.Reason()), len(moves)))
+			plan = append(plan, moves...)
 		}
 	}
-
-	// All methods did nothing, so return nothing to do
+	if len(plan) == 0 {
+		return reconciler.Result{RequeueAfter: pollingPeriod}, nil
+	}
+	outcome := c.executor.Execute(ctx, plan)
+	stoppedBy := map[string]int{}
+	for _, err := range outcome.Stopped {
+		stoppedBy[PredicateCheck(err)]++
+	}
+	log.FromContext(ctx).Info("planner consolidation pass",
+		"methods", counts,
+		"moves", len(plan),
+		"deferred", len(outcome.Deferred),
+		"started", len(outcome.Started),
+		"started-kinds", lo.CountValuesBy(outcome.Started, func(m *Move) string { return m.ConsolidationType() + string(m.Reason()) }),
+		"stopped", len(outcome.Stopped),
+		"stopped-by", stoppedBy,
+		"failed", len(outcome.Failed),
+		"duration-ms", c.clock.Since(start).Milliseconds())
+	if len(outcome.Failed) > 0 {
+		err := fmt.Errorf("disrupting candidates, %w", multierr.Combine(lo.Values(outcome.Failed)...))
+		if errors.IsConflict(err) {
+			return reconciler.Result{Requeue: true}, nil
+		}
+		return reconciler.Result{}, serrors.Wrap(fmt.Errorf("disrupting, %w", err), "methods", len(counts))
+	}
+	if len(outcome.Started) > 0 {
+		return reconciler.Result{RequeueAfter: singleton.RequeueImmediately}, nil
+	}
 	return reconciler.Result{RequeueAfter: pollingPeriod}, nil
 }
 
-func (c *Controller) disrupt(ctx context.Context, disruption Method) (bool, error) {
+// generate returns the moves one method generates from the current candidates.
+func (c *Controller) generate(ctx context.Context, disruption Method) ([]*Move, error) {
 	defer metrics.Measure(EvaluationDurationSeconds, map[string]string{
 		metrics.ReasonLabel:    strings.ToLower(string(disruption.Reason())),
 		ConsolidationTypeLabel: disruption.ConsolidationType(),
 	})()
-	candidates, nodePoolTotals, err := GetCandidatesWithTotals(ctx, c.cluster, c.kubeClient, c.recorder, c.clock, c.cloudProvider, disruption.ShouldDisrupt, disruption.Class(), c.queue, c.clusterCost)
+	candidates, err := GetCandidates(ctx, c.cluster, c.kubeClient, c.recorder, c.clock, c.cloudProvider, disruption.ShouldDisrupt, disruption.Class(), c.queue)
 	if err != nil {
-		return false, fmt.Errorf("determining candidates, %w", err)
+		return nil, fmt.Errorf("determining candidates, %w", err)
 	}
 	EligibleNodes.Set(float64(len(candidates)), map[string]string{
 		metrics.ReasonLabel: strings.ToLower(string(disruption.Reason())),
@@ -211,44 +277,17 @@ func (c *Controller) disrupt(ctx context.Context, disruption Method) (bool, erro
 
 	// If there are no candidates, move to the next disruption
 	if len(candidates) == 0 {
-		return false, nil
-	}
-	// Pass precomputed NodePool totals to consolidation methods for balanced scoring
-	if setter, ok := disruption.(NodePoolTotalsSetter); ok {
-		setter.SetNodePoolTotals(nodePoolTotals)
+		return nil, nil
 	}
 	disruptionBudgetMapping, err := BuildDisruptionBudgetMapping(ctx, c.cluster, c.clock, c.kubeClient, c.cloudProvider, c.recorder, disruption.Reason())
 	if err != nil {
-		return false, fmt.Errorf("building disruption budgets, %w", err)
+		return nil, fmt.Errorf("building disruption budgets, %w", err)
 	}
-	// Determine the disruption action
-	cmds, err := disruption.ComputeCommands(ctx, disruptionBudgetMapping, candidates...)
+	moves, err := disruption.Generate(ctx, disruptionBudgetMapping, candidates...)
 	if err != nil {
-		return false, fmt.Errorf("computing disruption decision, %w", err)
+		return nil, fmt.Errorf("computing disruption decision, %w", err)
 	}
-	cmds = lo.Filter(cmds, func(c Command, _ int) bool { return c.Decision() != NoOpDecision })
-	if len(cmds) == 0 {
-		return false, nil
-	}
-
-	errs := make([]error, len(cmds))
-	workqueue.ParallelizeUntil(ctx, len(cmds), len(cmds), func(i int) {
-		cmd := cmds[i]
-
-		// Assign common fields
-		cmd.CreationTimestamp = c.clock.Now()
-		cmd.ID = uuid.New()
-		cmd.Method = disruption
-
-		// Attempt to disrupt
-		if err := c.queue.StartCommand(ctx, &cmd); err != nil {
-			errs[i] = fmt.Errorf("disrupting candidates, %w", err)
-		}
-	})
-	if err = multierr.Combine(errs...); err != nil {
-		return false, fmt.Errorf("disrupting candidates, %w", err)
-	}
-	return true, nil
+	return lo.Filter(moves, func(m *Move, _ int) bool { return m.Decision() != NoOpDecision }), nil
 }
 
 func (c *Controller) recordRun(s string) {

@@ -224,9 +224,9 @@ var _ = Describe("Drift", func() {
 				return lo.Contains(nc.Spec.Taints, v1.DisruptedNoScheduleTaint)
 			}))).To(Equal(3))
 			// Execute all commands in the queue, only deleting 3 nodes
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			for _, cmd := range cmds {
-				ExpectObjectReconciled(ctx, env.Client, queue, cmd.Candidates[0].NodeClaim)
+				ExpectObjectReconciled(ctx, env.Client, queue, cmd.Sources()[0].NodeClaim)
 			}
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(7))
 		})
@@ -265,7 +265,7 @@ var _ = Describe("Drift", func() {
 
 			// The reboot still holds the nodepool's only disruption, so the drifted node waits.
 			ExpectSingletonReconciled(ctx, disruptionController)
-			Expect(queue.GetCommands()).To(BeEmpty())
+			Expect(queue.GetMoves()).To(BeEmpty())
 			Expect(ExpectExists(ctx, env.Client, nodes[1]).Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
 
 			// Once the rebooted node re-initializes, the budget frees up and drift proceeds.
@@ -274,9 +274,9 @@ var _ = Describe("Drift", func() {
 			ExpectApplied(ctx, env.Client, nodes[0])
 			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(nodes[0]))
 			ExpectSingletonReconciled(ctx, disruptionController)
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Candidates[0].NodeClaim.Name).To(Equal(nodeClaims[1].Name))
+			Expect(cmds[0].Sources()[0].NodeClaim.Name).To(Equal(nodeClaims[1].Name))
 			Expect(ExpectExists(ctx, env.Client, nodes[1]).Spec.Taints).To(ContainElement(v1.DisruptedNoScheduleTaint))
 		})
 		It("should respect budgets for multiple nodepools", func() {
@@ -365,10 +365,10 @@ var _ = Describe("Drift", func() {
 			}
 
 			// Delete 10 nodes, 1 node per nodepool, according to their budgets
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(10))
 			for _, cmd := range cmds {
-				ExpectObjectReconciled(ctx, env.Client, queue, cmd.Candidates[0].NodeClaim)
+				ExpectObjectReconciled(ctx, env.Client, queue, cmd.Sources()[0].NodeClaim)
 			}
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(20))
 			// These nodes will disrupt because of Drift instead of Emptiness because they are not marked consolidatable
@@ -439,10 +439,10 @@ var _ = Describe("Drift", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim, nodeClaim2)
 
@@ -782,7 +782,7 @@ var _ = Describe("Drift", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
@@ -1089,7 +1089,7 @@ var _ = Describe("Drift", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
@@ -1162,10 +1162,10 @@ var _ = Describe("Drift", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 			// Cascade any deletion of the nodeClaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim, nodeClaim2)
 
@@ -1204,7 +1204,7 @@ var _ = Describe("Drift", func() {
 			for _, nc := range nodeClaims {
 				nc.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
 			}
-			drift := disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff)
+			drift := disruption.NewDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
 
 			ExpectApplied(ctx, env.Client, staticNp, nodeClaims[0], nodeClaims[1], nodes[0], nodes[1])
 

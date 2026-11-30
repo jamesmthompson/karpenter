@@ -102,15 +102,14 @@ var _ = Describe("Queue", func() {
 			}
 
 			stateNode := ExpectStateNodeExists(cluster, node1)
-			cmd := &disruption.Command{
-				Method:            disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
-				CreationTimestamp: env.Clock.Now(),
-				ID:                uuid.New(),
-				Results:           scheduling.Results{},
-				Candidates:        []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
-				Replacements:      replacements,
-			}
-			Expect(queue.StartCommand(ctx, cmd)).To(BeNil())
+			cmd := testMove{
+				Method:       disruption.NewDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)),
+				ID:           uuid.New(),
+				Results:      scheduling.Results{},
+				Candidates:   []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
+				Replacements: replacements,
+			}.build()
+			Expect(startCommand(queue, cmd)).To(BeNil())
 
 			node1 = ExpectNodeExists(ctx, env.Client, node1.Name)
 			Expect(node1.Spec.Taints).To(ContainElement(v1.DisruptedNoScheduleTaint))
@@ -136,15 +135,14 @@ var _ = Describe("Queue", func() {
 				},
 			}
 
-			cmd := &disruption.Command{
-				Method:            disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
-				CreationTimestamp: env.Clock.Now(),
-				ID:                uuid.New(),
-				Results:           scheduling.Results{},
-				Candidates:        []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
-				Replacements:      replacements,
-			}
-			Expect(queue.StartCommand(ctx, cmd)).To(BeNil())
+			cmd := testMove{
+				Method:       disruption.NewDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)),
+				ID:           uuid.New(),
+				Results:      scheduling.Results{},
+				Candidates:   []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
+				Replacements: replacements,
+			}.build()
+			Expect(startCommand(queue, cmd)).To(BeNil())
 			ExpectObjectReconciled(ctx, env.Client, queue, stateNode.NodeClaim)
 			Expect(queue.HasAny(stateNode.ProviderID())).To(BeTrue()) // Expect the command to still be in the queue
 		})
@@ -161,18 +159,17 @@ var _ = Describe("Queue", func() {
 				},
 			}
 
-			cmd := &disruption.Command{
-				Method:            disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
-				CreationTimestamp: env.Clock.Now(),
-				ID:                uuid.New(),
-				Results:           scheduling.Results{},
-				Candidates:        []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
-				Replacements:      replacements,
-			}
-			Expect(queue.StartCommand(ctx, cmd)).To(BeNil())
+			cmd := testMove{
+				Method:       disruption.NewDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)),
+				ID:           uuid.New(),
+				Results:      scheduling.Results{},
+				Candidates:   []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
+				Replacements: replacements,
+			}.build()
+			Expect(startCommand(queue, cmd)).To(BeNil())
 
 			replacementNodeClaim := &v1.NodeClaim{}
-			Expect(env.Client.Get(ctx, types.NamespacedName{Name: cmd.Replacements[0].Name}, replacementNodeClaim))
+			Expect(env.Client.Get(ctx, types.NamespacedName{Name: cmd.Launches()[0].Name}, replacementNodeClaim))
 			replacementNodeClaim, _ = ExpectNodeClaimDeployedAndStateUpdated(ctx, env.Client, cluster, cloudProvider, replacementNodeClaim)
 
 			cluster.UpdateNodeClaim(replacementNodeClaim)
@@ -192,15 +189,14 @@ var _ = Describe("Queue", func() {
 				},
 			}
 
-			cmd := &disruption.Command{
-				Method:            disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
-				CreationTimestamp: env.Clock.Now(),
-				ID:                uuid.New(),
-				Results:           scheduling.Results{},
-				Candidates:        []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
-				Replacements:      replacements,
-			}
-			Expect(queue.StartCommand(ctx, cmd)).To(BeNil())
+			cmd := testMove{
+				Method:       disruption.NewDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)),
+				ID:           uuid.New(),
+				Results:      scheduling.Results{},
+				Candidates:   []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
+				Replacements: replacements,
+			}.build()
+			Expect(startCommand(queue, cmd)).To(BeNil())
 
 			// Step the clock to trigger the timeout.
 			env.Clock.Step(11 * time.Minute)
@@ -226,17 +222,16 @@ var _ = Describe("Queue", func() {
 			// candidates and replacements) while its ConsolidationType() is "single". The
 			// failures metric must report the consolidation type, not the decision.
 			c := disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
-			cmd := &disruption.Command{
-				Method:            disruption.NewSingleNodeConsolidation(c),
-				CreationTimestamp: env.Clock.Now(),
-				ID:                uuid.New(),
-				Results:           scheduling.Results{},
-				Candidates:        []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
-				Replacements:      replacements,
-			}
+			cmd := testMove{
+				Method:       disruption.NewSingleNodeConsolidation(c),
+				ID:           uuid.New(),
+				Results:      scheduling.Results{},
+				Candidates:   []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
+				Replacements: replacements,
+			}.build()
 			Expect(cmd.Decision()).To(Equal(disruption.ReplaceDecision))
 			Expect(cmd.ConsolidationType()).To(Equal(disruption.SingleNodeConsolidationType.Name))
-			Expect(queue.StartCommand(ctx, cmd)).To(BeNil())
+			Expect(startCommand(queue, cmd)).To(BeNil())
 
 			// This metric isn't reset between specs, so clear it to isolate this failure.
 			disruption.DisruptionQueueFailuresTotal.Reset()
@@ -262,23 +257,22 @@ var _ = Describe("Queue", func() {
 				},
 			}
 
-			cmd := &disruption.Command{
-				Method:            disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
-				CreationTimestamp: env.Clock.Now(),
-				ID:                uuid.New(),
-				Results:           scheduling.Results{},
-				Candidates:        []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
-				Replacements:      replacements,
-			}
-			Expect(queue.StartCommand(ctx, cmd)).To(BeNil())
+			cmd := testMove{
+				Method:       disruption.NewDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)),
+				ID:           uuid.New(),
+				Results:      scheduling.Results{},
+				Candidates:   []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
+				Replacements: replacements,
+			}.build()
+			Expect(startCommand(queue, cmd)).To(BeNil())
 
 			replacementNodeClaim := &v1.NodeClaim{}
-			Expect(env.Client.Get(ctx, types.NamespacedName{Name: cmd.Replacements[0].Name}, replacementNodeClaim))
+			Expect(env.Client.Get(ctx, types.NamespacedName{Name: cmd.Launches()[0].Name}, replacementNodeClaim))
 			replacementNodeClaim, replacementNode := ExpectNodeClaimDeployedAndStateUpdated(ctx, env.Client, cluster, cloudProvider, replacementNodeClaim)
 
 			ExpectObjectReconciled(ctx, env.Client, queue, stateNode.NodeClaim)
 			// Get the command
-			Expect(cmd.Replacements[0].Initialized).To(BeFalse())
+			Expect(cmd.Launches()[0].Initialized).To(BeFalse())
 
 			Expect(recorder.DetectedEvent(disruptionevents.Launching(replacementNodeClaim, string(cmd.Reason())).Message)).To(BeTrue())
 			Expect(recorder.DetectedEvent(disruptionevents.WaitingOnReadiness(replacementNodeClaim).Message)).To(BeTrue())
@@ -287,7 +281,7 @@ var _ = Describe("Queue", func() {
 				[]*corev1.Node{replacementNode}, []*v1.NodeClaim{replacementNodeClaim})
 
 			ExpectObjectReconciled(ctx, env.Client, queue, stateNode.NodeClaim)
-			Expect(cmd.Replacements[0].Initialized).To(BeTrue())
+			Expect(cmd.Launches()[0].Initialized).To(BeTrue())
 
 			terminatingEvents := disruptionevents.Terminating(node1, nodeClaim1, string(cmd.Reason()), "")
 			Expect(recorder.DetectedEvent(terminatingEvents[0].Message)).To(BeTrue())
@@ -315,40 +309,39 @@ var _ = Describe("Queue", func() {
 				},
 			}
 
-			cmd := &disruption.Command{
-				Method:            disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
-				CreationTimestamp: env.Clock.Now(),
-				ID:                uuid.New(),
-				Results:           scheduling.Results{},
-				Candidates:        []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
-				Replacements:      replacements,
-			}
-			Expect(queue.StartCommand(ctx, cmd)).To(BeNil())
+			cmd := testMove{
+				Method:       disruption.NewDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)),
+				ID:           uuid.New(),
+				Results:      scheduling.Results{},
+				Candidates:   []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
+				Replacements: replacements,
+			}.build()
+			Expect(startCommand(queue, cmd)).To(BeNil())
 
 			replacementNodeClaim1 := &v1.NodeClaim{}
-			Expect(env.Client.Get(ctx, types.NamespacedName{Name: cmd.Replacements[0].Name}, replacementNodeClaim1))
+			Expect(env.Client.Get(ctx, types.NamespacedName{Name: cmd.Launches()[0].Name}, replacementNodeClaim1))
 			replacementNodeClaim1, replacementNode1 := ExpectNodeClaimDeployedAndStateUpdated(ctx, env.Client, cluster, cloudProvider, replacementNodeClaim1)
 			replacementNodeClaim2 := &v1.NodeClaim{}
-			Expect(env.Client.Get(ctx, types.NamespacedName{Name: cmd.Replacements[1].Name}, replacementNodeClaim2))
+			Expect(env.Client.Get(ctx, types.NamespacedName{Name: cmd.Launches()[1].Name}, replacementNodeClaim2))
 			replacementNodeClaim2, replacementNode2 := ExpectNodeClaimDeployedAndStateUpdated(ctx, env.Client, cluster, cloudProvider, replacementNodeClaim2)
 
 			ExpectObjectReconciled(ctx, env.Client, queue, stateNode.NodeClaim)
-			Expect(cmd.Replacements[0].Initialized).To(BeFalse())
+			Expect(cmd.Launches()[0].Initialized).To(BeFalse())
 			Expect(recorder.DetectedEvent(disruptionevents.WaitingOnReadiness(nodeClaim1).Message)).To(BeTrue())
-			Expect(cmd.Replacements[1].Initialized).To(BeFalse())
+			Expect(cmd.Launches()[1].Initialized).To(BeFalse())
 
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{replacementNode1}, []*v1.NodeClaim{replacementNodeClaim1})
 
 			ExpectObjectReconciled(ctx, env.Client, queue, stateNode.NodeClaim)
-			Expect(cmd.Replacements[0].Initialized).To(BeTrue())
-			Expect(cmd.Replacements[1].Initialized).To(BeFalse())
+			Expect(cmd.Launches()[0].Initialized).To(BeTrue())
+			Expect(cmd.Launches()[1].Initialized).To(BeFalse())
 			Expect(recorder.DetectedEvent(disruptionevents.WaitingOnReadiness(nodeClaim1).Message)).To(BeTrue())
 
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{replacementNode2}, []*v1.NodeClaim{replacementNodeClaim2})
 
 			ExpectObjectReconciled(ctx, env.Client, queue, stateNode.NodeClaim)
-			Expect(cmd.Replacements[0].Initialized).To(BeTrue())
-			Expect(cmd.Replacements[1].Initialized).To(BeTrue())
+			Expect(cmd.Launches()[0].Initialized).To(BeTrue())
+			Expect(cmd.Launches()[1].Initialized).To(BeTrue())
 
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim1)
 			// And expect the nodeClaim and node to be deleted
@@ -359,15 +352,14 @@ var _ = Describe("Queue", func() {
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node1}, []*v1.NodeClaim{nodeClaim1})
 			stateNode := ExpectStateNodeExistsForNodeClaim(cluster, nodeClaim1)
 
-			cmd := &disruption.Command{
-				Method:            disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
-				CreationTimestamp: env.Clock.Now(),
-				ID:                uuid.New(),
-				Results:           scheduling.Results{},
-				Candidates:        []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
-				Replacements:      nil,
-			}
-			Expect(queue.StartCommand(ctx, cmd)).To(BeNil())
+			cmd := testMove{
+				Method:       disruption.NewDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)),
+				ID:           uuid.New(),
+				Results:      scheduling.Results{},
+				Candidates:   []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
+				Replacements: nil,
+			}.build()
+			Expect(startCommand(queue, cmd)).To(BeNil())
 
 			ExpectObjectReconciled(ctx, env.Client, queue, stateNode.NodeClaim)
 
@@ -385,15 +377,14 @@ var _ = Describe("Queue", func() {
 				ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node1}, []*v1.NodeClaim{nodeClaim1})
 				stateNode := ExpectStateNodeExistsForNodeClaim(cluster, nodeClaim1)
 
-				cmd := &disruption.Command{
-					Method:               disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
-					CreationTimestamp:    env.Clock.Now(),
+				cmd := testMove{
+					Method:               disruption.NewDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)),
 					ID:                   uuid.New(),
 					Results:              scheduling.Results{},
 					Candidates:           []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
 					TerminateFirstReason: reason,
-				}
-				Expect(queue.StartCommand(ctx, cmd)).To(BeNil())
+				}.build()
+				Expect(startCommand(queue, cmd)).To(BeNil())
 				ExpectObjectReconciled(ctx, env.Client, queue, stateNode.NodeClaim)
 
 				Expect(recorder.DetectedEvent("Disrupting Node: Drifted" + suffix)).To(BeTrue())
@@ -422,53 +413,51 @@ var _ = Describe("Queue", func() {
 				NodeClaim: &scheduling.NodeClaim{NodeClaimTemplate: *nct2},
 			}}
 
-			cmd := &disruption.Command{
-				Method:            disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
-				CreationTimestamp: env.Clock.Now(),
-				ID:                uuid.New(),
-				Results:           scheduling.Results{},
-				Candidates:        []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
-				Replacements:      replacements,
-			}
-			Expect(queue.StartCommand(ctx, cmd)).To(BeNil())
-			cmd2 := &disruption.Command{
-				Method:            disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
-				CreationTimestamp: env.Clock.Now(),
-				ID:                uuid.New(),
-				Results:           scheduling.Results{},
-				Candidates:        []*disruption.Candidate{{StateNode: stateNode2, NodePool: nodePool}},
-				Replacements:      replacements2,
-			}
-			Expect(queue.StartCommand(ctx, cmd2)).To(BeNil())
+			cmd := testMove{
+				Method:       disruption.NewDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)),
+				ID:           uuid.New(),
+				Results:      scheduling.Results{},
+				Candidates:   []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
+				Replacements: replacements,
+			}.build()
+			Expect(startCommand(queue, cmd)).To(BeNil())
+			cmd2 := testMove{
+				Method:       disruption.NewDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)),
+				ID:           uuid.New(),
+				Results:      scheduling.Results{},
+				Candidates:   []*disruption.Candidate{{StateNode: stateNode2, NodePool: nodePool}},
+				Replacements: replacements2,
+			}.build()
+			Expect(startCommand(queue, cmd2)).To(BeNil())
 
 			replacementNodeClaim1 := &v1.NodeClaim{}
-			Expect(env.Client.Get(ctx, types.NamespacedName{Name: cmd.Replacements[0].Name}, replacementNodeClaim1))
+			Expect(env.Client.Get(ctx, types.NamespacedName{Name: cmd.Launches()[0].Name}, replacementNodeClaim1))
 			replacementNodeClaim2 := &v1.NodeClaim{}
-			Expect(env.Client.Get(ctx, types.NamespacedName{Name: cmd2.Replacements[0].Name}, replacementNodeClaim2))
+			Expect(env.Client.Get(ctx, types.NamespacedName{Name: cmd2.Launches()[0].Name}, replacementNodeClaim2))
 
 			replacementNodeClaim1, replacementNode1 := ExpectNodeClaimDeployedAndStateUpdated(ctx, env.Client, cluster, cloudProvider, replacementNodeClaim1)
 			replacementNodeClaim2, replacementNode2 := ExpectNodeClaimDeployedAndStateUpdated(ctx, env.Client, cluster, cloudProvider, replacementNodeClaim2)
 
 			// Reconcile the first command and expect nothing to be initialized
 			ExpectObjectReconciled(ctx, env.Client, queue, stateNode.NodeClaim)
-			Expect(cmd.Replacements[0].Initialized).To(BeFalse())
+			Expect(cmd.Launches()[0].Initialized).To(BeFalse())
 			Expect(recorder.DetectedEvent(disruptionevents.WaitingOnReadiness(nodeClaim1).Message)).To(BeTrue())
-			Expect(cmd2.Replacements[0].Initialized).To(BeFalse())
+			Expect(cmd2.Launches()[0].Initialized).To(BeFalse())
 			Expect(recorder.DetectedEvent(disruptionevents.WaitingOnReadiness(nodeClaim2).Message)).To(BeTrue())
 
 			// Make the first command's node initialized
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{replacementNode1}, []*v1.NodeClaim{replacementNodeClaim1})
 			// Reconcile the second command and expect nothing to be initialized
-			ExpectObjectReconciled(ctx, env.Client, queue, cmd2.Candidates[0].NodeClaim)
-			Expect(cmd.Replacements[0].Initialized).To(BeFalse())
+			ExpectObjectReconciled(ctx, env.Client, queue, cmd2.Sources()[0].NodeClaim)
+			Expect(cmd.Launches()[0].Initialized).To(BeFalse())
 			Expect(recorder.DetectedEvent(disruptionevents.WaitingOnReadiness(nodeClaim1).Message)).To(BeTrue())
-			Expect(cmd2.Replacements[0].Initialized).To(BeFalse())
+			Expect(cmd2.Launches()[0].Initialized).To(BeFalse())
 			Expect(recorder.DetectedEvent(disruptionevents.WaitingOnReadiness(nodeClaim2).Message)).To(BeTrue())
 
 			// Reconcile the first command and expect the replacement to be initialized
-			ExpectObjectReconciled(ctx, env.Client, queue, cmd.Candidates[0].NodeClaim)
-			Expect(cmd.Replacements[0].Initialized).To(BeTrue())
-			Expect(cmd2.Replacements[0].Initialized).To(BeFalse())
+			ExpectObjectReconciled(ctx, env.Client, queue, cmd.Sources()[0].NodeClaim)
+			Expect(cmd.Launches()[0].Initialized).To(BeTrue())
+			Expect(cmd2.Launches()[0].Initialized).To(BeFalse())
 
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim1)
 			ExpectNotFound(ctx, env.Client, nodeClaim1, node1)
@@ -477,9 +466,9 @@ var _ = Describe("Queue", func() {
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{replacementNode2}, []*v1.NodeClaim{replacementNodeClaim2})
 
 			// Reconcile the second command and expect the replacement to be initialized
-			ExpectObjectReconciled(ctx, env.Client, queue, cmd2.Candidates[0].NodeClaim)
-			Expect(cmd.Replacements[0].Initialized).To(BeTrue())
-			Expect(cmd2.Replacements[0].Initialized).To(BeTrue())
+			ExpectObjectReconciled(ctx, env.Client, queue, cmd2.Sources()[0].NodeClaim)
+			Expect(cmd.Launches()[0].Initialized).To(BeTrue())
+			Expect(cmd2.Launches()[0].Initialized).To(BeTrue())
 
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim2)
 			// And expect the nodeClaim and node to be deleted
@@ -490,7 +479,7 @@ var _ = Describe("Queue", func() {
 				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{NodePoolDriftBackoff: new(true)}}))
 			})
 			driftMethod := func() disruption.Method {
-				return disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff)
+				return disruption.NewDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
 			}
 			emptinessMethod := func() disruption.Method {
 				return disruption.NewEmptiness(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
@@ -503,40 +492,40 @@ var _ = Describe("Queue", func() {
 
 			// completeVia* drive a started command to its terminal state, encapsulating the mechanic
 			// that produces each outcome and asserting on the StartCommand result.
-			completeViaTimeout := func(cmd *disruption.Command) {
-				Expect(queue.StartCommand(ctx, cmd)).To(BeNil())
+			completeViaTimeout := func(cmd *disruption.Move) {
+				Expect(startCommand(queue, cmd)).To(BeNil())
 				// Step past the command timeout so the replacement never initializes -> unrecoverable failure.
 				env.Clock.Step(11 * time.Minute)
-				ExpectObjectReconciled(ctx, env.Client, queue, cmd.Candidates[0].NodeClaim)
+				ExpectObjectReconciled(ctx, env.Client, queue, cmd.Sources()[0].NodeClaim)
 			}
-			completeViaLaunchFailure := func(cmd *disruption.Command) {
+			completeViaLaunchFailure := func(cmd *disruption.Move) {
 				// Delete the NodePool so the provisioner can't look it up when creating replacements.
 				// createReplacementNodeClaims (and therefore StartCommand) then fails before the command
 				// ever enters the queue: the failure is never observed by Queue.Reconcile, so StartCommand
 				// itself must arm back-off.
 				ExpectDeleted(ctx, env.Client, nodePool)
-				err := queue.StartCommand(ctx, cmd)
+				err := startCommand(queue, cmd)
 				Expect(err).To(HaveOccurred())
 				Expect(err.Error()).To(ContainSubstring("launching replacement nodeclaim"))
 				// The launch failure arms back-off and increments the counter exactly once (the pool's
 				// name is unique per spec, so the counter is deterministic).
 				ExpectMetricCounterValue(disruption.DriftBackoffsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name})
 			}
-			completeViaSuccess := func(cmd *disruption.Command) {
-				Expect(queue.StartCommand(ctx, cmd)).To(BeNil())
-				if len(cmd.Replacements) > 0 {
+			completeViaSuccess := func(cmd *disruption.Move) {
+				Expect(startCommand(queue, cmd)).To(BeNil())
+				if len(cmd.Launches()) > 0 {
 					replacementNodeClaim := &v1.NodeClaim{}
-					Expect(env.Client.Get(ctx, types.NamespacedName{Name: cmd.Replacements[0].Name}, replacementNodeClaim)).To(Succeed())
+					Expect(env.Client.Get(ctx, types.NamespacedName{Name: cmd.Launches()[0].Name}, replacementNodeClaim)).To(Succeed())
 					replacementNodeClaim, replacementNode := ExpectNodeClaimDeployedAndStateUpdated(ctx, env.Client, cluster, cloudProvider, replacementNodeClaim)
 					ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController,
 						[]*corev1.Node{replacementNode}, []*v1.NodeClaim{replacementNodeClaim})
 				}
-				ExpectObjectReconciled(ctx, env.Client, queue, cmd.Candidates[0].NodeClaim)
+				ExpectObjectReconciled(ctx, env.Client, queue, cmd.Sources()[0].NodeClaim)
 				ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim1)
 			}
 
 			DescribeTable("observing a completed command's outcome",
-				func(newMethod func() disruption.Method, replacements func(*v1.NodePool) []*disruption.Replacement, preArm bool, complete func(*disruption.Command), wantBackedOff bool) {
+				func(newMethod func() disruption.Method, replacements func(*v1.NodePool) []*disruption.Replacement, preArm bool, complete func(*disruption.Move), wantBackedOff bool) {
 					ExpectApplied(ctx, env.Client, nodeClaim1, node1, nodePool)
 					ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node1}, []*v1.NodeClaim{nodeClaim1})
 					stateNode := ExpectStateNodeExistsForNodeClaim(cluster, nodeClaim1)
@@ -553,14 +542,13 @@ var _ = Describe("Queue", func() {
 					if replacements != nil {
 						repl = replacements(nodePool)
 					}
-					cmd := &disruption.Command{
-						Method:            newMethod(),
-						CreationTimestamp: env.Clock.Now(),
-						ID:                uuid.New(),
-						Results:           scheduling.Results{},
-						Candidates:        []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
-						Replacements:      repl,
-					}
+					cmd := testMove{
+						Method:       newMethod(),
+						ID:           uuid.New(),
+						Results:      scheduling.Results{},
+						Candidates:   []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
+						Replacements: repl,
+					}.build()
 					complete(cmd)
 
 					Expect(nodePoolBackoff.IsBackedOff(nodePool)).To(Equal(wantBackedOff))
@@ -581,14 +569,13 @@ var _ = Describe("Queue", func() {
 				ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node1}, []*v1.NodeClaim{nodeClaim1})
 				stateNode := ExpectStateNodeExistsForNodeClaim(cluster, nodeClaim1)
 
-				cmd := &disruption.Command{
-					Method:            driftMethod(),
-					CreationTimestamp: env.Clock.Now(),
-					ID:                uuid.New(),
-					Results:           scheduling.Results{},
-					Candidates:        []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
-					Replacements:      withReplacement(nodePool),
-				}
+				cmd := testMove{
+					Method:       driftMethod(),
+					ID:           uuid.New(),
+					Results:      scheduling.Results{},
+					Candidates:   []*disruption.Candidate{{StateNode: stateNode, NodePool: nodePool}},
+					Replacements: withReplacement(nodePool),
+				}.build()
 				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{NodePoolDriftBackoff: new(false)}}))
 				completeViaTimeout(cmd)
 
@@ -601,7 +588,7 @@ var _ = Describe("Queue", func() {
 					q := disruption.NewQueue(env.Client, recorder, cluster, env.Clock, prov, nodepoolbackoff.NewState(env.Clock))
 					q.Lock()
 					for i := range numCommands {
-						q.ProviderIDToCommand[strconv.Itoa(i)] = &disruption.Command{}
+						q.ProviderIDToMove[strconv.Itoa(i)] = &disruption.Move{}
 					}
 					q.Unlock()
 					actualDuration := q.GetMaxRetryDuration()

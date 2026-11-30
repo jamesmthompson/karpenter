@@ -144,9 +144,8 @@ var _ = Describe("Emptiness", func() {
 			Expect(metric.GetGauge().GetValue()).To(BeNumerically("==", 10))
 
 			// Execute command, thus deleting 10 nodes
-			cmds := queue.GetCommands()
-			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			// Emptiness makes one move per empty node.
+			expectEachMoveReconciled(10)
 
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(0))
 		})
@@ -186,7 +185,7 @@ var _ = Describe("Emptiness", func() {
 			Expect(metric.GetGauge().GetValue()).To(BeNumerically("==", 0))
 
 			// There should be no commands in the queue
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(0))
 
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(numNodes))
@@ -227,9 +226,8 @@ var _ = Describe("Emptiness", func() {
 			Expect(metric.GetGauge().GetValue()).To(BeNumerically("==", 3))
 
 			// Execute command, thus deleting 3 nodes
-			cmds := queue.GetCommands()
-			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			// Emptiness makes one move per empty node.
+			expectEachMoveReconciled(3)
 
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(7))
 		})
@@ -293,9 +291,8 @@ var _ = Describe("Emptiness", func() {
 			}
 
 			// Execute the command in the queue, only deleting 20 nodes
-			cmds := queue.GetCommands()
-			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			// Emptiness makes one move per empty node.
+			expectEachMoveReconciled(20)
 
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(10))
 		})
@@ -358,9 +355,8 @@ var _ = Describe("Emptiness", func() {
 			}
 
 			// Execute the command in the queue, deleting all nodes
-			cmds := queue.GetCommands()
-			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			// Emptiness makes one move per empty node.
+			expectEachMoveReconciled(30)
 
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(0))
 		})
@@ -500,9 +496,8 @@ var _ = Describe("Emptiness", func() {
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node, node2}, []*v1.NodeClaim{nodeClaim, nodeClaim2})
 		ExpectSingletonReconciled(ctx, disruptionController)
 
-		cmds := queue.GetCommands()
-		Expect(cmds).To(HaveLen(1))
-		ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+		// Emptiness makes one move per empty node.
+		expectEachMoveReconciled(2)
 
 		// Cascade any deletion of the nodeclaim to the node
 		ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim, nodeClaim2)
@@ -722,7 +717,7 @@ var _ = Describe("Emptiness", func() {
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 
 		ExpectSingletonReconciled(ctx, disruptionController)
-		cmds := queue.GetCommands()
+		cmds := queue.GetMoves()
 		Expect(cmds).To(HaveLen(0))
 
 		// Cascade any deletion of the nodeclaim to the node
@@ -735,7 +730,7 @@ var _ = Describe("Emptiness", func() {
 		ExpectExists(ctx, env.Client, node)
 	})
 	It("should wait for the node TTL for empty nodes before consolidating", func() {
-		disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost, disruption.WithMethods(NewMethodsWithRealValidator()...))
+		disruptionController = newController(env.Client, prov, queue, true)
 		ExpectApplied(ctx, env.Client, nodeClaims[0], nodes[0], nodePool)
 
 		// inform cluster state about nodes and nodeclaims

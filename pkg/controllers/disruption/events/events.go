@@ -23,39 +23,38 @@ import (
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/events"
 )
 
+// forNodeAndNodeClaim makes one event for the node and one for its NodeClaim, skipping either that is nil: an
+// in-flight NodeClaim has no Node yet.
+func forNodeAndNodeClaim(node *corev1.Node, nodeClaim *v1.NodeClaim, event func(obj runtime.Object, uid, kind string) events.Event) []events.Event {
+	var out []events.Event
+	if node != nil {
+		out = append(out, event(node, string(node.UID), "Node"))
+	}
+	if nodeClaim != nil {
+		out = append(out, event(nodeClaim, string(nodeClaim.UID), "NodeClaim"))
+	}
+	return out
+}
+
 // NodeRepairBlocked warns that node repair is being withheld because too much of the NodePool is unhealthy.
 func NodeRepairBlocked(node *corev1.Node, nodeClaim *v1.NodeClaim, nodePool *v1.NodePool, msg string) []events.Event {
-	return []events.Event{
-		{
-			InvolvedObject: node,
-			Type:           corev1.EventTypeWarning,
-			Reason:         events.NodeRepairBlocked,
-			Message:        msg,
-			DedupeValues:   []string{string(node.UID)},
-			DedupeTimeout:  15 * time.Minute,
-		},
-		{
-			InvolvedObject: nodeClaim,
-			Type:           corev1.EventTypeWarning,
-			Reason:         events.NodeRepairBlocked,
-			Message:        msg,
-			DedupeValues:   []string{string(nodeClaim.UID)},
-			DedupeTimeout:  15 * time.Minute,
-		},
-		{
-			InvolvedObject: nodePool,
-			Type:           corev1.EventTypeWarning,
-			Reason:         events.NodeRepairBlocked,
-			Message:        msg,
-			DedupeValues:   []string{string(nodePool.UID)},
-			DedupeTimeout:  15 * time.Minute,
-		},
-	}
+	return append(forNodeAndNodeClaim(node, nodeClaim, func(obj runtime.Object, uid, _ string) events.Event {
+		return events.Event{InvolvedObject: obj, Type: corev1.EventTypeWarning, Reason: events.NodeRepairBlocked, Message: msg,
+			DedupeValues: []string{uid}, DedupeTimeout: 15 * time.Minute}
+	}), events.Event{
+		InvolvedObject: nodePool,
+		Type:           corev1.EventTypeWarning,
+		Reason:         events.NodeRepairBlocked,
+		Message:        msg,
+		DedupeValues:   []string{string(nodePool.UID)},
+		DedupeTimeout:  15 * time.Minute,
+	})
 }
 
 func Launching(nodeClaim *v1.NodeClaim, reason string) events.Event {
@@ -84,45 +83,20 @@ func Terminating(node *corev1.Node, nodeClaim *v1.NodeClaim, reason, terminateFi
 	if terminateFirstExplanation != "" {
 		detail += ", terminating it before its replacement because " + terminateFirstExplanation
 	}
-	return []events.Event{
-		{
-			InvolvedObject: node,
-			Type:           corev1.EventTypeNormal,
-			Reason:         events.DisruptionTerminating,
-			Message:        fmt.Sprintf("Disrupting Node: %s", detail),
-			DedupeValues:   []string{string(node.UID), reason, terminateFirstExplanation},
-		},
-		{
-			InvolvedObject: nodeClaim,
-			Type:           corev1.EventTypeNormal,
-			Reason:         events.DisruptionTerminating,
-			Message:        fmt.Sprintf("Disrupting NodeClaim: %s", detail),
-			DedupeValues:   []string{string(nodeClaim.UID), reason, terminateFirstExplanation},
-		},
-	}
+	return forNodeAndNodeClaim(node, nodeClaim, func(obj runtime.Object, uid, kind string) events.Event {
+		return events.Event{InvolvedObject: obj, Type: corev1.EventTypeNormal, Reason: events.DisruptionTerminating,
+			Message:      fmt.Sprintf("Disrupting %s: %s", kind, detail),
+			DedupeValues: []string{uid, reason, terminateFirstExplanation}}
+	})
 }
 
 // Unconsolidatable is an event that informs the user that a NodeClaim/Node combination cannot be consolidated
 // due to the state of the NodeClaim/Node or due to some state of the pods that are scheduled to the NodeClaim/Node
 func Unconsolidatable(node *corev1.Node, nodeClaim *v1.NodeClaim, msg string) []events.Event {
-	return []events.Event{
-		{
-			InvolvedObject: node,
-			Type:           corev1.EventTypeNormal,
-			Reason:         events.Unconsolidatable,
-			Message:        msg,
-			DedupeValues:   []string{string(node.UID)},
-			DedupeTimeout:  time.Minute * 15,
-		},
-		{
-			InvolvedObject: nodeClaim,
-			Type:           corev1.EventTypeNormal,
-			Reason:         events.Unconsolidatable,
-			Message:        msg,
-			DedupeValues:   []string{string(nodeClaim.UID)},
-			DedupeTimeout:  time.Minute * 15,
-		},
-	}
+	return forNodeAndNodeClaim(node, nodeClaim, func(obj runtime.Object, uid, _ string) events.Event {
+		return events.Event{InvolvedObject: obj, Type: corev1.EventTypeNormal, Reason: events.Unconsolidatable, Message: msg,
+			DedupeValues: []string{uid}, DedupeTimeout: time.Minute * 15}
+	})
 }
 
 // Blocked is an event that informs the user that a NodeClaim/Node combination is blocked on deprovisioning
@@ -191,44 +165,20 @@ func NodePoolBlocked(nodePool *v1.NodePool) events.Event {
 func ConsolidationCandidate(node *corev1.Node, nodeClaim *v1.NodeClaim, command string, savings float64) []events.Event {
 	message := fmt.Sprintf("Consolidation candidate: %s (savings: $%.2f)", command, savings)
 
-	return []events.Event{
-		{
-			InvolvedObject: node,
-			Type:           corev1.EventTypeNormal,
-			Reason:         events.ConsolidationCandidate,
-			Message:        message,
-			DedupeValues:   []string{string(node.UID), command},
-		},
-		{
-			InvolvedObject: nodeClaim,
-			Type:           corev1.EventTypeNormal,
-			Reason:         events.ConsolidationCandidate,
-			Message:        message,
-			DedupeValues:   []string{string(nodeClaim.UID), command},
-		},
-	}
+	return forNodeAndNodeClaim(node, nodeClaim, func(obj runtime.Object, uid, _ string) events.Event {
+		return events.Event{InvolvedObject: obj, Type: corev1.EventTypeNormal, Reason: events.ConsolidationCandidate, Message: message,
+			DedupeValues: []string{uid, command}}
+	})
 }
 
 // ConsolidationRejected is an event that informs the user that a consolidation candidate was rejected during validation
 func ConsolidationRejected(node *corev1.Node, nodeClaim *v1.NodeClaim, command string, reason string, savings float64) []events.Event {
 	message := fmt.Sprintf("Consolidation rejected: %s, reason: %s (savings: $%.2f)", command, reason, savings)
 
-	return []events.Event{
-		{
-			InvolvedObject: node,
-			Type:           corev1.EventTypeNormal,
-			Reason:         events.ConsolidationRejected,
-			Message:        message,
-			DedupeValues:   []string{string(node.UID), command, reason},
-		},
-		{
-			InvolvedObject: nodeClaim,
-			Type:           corev1.EventTypeNormal,
-			Reason:         events.ConsolidationRejected,
-			Message:        message,
-			DedupeValues:   []string{string(nodeClaim.UID), command, reason},
-		},
-	}
+	return forNodeAndNodeClaim(node, nodeClaim, func(obj runtime.Object, uid, _ string) events.Event {
+		return events.Event{InvolvedObject: obj, Type: corev1.EventTypeNormal, Reason: events.ConsolidationRejected, Message: message,
+			DedupeValues: []string{uid, command, reason}}
+	})
 }
 
 func consolidationScoreMessage(score, threshold float64, k int32, savingsPct, disruptionPct float64) string {
@@ -238,22 +188,10 @@ func consolidationScoreMessage(score, threshold float64, k int32, savingsPct, di
 
 func ConsolidationApproved(node *corev1.Node, nodeClaim *v1.NodeClaim, score, threshold float64, k int32, savingsPct, disruptionPct float64) []events.Event {
 	msg := consolidationScoreMessage(score, threshold, k, savingsPct, disruptionPct)
-	return []events.Event{
-		{
-			InvolvedObject: node,
-			Type:           corev1.EventTypeNormal,
-			Reason:         events.ConsolidationApproved,
-			Message:        msg,
-			DedupeValues:   []string{string(node.UID)},
-		},
-		{
-			InvolvedObject: nodeClaim,
-			Type:           corev1.EventTypeNormal,
-			Reason:         events.ConsolidationApproved,
-			Message:        msg,
-			DedupeValues:   []string{string(nodeClaim.UID)},
-		},
-	}
+	return forNodeAndNodeClaim(node, nodeClaim, func(obj runtime.Object, uid, _ string) events.Event {
+		return events.Event{InvolvedObject: obj, Type: corev1.EventTypeNormal, Reason: events.ConsolidationApproved, Message: msg,
+			DedupeValues: []string{uid}}
+	})
 }
 
 func ConsolidationApprovedMultiNode(nodePool *v1.NodePool, score, threshold float64, k int32, savingsPct, disruptionPct float64) events.Event {

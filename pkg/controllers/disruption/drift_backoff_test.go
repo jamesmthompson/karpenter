@@ -123,10 +123,10 @@ var _ = Describe("Drift back-off", func() {
 
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Candidates).To(HaveLen(1))
-			Expect(cmds[0].Candidates[0].NodePool.Name).To(Equal(healthy.Name))
+			Expect(cmds[0].Sources()).To(HaveLen(1))
+			Expect(cmds[0].Sources()[0].NodePool.Name).To(Equal(healthy.Name))
 			// A back-off skip event should have been surfaced for the backed-off pool.
 			Expect(recorder.Calls(events.DisruptionBackoff)).To(BeNumerically(">=", 1))
 		})
@@ -145,9 +145,9 @@ var _ = Describe("Drift back-off", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{NodePoolDriftBackoff: new(false)}}))
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Candidates[0].NodePool.Name).To(Equal(backedOff.Name))
+			Expect(cmds[0].Sources()[0].NodePool.Name).To(Equal(backedOff.Name))
 		})
 		It("registers a zero-valued back-off counter for a healthy NodePool with drift candidates", func() {
 			nodePool := backoffNodePool()
@@ -170,16 +170,16 @@ var _ = Describe("Drift back-off", func() {
 
 			// While backed off, drift produces no command for the pool.
 			ExpectSingletonReconciled(ctx, disruptionController)
-			Expect(queue.GetCommands()).To(HaveLen(0))
+			Expect(queue.GetMoves()).To(HaveLen(0))
 
 			// The default back-off window is <= 1m; step past it and the pool is serviceable again.
 			env.Clock.Step(2 * time.Minute)
 			Expect(nodePoolBackoff.IsBackedOff(nodePool)).To(BeFalse())
 
 			ExpectSingletonReconciled(ctx, disruptionController)
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Candidates[0].NodePool.Name).To(Equal(nodePool.Name))
+			Expect(cmds[0].Sources()[0].NodePool.Name).To(Equal(nodePool.Name))
 		})
 		It("resets back-off and level when a NodePool becomes un-drifted", func() {
 			nodePool := backoffNodePool()
@@ -224,29 +224,29 @@ var _ = Describe("Drift back-off", func() {
 
 			// Pass 1: the oldest (stuck) pool is selected and a replacement is launched.
 			ExpectSingletonReconciled(ctx, disruptionController)
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Candidates[0].NodePool.Name).To(Equal(stuck.Name))
-			Expect(cmds[0].Replacements).To(HaveLen(1))
+			Expect(cmds[0].Sources()[0].NodePool.Name).To(Equal(stuck.Name))
+			Expect(cmds[0].Launches()).To(HaveLen(1))
 
 			// Simulate an ICE: the replacement NodeClaim is deleted before it initializes. The queue
 			// observes this as an unrecoverable failure, which arms back-off for the stuck pool and
 			// returns its candidate to the pool unchanged.
-			replacementName := cmds[0].Replacements[0].Name
+			replacementName := cmds[0].Launches()[0].Name
 			replacementNC := &v1.NodeClaim{}
 			Expect(env.Client.Get(ctx, types.NamespacedName{Name: replacementName}, replacementNC)).To(Succeed())
 			ExpectDeleted(ctx, env.Client, replacementNC)
 			cluster.DeleteNodeClaim(replacementName)
 
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 			Expect(nodePoolBackoff.IsBackedOff(stuck)).To(BeTrue())
 			ExpectExists(ctx, env.Client, stuckNC)
 
 			// Pass 2: the stuck pool is skipped, so the younger healthy pool finally makes progress.
 			ExpectSingletonReconciled(ctx, disruptionController)
-			cmds = queue.GetCommands()
+			cmds = queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Candidates[0].NodePool.Name).To(Equal(healthy.Name))
+			Expect(cmds[0].Sources()[0].NodePool.Name).To(Equal(healthy.Name))
 		})
 	})
 })

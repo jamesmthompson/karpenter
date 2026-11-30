@@ -41,49 +41,28 @@ import (
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 )
 
-// commandValidationDelay is the time we wait between creating a consolidation command and validating that it still works.
-const commandValidationDelay = 15 * time.Second
+// consolidationDelay is how long a consolidation move waits after it is generated before it is first checked.
+const consolidationDelay = 15 * time.Second
 
 // MinInstanceTypesForSpotToSpotConsolidation is the minimum number of instanceTypes in a NodeClaim needed to trigger spot-to-spot single-node consolidation
 const MinInstanceTypesForSpotToSpotConsolidation = 15
 
 // consolidation provides common functionality for single-node and multi-node consolidation.
 type consolidation struct {
-	// Consolidation needs to be aware of the queue for validation
-	queue                  *Queue
-	clock                  clock.Clock
-	cluster                *state.Cluster
-	kubeClient             client.Client
-	provisioner            *provisioning.Provisioner
-	cloudProvider          cloudprovider.CloudProvider
-	recorder               events.Recorder
+	// Checks holds the clients every method plans with, and builds its moves' checks and snapshots.
+	Checks
 	lastConsolidationState time.Time
-	// evaluator is initialized non-nil at construction. SetNodePoolTotals
-	// replaces it with a balancedEvaluator carrying the new totals.
-	evaluator Evaluator
-}
-
-// NodePoolTotalsSetter is implemented by disruption methods that use balanced scoring.
-type NodePoolTotalsSetter interface {
-	SetNodePoolTotals(map[string]NodePoolTotals)
-}
-
-func (c *consolidation) SetNodePoolTotals(totals map[string]NodePoolTotals) {
-	c.evaluator = NewBalancedEvaluator(totals, c.recorder)
 }
 
 func MakeConsolidation(clock clock.Clock, cluster *state.Cluster, kubeClient client.Client, provisioner *provisioning.Provisioner,
 	cloudProvider cloudprovider.CloudProvider, recorder events.Recorder, queue *Queue) consolidation {
-	return consolidation{
-		queue:         queue,
-		clock:         clock,
-		cluster:       cluster,
-		kubeClient:    kubeClient,
-		provisioner:   provisioner,
-		cloudProvider: cloudProvider,
-		recorder:      recorder,
-		evaluator:     noopEvaluator{},
-	}
+	return consolidation{Checks: NewChecks(clock, cluster, kubeClient, provisioner, cloudProvider, recorder, queue, nil)}
+}
+
+// totals are the NodePool totals a consolidation method scores its moves against, from a snapshot it takes when it
+// generates.
+func (c *consolidation) totals(ctx context.Context) (map[string]NodePoolTotals, error) {
+	return c.Snapshot().Totals(ctx)
 }
 
 // IsConsolidated returns true if nothing has changed since markConsolidated was called.
@@ -96,8 +75,17 @@ func (c *consolidation) markConsolidated() {
 	c.lastConsolidationState = c.cluster.ConsolidationState()
 }
 
-// ShouldDisrupt is a predicate used to filter candidates
+// ShouldDisrupt is a predicate used to filter candidates. It publishes an Unconsolidatable event for a node it rejects.
 func (c *consolidation) ShouldDisrupt(ctx context.Context, cn *Candidate) bool {
+	return c.shouldDisrupt(ctx, cn, c.recorder)
+}
+
+// recheckFilter is ShouldDisrupt without events, for the moves' sources check.
+func (c *consolidation) recheckFilter(ctx context.Context, cn *Candidate) bool {
+	return c.shouldDisrupt(ctx, cn, discardEvents{})
+}
+
+func (c *consolidation) shouldDisrupt(_ context.Context, cn *Candidate, recorder events.Recorder) bool {
 	// Disable consolidation for static NodePool
 	if cn.OwnedByStaticNodePool() {
 		return false
@@ -108,19 +96,19 @@ func (c *consolidation) ShouldDisrupt(ctx context.Context, cn *Candidate) bool {
 	// 2. Capacity Type
 	// 3. Zone
 	if cn.instanceType == nil {
-		c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, fmt.Sprintf("Instance Type %q not found", cn.Labels()[corev1.LabelInstanceTypeStable]))...)
+		recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, fmt.Sprintf("Instance Type %q not found", cn.Labels()[corev1.LabelInstanceTypeStable]))...)
 		return false
 	}
 	if _, ok := cn.Labels()[v1.CapacityTypeLabelKey]; !ok {
-		c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, fmt.Sprintf("Node does not have label %q", v1.CapacityTypeLabelKey))...)
+		recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, fmt.Sprintf("Node does not have label %q", v1.CapacityTypeLabelKey))...)
 		return false
 	}
 	if _, ok := cn.Labels()[corev1.LabelTopologyZone]; !ok {
-		c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, fmt.Sprintf("Node does not have label %q", corev1.LabelTopologyZone))...)
+		recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, fmt.Sprintf("Node does not have label %q", corev1.LabelTopologyZone))...)
 		return false
 	}
 	if cn.NodePool.Spec.Disruption.ConsolidateAfter.Duration == nil {
-		c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, fmt.Sprintf("NodePool %q has consolidation disabled", cn.NodePool.Name))...)
+		recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, fmt.Sprintf("NodePool %q has consolidation disabled", cn.NodePool.Name))...)
 		return false
 	}
 	// Empty nodes are handled by Emptiness (reason "Empty") for correct budget accounting.
@@ -129,7 +117,7 @@ func (c *consolidation) ShouldDisrupt(ctx context.Context, cn *Candidate) bool {
 	}
 	// WhenEmpty pools only allow empty-node deletions, which Emptiness handles.
 	if cn.NodePool.Spec.Disruption.ConsolidationPolicy == v1.ConsolidationPolicyWhenEmpty {
-		c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, fmt.Sprintf("NodePool %q has consolidation policy WhenEmpty, but node is not empty", cn.NodePool.Name))...)
+		recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, fmt.Sprintf("NodePool %q has consolidation policy WhenEmpty, but node is not empty", cn.NodePool.Name))...)
 		return false
 	}
 	return cn.NodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable).IsTrue()
@@ -153,17 +141,21 @@ func (c *consolidation) sortCandidates(_ context.Context, candidates []*Candidat
 	return candidates
 }
 
-// computeConsolidation computes a consolidation action to take
-func (c *consolidation) computeConsolidation(ctx context.Context, candidates ...*Candidate) (Command, error) {
+// moveBuilder builds a method's move from its sources, launches and simulation, with the method's checks, or returns
+// nil if the method doesn't make that move.
+type moveBuilder func(sources []*Candidate, launches []*Replacement, results pscheduling.Results) *Move
+
+// computeConsolidation computes a consolidation move for candidates, or nil if there is none. newMove builds it.
+func (c *consolidation) computeConsolidation(ctx context.Context, newMove moveBuilder, candidates ...*Candidate) (*Move, error) {
 	var err error
 	// Run scheduling simulation to compute consolidation option
 	results, err := SimulateScheduling(ctx, c.kubeClient, c.cluster, c.provisioner, c.clock, c.recorder, []pscheduling.Options{pscheduling.IsConsolidationSimulation}, SimulationOptions{}, candidates...)
 	if err != nil {
 		// if a candidate node is now deleting, just retry
 		if errors.Is(err, errCandidateDeleting) {
-			return Command{}, nil
+			return nil, nil
 		}
-		return Command{}, err
+		return nil, err
 	}
 
 	// if not all of the pods were scheduled, we can't do anything
@@ -172,16 +164,12 @@ func (c *consolidation) computeConsolidation(ctx context.Context, candidates ...
 		if len(candidates) == 1 {
 			c.recorder.Publish(disruptionevents.Unconsolidatable(candidates[0].Node, candidates[0].NodeClaim, pretty.Sentence(results.NonPendingPodSchedulingErrors()))...)
 		}
-		return Command{}, nil
+		return nil, nil
 	}
 
 	// were we able to schedule all the pods on the inflight candidates?
 	if len(results.NewNodeClaims) == 0 {
-		return Command{
-			Candidates:          candidates,
-			Results:             results,
-			PoolDisruptionCosts: computePoolDisruptionCosts(candidates),
-		}, nil
+		return newMove(candidates, nil, results), nil
 	}
 
 	// we're not going to turn a single node into multiple candidates
@@ -189,12 +177,12 @@ func (c *consolidation) computeConsolidation(ctx context.Context, candidates ...
 		if len(candidates) == 1 {
 			c.recorder.Publish(disruptionevents.Unconsolidatable(candidates[0].Node, candidates[0].NodeClaim, fmt.Sprintf("Can't remove without creating %d candidates", len(results.NewNodeClaims)))...)
 		}
-		return Command{}, nil
+		return nil, nil
 	}
 
 	// get the current node price based on the offering
 	// fallback if we can't find the specific zonal pricing data
-	candidatePrice := sumCandidatePrices(candidates)
+	candidatePrice := SumPrice(candidates)
 
 	allExistingAreSpot := true
 	for _, cn := range candidates {
@@ -209,7 +197,7 @@ func (c *consolidation) computeConsolidation(ctx context.Context, candidates ...
 
 	if allExistingAreSpot &&
 		results.NewNodeClaims[0].Requirements.Get(v1.CapacityTypeLabelKey).Has(v1.CapacityTypeSpot) {
-		return c.computeSpotToSpotConsolidation(ctx, candidates, results, candidatePrice)
+		return c.computeSpotToSpotConsolidation(ctx, newMove, candidates, results, candidatePrice)
 	}
 
 	// filterByPrice returns the instanceTypes that are lower priced than the current candidate and any error that indicates the input couldn't be filtered.
@@ -221,13 +209,13 @@ func (c *consolidation) computeConsolidation(ctx context.Context, candidates ...
 		if len(candidates) == 1 {
 			c.recorder.Publish(disruptionevents.Unconsolidatable(candidates[0].Node, candidates[0].NodeClaim, fmt.Sprintf("Filtering by price: %v", err))...)
 		}
-		return Command{}, nil
+		return nil, nil
 	}
 	if len(results.NewNodeClaims[0].InstanceTypeOptions) == 0 {
 		if len(candidates) == 1 {
 			c.recorder.Publish(disruptionevents.Unconsolidatable(candidates[0].Node, candidates[0].NodeClaim, "Can't replace with a cheaper node")...)
 		}
-		return Command{}, nil
+		return nil, nil
 	}
 
 	// We are consolidating a node from OD -> [OD,Spot] but have filtered the instance types by cost based on the
@@ -242,15 +230,15 @@ func (c *consolidation) computeConsolidation(ctx context.Context, candidates ...
 		results.NewNodeClaims[0].Requirements.Add(scheduling.NewRequirement(v1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, v1.CapacityTypeSpot))
 	}
 
-	cmd := Command{
-		Candidates:          candidates,
-		Replacements:        replacementsFromNodeClaims(results.NewNodeClaims...),
-		Results:             results,
-		PoolDisruptionCosts: computePoolDisruptionCosts(candidates),
-	}
-	cmd.EmitCandidateEvents(c.recorder)
+	return emitCandidateEvents(c.recorder, newMove(candidates, replacementsFromNodeClaims(results.NewNodeClaims...), results)), nil
+}
 
-	return cmd, nil
+// emitCandidateEvents emits ConsolidationCandidate events for a move the method made, and returns it.
+func emitCandidateEvents(recorder events.Recorder, m *Move) *Move {
+	if m != nil {
+		m.EmitCandidateEvents(recorder)
+	}
+	return m
 }
 
 // hasSpotOffering returns true if the replacement has a launchable Spot offering.
@@ -265,14 +253,14 @@ func hasSpotOffering(nodeClaim *pscheduling.NodeClaim) bool {
 //  2. For single-node consolidation:
 //     a. There are at least 15 cheapest instance type replacement options to consolidate.
 //     b. The current candidate is NOT part of the first 15 cheapest instance types inorder to avoid repeated consolidation.
-func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, candidates []*Candidate, results pscheduling.Results, candidatePrice float64) (Command, error) {
+func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, newMove moveBuilder, candidates []*Candidate, results pscheduling.Results, candidatePrice float64) (*Move, error) {
 
 	// Spot consolidation is turned off.
 	if !options.FromContext(ctx).FeatureGates.SpotToSpotConsolidation {
 		if len(candidates) == 1 {
 			c.recorder.Publish(disruptionevents.Unconsolidatable(candidates[0].Node, candidates[0].NodeClaim, "SpotToSpotConsolidation is disabled, can't replace a spot node with a spot node")...)
 		}
-		return Command{}, nil
+		return nil, nil
 	}
 
 	// Since we are sure that the replacement nodeclaim considered for the spot candidates are spot, we will enforce it through the requirements.
@@ -287,27 +275,19 @@ func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, cand
 		if len(candidates) == 1 {
 			c.recorder.Publish(disruptionevents.Unconsolidatable(candidates[0].Node, candidates[0].NodeClaim, fmt.Sprintf("Filtering by price: %v", err))...)
 		}
-		return Command{}, nil
+		return nil, nil
 	}
 	if len(results.NewNodeClaims[0].InstanceTypeOptions) == 0 {
 		if len(candidates) == 1 {
 			c.recorder.Publish(disruptionevents.Unconsolidatable(candidates[0].Node, candidates[0].NodeClaim, "Can't replace with a cheaper node")...)
 		}
-		return Command{}, nil
+		return nil, nil
 	}
 
 	// For multi-node consolidation:
 	// We don't have any requirement to check the remaining instance type flexibility, so exit early in this case.
 	if len(candidates) > 1 {
-		cmd := Command{
-			Candidates:          candidates,
-			Replacements:        replacementsFromNodeClaims(results.NewNodeClaims...),
-			Results:             results,
-			PoolDisruptionCosts: computePoolDisruptionCosts(candidates),
-		}
-		cmd.EmitCandidateEvents(c.recorder)
-
-		return cmd, nil
+		return emitCandidateEvents(c.recorder, newMove(candidates, replacementsFromNodeClaims(results.NewNodeClaims...), results)), nil
 	}
 
 	// For single-node consolidation:
@@ -318,7 +298,7 @@ func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, cand
 	if len(results.NewNodeClaims[0].InstanceTypeOptions) < MinInstanceTypesForSpotToSpotConsolidation {
 		c.recorder.Publish(disruptionevents.Unconsolidatable(candidates[0].Node, candidates[0].NodeClaim, fmt.Sprintf("SpotToSpotConsolidation requires %d cheaper instance type options than the current candidate to consolidate, got %d",
 			MinInstanceTypesForSpotToSpotConsolidation, len(results.NewNodeClaims[0].InstanceTypeOptions)))...)
-		return Command{}, nil
+		return nil, nil
 	}
 
 	// If a user has minValues set in their NodePool requirements, then we cap the number of instancetypes at 100 which would be the actual number of instancetypes sent for launch to enable spot-to-spot consolidation.
@@ -338,13 +318,5 @@ func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, cand
 		results.NewNodeClaims[0].InstanceTypeOptions = lo.Slice(results.NewNodeClaims[0].InstanceTypeOptions, 0, MinInstanceTypesForSpotToSpotConsolidation)
 	}
 
-	cmd := Command{
-		Candidates:          candidates,
-		Replacements:        replacementsFromNodeClaims(results.NewNodeClaims...),
-		Results:             results,
-		PoolDisruptionCosts: computePoolDisruptionCosts(candidates),
-	}
-	cmd.EmitCandidateEvents(c.recorder)
-
-	return cmd, nil
+	return emitCandidateEvents(c.recorder, newMove(candidates, replacementsFromNodeClaims(results.NewNodeClaims...), results)), nil
 }

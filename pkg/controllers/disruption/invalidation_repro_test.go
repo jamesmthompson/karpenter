@@ -1,13 +1,12 @@
 package disruption_test
 
-// Reproduces the Consolidation Invalidation mechanism against upstream code:
-// a correct delete in NodePool "main" is thrown away by validation because a
-// pod in an unrelated NodePool "ci" is pending during the 15-second wait.
+// The Consolidation Invalidation scenario: a correct delete in NodePool "main" while a pod in an unrelated NodePool
+// "ci" is pending during the 15-second wait. Upstream's validation threw the delete away; the planner's predicate
+// keeps it.
 //
-// Modeled on the "TTL" context in consolidation_test.go ("should wait for the
-// node TTL for non-empty nodes before consolidating" and "should not
-// consolidate if the action becomes invalid during the node TTL wait"), using
-// the real validator (NewMethodsWithRealValidator).
+// Modeled on the "TTL" context in consolidation_test.go ("should wait for the node TTL for non-empty nodes before
+// consolidating" and "should not consolidate if the action becomes invalid during the node TTL wait"), with the moves'
+// 15-second wait (newController with wait).
 
 import (
 	"fmt"
@@ -41,7 +40,7 @@ const (
 )
 
 type reproOutcome struct {
-	cmds             []*disruption.Command
+	cmds             []*disruption.Move
 	rejectionReasons []string // parsed "reason: X" from ConsolidationRejected events
 	rejectionMsgs    []string
 }
@@ -66,8 +65,7 @@ var _ = Describe("Invalidation repro", func() {
 
 	BeforeEach(func() {
 		// The suite BeforeEach has already reset cluster state, the queue, the recorder and the provisioner.
-		disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-			disruption.WithMethods(NewMethodsWithRealValidator()...))
+		disruptionController = newController(env.Client, prov, queue, true)
 		mainPool = test.NodePool(v1.NodePool{
 			ObjectMeta: metav1.ObjectMeta{Name: "main"},
 			Spec: v1.NodePoolSpec{Disruption: v1.Disruption{
@@ -155,7 +153,7 @@ var _ = Describe("Invalidation repro", func() {
 			},
 		)
 
-		out := reproOutcome{cmds: queue.GetCommands()}
+		out := reproOutcome{cmds: queue.GetMoves()}
 		recorder.ForEachEvent(func(evt karpevents.Event) {
 			if evt.Reason != karpevents.ConsolidationRejected {
 				return
@@ -167,7 +165,7 @@ var _ = Describe("Invalidation repro", func() {
 		})
 		for _, c := range out.cmds {
 			fmt.Fprintf(GinkgoWriter, "REPRO command: decision=%s candidates=%v replacements=%d\n", c.Decision(),
-				lo.Map(c.Candidates, func(cd *disruption.Candidate, _ int) string { return cd.Name() }), len(c.Replacements))
+				lo.Map(c.Sources(), func(cd *disruption.Candidate, _ int) string { return cd.Name() }), len(c.Launches()))
 		}
 		for _, m := range out.rejectionMsgs {
 			fmt.Fprintf(GinkgoWriter, "REPRO rejected: %s\n", m)
@@ -178,21 +176,19 @@ var _ = Describe("Invalidation repro", func() {
 	expectSingleNodeDelete := func(out reproOutcome) {
 		Expect(out.cmds).To(HaveLen(1))
 		Expect(out.cmds[0].Decision()).To(Equal(disruption.DeleteDecision))
-		Expect(out.cmds[0].Replacements).To(BeEmpty())
-		Expect(out.cmds[0].Candidates).To(HaveLen(1))
-		Expect(out.cmds[0].Candidates[0].Name()).To(Equal(nodes[1].Name))
+		Expect(out.cmds[0].Launches()).To(BeEmpty())
+		Expect(out.cmds[0].Sources()).To(HaveLen(1))
+		Expect(out.cmds[0].Sources()[0].Name()).To(Equal(nodes[1].Name))
 		Expect(out.rejectionReasons).To(BeEmpty())
 	}
 
 	It("executes the delete when nothing else happens", func() {
 		expectSingleNodeDelete(run(ciNone))
 	})
-	It("throws away the delete when an unrelated CI pod is pending without a NodeClaim", func() {
-		out := run(ciNeedsNewNode)
-		Expect(out.cmds).To(BeEmpty())
-		Expect(out.rejectionReasons).ToNot(BeEmpty())
-		AddReportEntry("rejection reason", out.rejectionReasons[0])
-		Expect(out.rejectionReasons).To(HaveEach("scheduling"))
+	It("executes the delete when an unrelated CI pod is pending without a NodeClaim", func() {
+		// Today's validation re-simulated the whole cluster and threw the delete away. The planner's predicate
+		// rechecks only the move's own pods, so the delete runs.
+		expectSingleNodeDelete(run(ciNeedsNewNode))
 	})
 	It("executes the delete when the CI pod fits on an existing CI node", func() {
 		expectSingleNodeDelete(run(ciFitsExisting))

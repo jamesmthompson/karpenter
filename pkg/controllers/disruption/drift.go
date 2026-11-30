@@ -21,17 +21,16 @@ import (
 	"errors"
 	"slices"
 	"sort"
+	"time"
 
 	"github.com/samber/lo"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/utils/clock"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
-	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
+	"sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
@@ -41,23 +40,19 @@ import (
 
 // Drift is a subreconciler that deletes drifted candidates.
 type Drift struct {
-	kubeClient  client.Client
-	cluster     *state.Cluster
-	provisioner *provisioning.Provisioner
-	recorder    events.Recorder
-	clock       clock.Clock
-	backoff     *nodepoolbackoff.State
+	// Checks holds the clients drift plans with, and builds its moves' checks.
+	Checks
 }
 
-func NewDrift(kubeClient client.Client, cluster *state.Cluster, provisioner *provisioning.Provisioner, recorder events.Recorder, clk clock.Clock, backoff *nodepoolbackoff.State) *Drift {
-	return &Drift{
-		kubeClient:  kubeClient,
-		cluster:     cluster,
-		provisioner: provisioner,
-		recorder:    recorder,
-		clock:       clk,
-		backoff:     backoff,
-	}
+func NewDrift(c consolidation) *Drift {
+	return &Drift{Checks: c.Checks}
+}
+
+// newMove builds a drift move. It is rechecked for its source, budget and the NodePool's drift back-off.
+func (d *Drift) newMove(c *Candidate, launches []*Replacement, results scheduling.Results, terminateFirst TerminateFirstReason) *Move {
+	m := NewMove(d, []Check{d.Sources(d.ShouldDisrupt), d.Budget(), d.Backoff()}, []*Candidate{c}, launches, results)
+	m.TerminateFirstReason = terminateFirst
+	return m
 }
 
 // ShouldDisrupt is a predicate used to filter candidates
@@ -65,9 +60,9 @@ func (d *Drift) ShouldDisrupt(ctx context.Context, c *Candidate) bool {
 	return !c.OwnedByStaticNodePool() && c.NodeClaim.StatusConditions().Get(string(d.Reason())).IsTrue()
 }
 
-// ComputeCommand generates a disruption command given candidates
-func (d *Drift) ComputeCommands(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]Command, error) {
-	initDriftBackoffMetrics(ctx, d.backoff, lo.Uniq(lo.Map(candidates, func(c *Candidate, _ int) string { return c.NodePool.Name }))...)
+// Generate returns at most one move: for the candidate that drifted first, among those whose NodePool has budget.
+func (d *Drift) Generate(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]*Move, error) {
+	initDriftBackoffMetrics(ctx, d.backoff(), lo.Uniq(lo.Map(candidates, func(c *Candidate, _ int) string { return c.NodePool.Name }))...)
 
 	sort.Slice(candidates, func(i int, j int) bool {
 		return candidates[i].NodeClaim.StatusConditions().Get(string(d.Reason())).LastTransitionTime.Time.Before(
@@ -88,7 +83,7 @@ func (d *Drift) ComputeCommands(ctx context.Context, disruptionBudgetMapping map
 		if disruptionBudgetMapping[candidate.NodePool.Name] == 0 {
 			continue
 		}
-		if isDriftBackedOff(ctx, d.backoff, d.recorder, candidate.NodePool) {
+		if isDriftBackedOff(ctx, d.backoff(), d.recorder, candidate.NodePool) {
 			continue
 		}
 		// Simulate rescheduling the candidate's pods. When they can't be replaced-first and the candidate holds a full
@@ -100,17 +95,12 @@ func (d *Drift) ComputeCommands(ctx context.Context, disruptionBudgetMapping map
 			if errors.Is(err, errCandidateDeleting) {
 				continue
 			}
-			return []Command{}, err
+			return nil, err
 		}
 		if terminateFirst {
 			// Delete-only (no Replacements): carry the Results so existing nodes that can absorb the freed pods get
 			// nominated. Reactive provisioning handles the rest.
-			return []Command{{
-				Candidates:           []*Candidate{candidate},
-				Results:              results,
-				PoolDisruptionCosts:  computePoolDisruptionCosts([]*Candidate{candidate}),
-				TerminateFirstReason: TerminateFirstNoReservedCapacity,
-			}}, nil
+			return []*Move{d.newMove(candidate, nil, results, TerminateFirstNoReservedCapacity)}, nil
 		}
 		// Emit an event that we couldn't reschedule the pods on the node.
 		if !results.AllNonPendingPodsScheduled() {
@@ -118,16 +108,9 @@ func (d *Drift) ComputeCommands(ctx context.Context, disruptionBudgetMapping map
 			continue
 		}
 
-		cmd := Command{
-			Candidates:          []*Candidate{candidate},
-			Replacements:        replacementsFromNodeClaims(results.NewNodeClaims...),
-			Results:             results,
-			PoolDisruptionCosts: computePoolDisruptionCosts([]*Candidate{candidate}),
-		}
-		return []Command{cmd}, nil
-
+		return []*Move{d.newMove(candidate, replacementsFromNodeClaims(results.NewNodeClaims...), results, "")}, nil
 	}
-	return []Command{}, nil
+	return nil, nil
 }
 
 func (d *Drift) Reason() v1.DisruptionReason {
@@ -141,6 +124,11 @@ func (d *Drift) Class() string {
 func (d *Drift) ConsolidationType() string {
 	return ""
 }
+
+func (d *Drift) Priority() Priority { return PriorityDrift }
+
+// Delay is 0: drift moves start as soon as they are generated, as today.
+func (d *Drift) Delay() time.Duration { return 0 }
 
 func driftBackoffEnabled(ctx context.Context, backoff *nodepoolbackoff.State) bool {
 	return options.FromContext(ctx).FeatureGates.NodePoolDriftBackoff && backoff != nil

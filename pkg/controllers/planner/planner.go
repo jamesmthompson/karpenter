@@ -1,0 +1,176 @@
+/*
+Copyright The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package planner is a single actor that plans provisioning and consolidation together, as described in "Simple
+// Abstractions for Provisioning and Consolidation".
+//
+// Every decision is a move (disruption.Move). A pass runs four stages:
+//
+//  1. Candidate identification finds the nodes that are good to delete.
+//  2. Move generation turns candidates and pending pods into moves. The provisioner's simulation (ProvisioningCopy)
+//     and the disruption methods, including the joint generator (disruption.Joint), produce moves.
+//  3. Move optimization keeps the moves that pass the Balanced check and orders them (disruption.ExecutionOrder).
+//  4. Execution (disruption.Executor) runs the moves in that order, evaluating each move's predicate before each of
+//     its steps. A move that shares a node or pod with a move that started is deferred to the next pass.
+//
+// Two copies of the planner run with different priorities. The provisioning copy (ProvisioningCopy) runs in the
+// provisioner's batch loop and executes each batch's provisioning move at once, as today. The consolidation copy is
+// the disruption controller's pass, which runs every method's moves together, joint moves included: a joint move
+// cancels an in-flight NodeClaim a provisioning move created, together with underutilized nodes. Both copies share one
+// Executor, which keeps moves from different copies that touch the same nodes or pods from running at the same time.
+//
+// See README.md in this directory for a map from the paper to the code.
+package planner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/awslabs/operatorpkg/option"
+	"k8s.io/utils/clock"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
+	"sigs.k8s.io/karpenter/pkg/controllers/state"
+	"sigs.k8s.io/karpenter/pkg/events"
+	"sigs.k8s.io/karpenter/pkg/state/cost"
+)
+
+// Options configure the planner.
+type Options struct {
+	// JointTimeBudget bounds how long the joint generator searches in each consolidation pass.
+	JointTimeBudget time.Duration
+	// MaxJointSources is the largest number of nodes a joint move deletes, its in-flight NodeClaim included.
+	MaxJointSources int
+}
+
+func DefaultOptions() Options {
+	return Options{
+		JointTimeBudget: 2 * time.Second,
+		MaxJointSources: 8,
+	}
+}
+
+// Environment variables that override Options. Each is read once, when the operator builds the planner.
+const (
+	EnvJointTimeBudget = "PLANNER_JOINT_TIME_BUDGET"
+	EnvMaxJointSources = "PLANNER_MAX_JOINT_SOURCES"
+)
+
+// OptionsFromEnv returns base with any option set in the environment replaced. Unset or empty variables keep base's
+// value. PLANNER_JOINT_TIME_BUDGET must be a non-negative Go duration, and PLANNER_MAX_JOINT_SOURCES an integer of at
+// least 2 (an in-flight NodeClaim and a node). Any value that doesn't parse is an error.
+func OptionsFromEnv(base Options) (Options, error) {
+	return optionsFrom(base, os.LookupEnv)
+}
+
+func optionsFrom(base Options, lookup func(string) (string, bool)) (Options, error) {
+	o := base
+	var errs []error
+	get := func(name string) (string, bool) {
+		v, ok := lookup(name)
+		return v, ok && v != ""
+	}
+	if v, ok := get(EnvJointTimeBudget); ok {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 0 {
+			errs = append(errs, fmt.Errorf("%s=%q: not a non-negative duration", EnvJointTimeBudget, v))
+		} else {
+			o.JointTimeBudget = d
+		}
+	}
+	if v, ok := get(EnvMaxJointSources); ok {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 2 {
+			errs = append(errs, fmt.Errorf("%s=%q: not an integer of at least 2", EnvMaxJointSources, v))
+		} else {
+			o.MaxJointSources = n
+		}
+	}
+	if len(errs) > 0 {
+		return base, errors.Join(errs...)
+	}
+	return o, nil
+}
+
+// LogValues returns the options as key-value pairs for a log line.
+func (o Options) LogValues() []any {
+	return []any{
+		"joint-time-budget", o.JointTimeBudget.String(),
+		"max-joint-sources", o.MaxJointSources,
+	}
+}
+
+// Planner holds what both copies share: the components they read from and write through, and the executor.
+type Planner struct {
+	clock         clock.Clock
+	kubeClient    client.Client
+	cluster       *state.Cluster
+	provisioner   *provisioning.Provisioner
+	cloudProvider cloudprovider.CloudProvider
+	recorder      events.Recorder
+	queue         *disruption.Queue
+	clusterCost   *cost.ClusterCost
+	opts          Options
+
+	executor     *disruption.Executor
+	provisioning *ProvisioningCopy
+}
+
+func New(clk clock.Clock, kubeClient client.Client, cluster *state.Cluster, provisioner *provisioning.Provisioner,
+	cloudProvider cloudprovider.CloudProvider, recorder events.Recorder, queue *disruption.Queue, clusterCost *cost.ClusterCost, opts Options,
+) *Planner {
+	p := &Planner{
+		clock:         clk,
+		kubeClient:    kubeClient,
+		cluster:       cluster,
+		provisioner:   provisioner,
+		cloudProvider: cloudProvider,
+		recorder:      recorder,
+		queue:         queue,
+		clusterCost:   clusterCost,
+		opts:          opts,
+		executor:      disruption.NewExecutor(disruption.NewChecks(clk, cluster, kubeClient, provisioner, cloudProvider, recorder, queue, clusterCost)),
+	}
+	p.provisioning = &ProvisioningCopy{planner: p}
+	return p
+}
+
+// Provisioning is the copy that runs in the provisioner's loop.
+func (p *Planner) Provisioning() *ProvisioningCopy { return p.provisioning }
+
+// Execute runs moves on the executor shared with the disruption controller, which scores and orders them.
+func (p *Planner) Execute(ctx context.Context, moves []*disruption.Move, earlier ...disruption.Outcome) disruption.Outcome {
+	return p.executor.Execute(ctx, moves, earlier...)
+}
+
+// Install wires the planner into the provisioner and returns the options to build the disruption controller with, so
+// that it shares the planner's executor. methods replace the default methods (disruption.NewMethods, with the joint
+// generator configured from the planner's options) when given.
+func (p *Planner) Install(ctx context.Context, methods ...disruption.Method) []option.Function[disruption.ControllerOptions] {
+	p.provisioner.SetPlanner(p.provisioning)
+	if len(methods) == 0 {
+		methods = disruption.NewMethods(ctx, p.clock, p.cluster, p.kubeClient, p.provisioner, p.cloudProvider, p.recorder, p.queue, p.clusterCost,
+			disruption.WithJointSearch(p.opts.JointTimeBudget, p.opts.MaxJointSources))
+	}
+	return []option.Function[disruption.ControllerOptions]{disruption.WithExecutor(p.executor), disruption.WithMethods(methods...)}
+}

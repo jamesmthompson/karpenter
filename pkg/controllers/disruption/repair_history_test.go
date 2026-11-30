@@ -146,7 +146,7 @@ var _ = Describe("RebootHistory", func() {
 		replaced.Node = &corev1.Node{}
 		Expect(history.Resolve(replaced)).To(BeTrue())
 
-		values := Command{Candidates: []*Candidate{escalated, replaced}}.LogValues()
+		values := testMove{Candidates: []*Candidate{escalated, replaced}}.build().LogValues()
 		disruptedNodes := values[slices.Index(values, any("disrupted-nodes"))+1].([]any)
 		Expect(disruptedNodes[0]).To(HaveKeyWithValue("reboot-escalated", true))
 		Expect(disruptedNodes[1]).ToNot(HaveKey("reboot-escalated"))

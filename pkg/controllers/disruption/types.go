@@ -20,12 +20,10 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/awslabs/operatorpkg/option"
 	"github.com/awslabs/operatorpkg/serrors"
-	"github.com/google/uuid"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
@@ -57,22 +55,41 @@ const (
 	RepairDisruptionClass = "repair"
 )
 
+// MethodOptions configure the consolidation methods and the joint generator.
 type MethodOptions struct {
-	validator Validator
+	delay           *time.Duration
+	jointTimeBudget *time.Duration
+	maxJointSources *int
 }
 
-func WithValidator(v Validator) option.Function[MethodOptions] {
+// WithDelay replaces how long a consolidation method's moves wait before they are first checked (15 seconds).
+func WithDelay(d time.Duration) option.Function[MethodOptions] {
 	return func(o *MethodOptions) {
-		o.validator = v
+		o.delay = &d
 	}
 }
 
+// WithJointSearch replaces how long the joint generator searches in each pass (2 seconds), and the most nodes a joint
+// move deletes, its in-flight NodeClaim included (8).
+func WithJointSearch(timeBudget time.Duration, maxSources int) option.Function[MethodOptions] {
+	return func(o *MethodOptions) {
+		o.jointTimeBudget, o.maxJointSources = &timeBudget, &maxSources
+	}
+}
+
+// moveDelay is how long a consolidation method's moves wait before they are first checked.
+func moveDelay(opts ...option.Function[MethodOptions]) time.Duration {
+	return lo.FromPtrOr(option.Resolve(opts...).delay, consolidationDelay)
+}
+
+// Method is a disruption method: a move generator the disruption controller runs. The controller lists the
+// candidates ShouldDisrupt accepts, with the method's class, builds the disruption budgets for its reason, and asks
+// Generate for moves. Each move refers back to the method for its reason, class, labels, priority and delay, and
+// carries its own actions and predicate.
 type Method interface {
+	Generator
 	ShouldDisrupt(context.Context, *Candidate) bool
-	ComputeCommands(context.Context, map[string]int, ...*Candidate) ([]Command, error)
-	Reason() v1.DisruptionReason
-	Class() string
-	ConsolidationType() string
+	Generate(context.Context, map[string]int, ...*Candidate) ([]*Move, error)
 }
 
 type CandidateFilter func(context.Context, *Candidate) bool
@@ -98,13 +115,50 @@ type Candidate struct {
 	// TerminationGracePeriod, when set, bounds this candidate's drain. After any required replacements are ready, the
 	// queue stamps the absolute termination deadline (now + this) immediately before requesting deletion, so
 	// replacement-launch latency doesn't erode the window. nil inherits the NodeClaim's own TerminationGracePeriod.
-	// Repair sets it (min(policy, NodeClaim TGP)) in ComputeCommands.
+	// Repair sets it (min(policy, NodeClaim TGP)) in Generate.
 	TerminationGracePeriod *time.Duration
 	// RepairPolicyResult is the policy decision for this candidate's current node snapshot. ShouldDisrupt populates it,
 	// so a repair pass evaluates each candidate once before sorting and constructing a command.
 	RepairPolicyResult health.RepairResult
 	// RebootEscalated reports that recent reboot history converted a reboot decision to replacement.
 	RebootEscalated bool
+	// inFlight marks a NodeClaim that hasn't initialized and has no pods bound to it (NewInFlightCandidate).
+	inFlight bool
+}
+
+// InFlight reports whether the candidate is an in-flight NodeClaim rather than a node. Deleting it evicts nothing, so
+// the queue deletes it as soon as the move's new NodeClaims are created, without waiting for them to initialize.
+func (c *Candidate) InFlight() bool { return c.inFlight }
+
+// NewInFlightCandidate makes a candidate of an in-flight NodeClaim in nodePool, for a joint move to cancel. Its price
+// is its instance's price once it has launched, and before that the price it is expected to launch at: the cheapest
+// launchable offering its requirements allow, the price the provisioning move that created it paid (LaunchPrice). It
+// runs no pods, so its disruption cost is 0.
+func NewInFlightCandidate(ctx context.Context, node *state.StateNode, nodePool *v1.NodePool, instanceTypes map[string]*cloudprovider.InstanceType) *Candidate {
+	instanceType := instanceTypes[node.Labels()[corev1.LabelInstanceTypeStable]]
+	price, ok := 0.0, false
+	if instanceType != nil {
+		price, ok = cloudprovider.PriceNodeClaim(ctx, node.NodeClaim, instanceType)
+	}
+	if !ok {
+		reqs := scheduling.NewNodeSelectorRequirementsWithMinValues(node.NodeClaim.Spec.Requirements...)
+		offerings := lo.FlatMap(lo.Values(instanceTypes), func(it *cloudprovider.InstanceType, _ int) []*cloudprovider.Offering {
+			if !reqs.IsCompatible(it.Requirements, scheduling.AllowUndefinedWellKnownLabels) {
+				return nil
+			}
+			return it.Offerings.Launchable().Compatible(reqs)
+		})
+		price = lo.TernaryF(len(offerings) > 0, func() float64 { return cloudprovider.Offerings(offerings).Cheapest().Price }, func() float64 { return 0 })
+	}
+	return &Candidate{
+		StateNode:    node,
+		instanceType: instanceType,
+		NodePool:     nodePool,
+		capacityType: node.Labels()[v1.CapacityTypeLabelKey],
+		zone:         node.Labels()[corev1.LabelTopologyZone],
+		Price:        price,
+		inFlight:     true,
+	}
 }
 
 // ScoreResult holds the three values needed to decide whether a move passes.
@@ -134,6 +188,12 @@ func (r ScoreResult) Approved() bool     { return r.Score() >= r.Threshold() }
 func (c *Candidate) SavingsRatio() float64 {
 	return disruptionutils.SavingsRatio(c.Price, c.RescheduleDisruptionCost)
 }
+
+// ReschedulablePods are the candidate's pods that will be rescheduled when it is disrupted.
+func (c *Candidate) ReschedulablePods() []*corev1.Pod { return c.reschedulablePods }
+
+// InstanceType is the candidate's instance type, or nil if it isn't known.
+func (c *Candidate) InstanceType() *cloudprovider.InstanceType { return c.instanceType }
 
 func (c *Candidate) OwnedByStaticNodePool() bool {
 	return c.NodePool.Spec.Replicas != nil
@@ -238,33 +298,6 @@ func replacementsFromNodeClaims(newNodeClaims ...*pscheduling.NodeClaim) []*Repl
 	return lo.Map(newNodeClaims, func(n *pscheduling.NodeClaim, _ int) *Replacement { return &Replacement{NodeClaim: n} })
 }
 
-type Command struct {
-	Method
-
-	Succeeded bool
-
-	CreationTimestamp time.Time
-	ID                uuid.UUID
-
-	Results             pscheduling.Results
-	Candidates          []*Candidate
-	Replacements        []*Replacement
-	PoolDisruptionCosts map[string]float64
-	// TerminateFirstReason marks a delete-only terminate-first command (RFC #3203) with why its replacement couldn't be
-	// staged first; Decision() surfaces it as TerminateFirstDecision.
-	TerminateFirstReason TerminateFirstReason
-	// Reboot is already handed off to its controller, so the queue only records the decision.
-	Reboot bool
-}
-
-// Reason returns the disruption reason for this command.
-func (c Command) Reason() v1.DisruptionReason {
-	if c.Method == nil {
-		return ""
-	}
-	return c.Method.Reason()
-}
-
 type Decision string
 
 var (
@@ -301,194 +334,6 @@ func (r TerminateFirstReason) Explanation() string {
 		return "its NodePool is at its node limit"
 	default:
 		return string(r)
-	}
-}
-
-func (c Command) Decision() Decision {
-	switch {
-	case len(c.Candidates) > 0 && c.Reboot:
-		return RebootDecision
-	case len(c.Candidates) > 0 && len(c.Replacements) > 0:
-		return ReplaceDecision
-	case len(c.Candidates) > 0 && len(c.Replacements) == 0:
-		if c.TerminateFirstReason != "" {
-			return TerminateFirstDecision
-		}
-		return DeleteDecision
-	default:
-		return NoOpDecision
-	}
-}
-
-// PoolDisruptionCost returns the disruption cost for a given pool. If the
-// pre-computed map is populated, it reads from there; otherwise it falls back
-// to computing from candidates (for backwards compat in tests).
-func (c Command) PoolDisruptionCost(poolName string) float64 {
-	if c.PoolDisruptionCosts != nil {
-		return c.PoolDisruptionCosts[poolName]
-	}
-	// Fallback: compute from candidates directly.
-	var cost float64
-	for _, cand := range c.Candidates {
-		if cand.NodePool.Name == poolName {
-			cost += cand.RescheduleDisruptionCost
-		}
-	}
-	return cost
-}
-
-// computePoolDisruptionCosts groups candidates by NodePool name and sums
-// RescheduleDisruptionCost per group.
-func computePoolDisruptionCosts(candidates []*Candidate) map[string]float64 {
-	if len(candidates) == 0 {
-		return nil
-	}
-	costs := make(map[string]float64, len(candidates))
-	for _, c := range candidates {
-		costs[c.NodePool.Name] += c.RescheduleDisruptionCost
-	}
-	return costs
-}
-
-// SourceNodeNames returns the names of all candidate nodes
-func (c Command) SourceNodeNames() []string {
-	return lo.Map(c.Candidates, func(candidate *Candidate, _ int) string {
-		return candidate.Name()
-	})
-}
-
-// String returns a human-readable representation of the command
-func (c Command) String() string {
-	sources := strings.Join(c.SourceNodeNames(), ", ")
-	nodePools := strings.Join(lo.Uniq(lo.FilterMap(c.Candidates, func(candidate *Candidate, _ int) (string, bool) {
-		if candidate.NodePool == nil {
-			return "", false
-		}
-		return candidate.NodePool.Name, true
-	})), ",")
-
-	// For test commands without Method/ID set, use simple format
-	if c.Method == nil {
-		if len(c.Replacements) > 0 {
-			plural := "replacements"
-			if len(c.Replacements) == 1 {
-				plural = "replacement"
-			}
-			return fmt.Sprintf("%s: [%s] -> [%d %s]", c.Decision(), sources, len(c.Replacements), plural)
-		}
-		return fmt.Sprintf("%s: [%s]", c.Decision(), sources)
-	}
-
-	// Full format with reason, ID, nodepools, and savings
-	if len(c.Replacements) > 0 {
-		plural := "replacements"
-		if len(c.Replacements) == 1 {
-			plural = "replacement"
-		}
-		return fmt.Sprintf("%s/%s: %s: nodepools=[%s]: [%s] -> [%d %s] (savings: $%.2f)", c.Reason(), c.ID, c.Decision(), nodePools, sources, len(c.Replacements), plural, c.EstimatedSavings())
-	}
-	return fmt.Sprintf("%s/%s: %s: nodepools=[%s]: [%s] (savings: $%.2f)", c.Reason(), c.ID, c.Decision(), nodePools, sources, c.EstimatedSavings())
-}
-
-// StringForNode returns a string representation of the command from the perspective of a single source candidate node.
-// For single-node commands, returns the full command string. For multi-node commands, returns a per-node
-// string with context to avoid listing all nodes.
-//
-// Note: This method only works for source nodes (Candidates being removed). Consolidation destinations can be
-// either new nodes (Replacements) or existing nodes (ExistingNodes in scheduling.Results), but only Replacements
-// are tracked in the Command. Events are currently only emitted for source nodes, not destinations.
-func (c Command) StringForNode(candidate *Candidate) string {
-	if len(c.Candidates) == 1 {
-		return c.String()
-	}
-	// Multi-node: show only this node with context
-	return fmt.Sprintf("%s: [%s] (part of %d-node consolidation)", c.Decision(), candidate.Name(), len(c.Candidates))
-}
-
-// SourceCost sums Price across all candidates in this command.
-func (c Command) SourceCost() float64 {
-	return lo.SumBy(c.Candidates, func(cd *Candidate) float64 { return cd.Price })
-}
-
-// EstimatedSavings returns the estimated cost savings from this consolidation.
-// Unknown prices degrade silently: an unpriceable source node carries Price 0
-// (see disruptionutils.ResolveOfferingPrice) and deflates savings, while a
-// replacement with no available compatible offering contributes 0 to
-// destination cost and inflates them.
-func (c Command) EstimatedSavings() float64 {
-	// A reboot keeps the instance, so it saves nothing.
-	if c.Reboot {
-		return 0
-	}
-	sourcePrice := c.SourceCost()
-
-	// For delete consolidation, all source cost is savings
-	if len(c.Replacements) == 0 {
-		return sourcePrice
-	}
-
-	// For replace consolidation, sum destination costs from all replacement NodeClaims.
-	destPrice := 0.0
-	for _, nodeClaim := range c.Results.NewNodeClaims {
-		if len(nodeClaim.InstanceTypeOptions) > 0 {
-			launchable := nodeClaim.InstanceTypeOptions[0].Offerings.
-				Launchable().                      // Launchable (not just Available): a full reservation is Available at ~0 price but launches at OD/spot, which would overstate savings.
-				Compatible(nodeClaim.Requirements) // Filter to only consider allowed offerings
-			if len(launchable) > 0 {
-				destPrice += launchable.Cheapest().Price
-			}
-		}
-	}
-
-	return sourcePrice - destPrice
-}
-
-// EmitCandidateEvents emits ConsolidationCandidate events for all candidates in this command
-func (c Command) EmitCandidateEvents(recorder events.Recorder) {
-	for _, candidate := range c.Candidates {
-		recorder.Publish(disruptionevents.ConsolidationCandidate(candidate.Node, candidate.NodeClaim, c.StringForNode(candidate), c.EstimatedSavings())...)
-	}
-}
-
-// EmitRejectedEvents emits ConsolidationRejected events for all candidates in this command
-func (c Command) EmitRejectedEvents(recorder events.Recorder, reason string) {
-	for _, candidate := range c.Candidates {
-		recorder.Publish(disruptionevents.ConsolidationRejected(candidate.Node, candidate.NodeClaim, c.StringForNode(candidate), reason, c.EstimatedSavings())...)
-	}
-}
-
-func (c Command) LogValues() []any {
-	podCount := lo.Reduce(c.Candidates, func(acc int, cd *Candidate, _ int) int { return acc + len(cd.reschedulablePods) }, 0)
-
-	candidateNodes := lo.Map(c.Candidates, func(candidate *Candidate, _ int) any {
-		m := map[string]any{
-			"Node":          klog.KObj(candidate.Node),
-			"NodeClaim":     klog.KObj(candidate.NodeClaim),
-			"instance-type": candidate.Labels()[corev1.LabelInstanceTypeStable],
-			"capacity-type": candidate.Labels()[v1.CapacityTypeLabelKey],
-		}
-		// Logged with the command rather than at resolution, so it appears once when the escalated replacement runs.
-		if candidate.RebootEscalated {
-			m["reboot-escalated"] = true
-		}
-		return m
-	})
-	replacementNodes := lo.Map(c.Replacements, func(replacement *Replacement, _ int) any {
-		ct := replacement.Requirements.Get(v1.CapacityTypeLabelKey)
-		m := map[string]any{"capacity-type": launchCapacityType(ct)}
-		if len(c.Replacements) == 1 {
-			m["instance-types"] = pscheduling.InstanceTypeList(replacement.InstanceTypeOptions)
-		}
-		return m
-	})
-
-	return []any{
-		"decision", c.Decision(),
-		"disrupted-node-count", len(candidateNodes),
-		"replacement-node-count", len(replacementNodes),
-		"pod-count", podCount,
-		"disrupted-nodes", candidateNodes,
-		"replacement-nodes", replacementNodes,
 	}
 }
 

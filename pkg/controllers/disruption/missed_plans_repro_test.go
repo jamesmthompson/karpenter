@@ -1,6 +1,7 @@
 package disruption_test
 
-// Reproduces the "missed plans" sequence against the real provisioner and the real disruption methods/validators:
+// Reproduces the "missed plans" sequence with provisioning done outside the planner (ExpectProvisioned) and the real
+// disruption methods:
 //
 //   Pod P arrives while a large node E is empty and emptiness has not yet deleted it. Provisioning nominates E for
 //   P, so consolidation skips E for 20 seconds, and kube-scheduler binds P to E. E is now underutilized, so
@@ -71,13 +72,13 @@ var _ = Describe("Missed plans repro", func() {
 		return cands
 	}
 	logCmds := func(stage string) {
-		for _, c := range queue.GetCommands() {
-			fmt.Fprintf(GinkgoWriter, "MISSED %s: method=%T type=%s decision=%s candidates=%v replacements=%d\n", stage, c.Method, c.ConsolidationType(), c.Decision(),
-				lo.Map(c.Candidates, func(cd *disruption.Candidate, _ int) string { return cd.Name() }), len(c.Replacements))
+		for _, c := range queue.GetMoves() {
+			fmt.Fprintf(GinkgoWriter, "MISSED %s: reason=%s type=%s decision=%s candidates=%v replacements=%d\n", stage, c.Reason(), c.ConsolidationType(), c.Decision(),
+				lo.Map(c.Sources(), func(cd *disruption.Candidate, _ int) string { return cd.Name() }), len(c.Launches()))
 		}
 	}
-	// runDisruption runs one disruption reconcile with the real validators, stepping the fake clock past the 15 s
-	// command validation delay (consolidation.go:45) if a method blocks on it. Returns whether it blocked.
+	// runDisruption runs one disruption reconcile, stepping the fake clock past the moves' 15 s wait
+	// (consolidation.go:45) if the pass blocks on it. Returns whether it blocked.
 	runDisruption := func(step time.Duration) bool {
 		finished := atomic.Bool{}
 		blocked := atomic.Bool{}
@@ -118,8 +119,7 @@ var _ = Describe("Missed plans repro", func() {
 		small = newType("small", 2, 8, 0.20)
 		cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{large, medium, small}
 		ExpectSingletonReconciled(ctx, pricingController)
-		disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-			disruption.WithMethods(NewMethodsWithRealValidator()...))
+		disruptionController = newController(env.Client, prov, queue, true)
 
 		nodePool = test.NodePool(v1.NodePool{Spec: v1.NodePoolSpec{Disruption: v1.Disruption{
 			ConsolidationPolicy: v1.ConsolidationPolicyWhenEmptyOrUnderutilized,
@@ -168,7 +168,7 @@ var _ = Describe("Missed plans repro", func() {
 		blocked := runDisruption(time.Second) // step small so we never accidentally expire the nomination here
 		Expect(blocked).To(BeFalse(), "no method should even reach validation: E is not a candidate")
 		logCmds("step3")
-		Expect(queue.GetCommands()).To(BeEmpty())
+		Expect(queue.GetMoves()).To(BeEmpty())
 		ExpectExists(ctx, env.Client, nodeClaimE)
 
 		// Step 4: kube-scheduler binds P to E. Let the nomination expire, then run disruption again.
@@ -180,17 +180,17 @@ var _ = Describe("Missed plans repro", func() {
 		Expect(emptinessCandidates()).To(BeEmpty(), "E is no longer empty")
 
 		blocked = runDisruption(16 * time.Second) // past the 15 s validation delay, consolidation.go:45
-		Expect(blocked).To(BeTrue(), "consolidation should have waited on the real validator")
+		Expect(blocked).To(BeTrue(), "consolidation should have waited before checking its move")
 		logCmds("step4")
-		cmds := queue.GetCommands()
+		cmds := queue.GetMoves()
 		Expect(cmds).To(HaveLen(1))
 		cmd := cmds[0]
 		AddReportEntry("consolidation type", cmd.ConsolidationType())
 		Expect(cmd.Decision()).To(Equal(disruption.ReplaceDecision))
-		Expect(cmd.Candidates).To(HaveLen(1))
-		Expect(cmd.Candidates[0].Name()).To(Equal(nodeE.Name))
-		Expect(cmd.Replacements).To(HaveLen(1))
-		repl := cmd.Replacements[0]
+		Expect(cmd.Sources()).To(HaveLen(1))
+		Expect(cmd.Sources()[0].Name()).To(Equal(nodeE.Name))
+		Expect(cmd.Launches()).To(HaveLen(1))
+		repl := cmd.Launches()[0]
 		// The replacement carries P: executing the command moves P off E, i.e. evicts it.
 		Expect(lo.Map(repl.Pods, func(p *corev1.Pod, _ int) string { return p.Name })).To(ConsistOf(podP.Name))
 		replTypes := lo.Map(repl.InstanceTypeOptions, func(it *cloudprovider.InstanceType, _ int) string { return it.Name })
@@ -213,13 +213,15 @@ var _ = Describe("Missed plans repro", func() {
 		fits := lo.Filter(cloudProvider.InstanceTypes, func(it *cloudprovider.InstanceType, _ int) bool {
 			return resources.Fits(pRequests, it.Allocatable())
 		})
-		cheapest := lo.MinBy(fits, func(a, b *cloudprovider.InstanceType) bool { return a.Offerings.Cheapest().Price < b.Offerings.Cheapest().Price })
+		cheapest := lo.MinBy(fits, func(a, b *cloudprovider.InstanceType) bool {
+			return a.Offerings.Cheapest().Price < b.Offerings.Cheapest().Price
+		})
 		planPrice := cheapest.Offerings.Cheapest().Price
 		planEvictions := 0 // P is still pending when the plan acts, so nothing is evicted
 		Expect(cheapest.Name).To(Equal(small.Name))
-		Expect(math.Abs(planPrice - replacementPrice)).To(BeNumerically("<", 1e-9),
+		Expect(math.Abs(planPrice-replacementPrice)).To(BeNumerically("<", 1e-9),
 			"the plan and the observed path end in the same state (one small node), at the same hourly price")
-		Expect(observedEvictions - planEvictions).To(Equal(1),
+		Expect(observedEvictions-planEvictions).To(Equal(1),
 			"the observed path pays one eviction of P that the plan does not")
 		AddReportEntry("comparison", fmt.Sprintf(
 			"end state: observed %s @ %.2f/h, plan %s @ %.2f/h; E (%s @ %.2f/h) ran for ~%s+15s extra on the observed path; evictions: observed %d, plan %d",
@@ -231,10 +233,10 @@ var _ = Describe("Missed plans repro", func() {
 	It("control: without P, emptiness deletes E", func() {
 		Expect(runDisruption(16 * time.Second)).To(BeTrue())
 		logCmds("control")
-		cmds := queue.GetCommands()
+		cmds := queue.GetMoves()
 		Expect(cmds).To(HaveLen(1))
 		Expect(cmds[0].Decision()).To(Equal(disruption.DeleteDecision))
-		Expect(cmds[0].Candidates[0].Name()).To(Equal(nodeE.Name))
+		Expect(cmds[0].Sources()[0].Name()).To(Equal(nodeE.Name))
 		Expect(cmds[0].Reason()).To(Equal(v1.DisruptionReasonEmpty))
 	})
 
@@ -269,7 +271,7 @@ var _ = Describe("Missed plans repro", func() {
 				Expect(newNCs).To(Equal(0))
 				Expect(nominated).To(ConsistOf(nodeE.Name))
 				Expect(cluster.IsNodeNominated(nodeE.Spec.ProviderID)).To(BeTrue())
-				// Wake the validator after 16 s, still inside the 20 s nomination window.
+				// End the moves' wait after 16 s, still inside the 20 s nomination window.
 				env.Clock.Step(16 * time.Second)
 				for !finished.Load() {
 					if env.Clock.HasWaiters() { // a later method should not reach validation; step a little if it does
@@ -281,7 +283,7 @@ var _ = Describe("Missed plans repro", func() {
 		)
 		logCmds("during-wait")
 		// The EmptinessValidator rejects the nominated candidate (validation.go:239), so E survives.
-		Expect(queue.GetCommands()).To(BeEmpty())
+		Expect(queue.GetMoves()).To(BeEmpty())
 		ExpectExists(ctx, env.Client, nodeClaimE)
 		Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
 		Expect(cloudProvider.CreateCalls).To(BeEmpty())
