@@ -42,16 +42,14 @@ import (
 // marked deleting, nodes nominated), so later moves' predicates see it and the executor stops counting it.
 //
 // A move's footprint lists only the destinations known when it was planned, but its destinations check may place its
-// pods on any node. So those checks run one at a time before step 1, and the nodes a passing check placed pods on are
-// claimed into the move's footprint before the next one runs (check).
+// pods on any node. So before step 1 the nodes a passing check placed pods on are claimed into the move's footprint,
+// optimistically, under the executor's lock (claim).
 type Executor struct {
 	checks Checks
 
 	mu       sync.Mutex
 	cond     *sync.Cond
 	inflight map[uuid.UUID]*Move
-	// checkMu serializes the step-1 checks that claim destinations, and the claiming.
-	checkMu sync.Mutex
 	// claimedAt is the cluster state version at which each node was last claimed into an executing move's footprint
 	// (claim). It is cleared when no move is executing, since only executing moves check.
 	claimedAt map[string]uint64
@@ -204,9 +202,9 @@ func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...Outcom
 	return out
 }
 
-// wait returns a channel that is closed once d has passed, or the context ends. The wait ends the round's snapshot,
-// so the waiting moves' first checks read the cluster as it is after the wait. A plan whose moves don't wait starts no
-// timer.
+// wait returns a channel that is closed once d has passed, or the context ends. The wait starts the round again
+// (Round.restart), so the waiting moves' first checks read the cluster, and the clock, as they are after the wait. A
+// plan whose moves don't wait starts no timer.
 func (e *Executor) wait(ctx context.Context, round *Round, d time.Duration) <-chan struct{} {
 	out := make(chan struct{})
 	if d <= 0 {
@@ -256,11 +254,9 @@ func (e *Executor) reportStopped(m *Move, err error) {
 	m.EmitRejectedEvents(e.queue().recorder, PredicateCheck(err))
 }
 
-// check evaluates the move's predicate before step 1. A move whose destinations check claims nodes is checked one at a
-// time with the other moves that claim: its check places the move's pods, refuses nodes other executing moves use,
-// and claims the nodes it used into the move's footprint before the next claiming check runs. Without that, two moves
-// checked together could both count the same free capacity on a node neither footprint lists. Moves that claim nothing
-// (emptiness, drift, repair) are checked in parallel.
+// check evaluates the move's predicate before step 1. Moves are checked in parallel; a destinations check claims the
+// nodes it placed the move's pods on through claim, so two moves can't both count the same free capacity on a node
+// neither footprint lists.
 func (e *Executor) check(ctx context.Context, round *Round, m *Move) error {
 	if !runsBefore(m.Predicate, StepTaint) {
 		return nil

@@ -196,10 +196,8 @@ func (v *view) shadow(k viewKey, e *entry, now time.Time, compute func() (any, r
 // one of them changed (or, for a clock-dependent value, when the reader's clock differs). A snapshot reads with its
 // clock fixed: an execution round's snapshots at the round's start (Round.Snapshot).
 //
-// Version is cluster state's change counter (state.Cluster.Version) when the snapshot was made.
 // A snapshot built for checks publishes no events.
 type Snapshot struct {
-	Version  uint64
 	ch       Checks
 	v        *view
 	recorder events.Recorder
@@ -230,7 +228,7 @@ func (ch Checks) Snapshot() *Snapshot { return ch.snapshotAt(ch.clock.Now()) }
 
 func (ch Checks) snapshotAt(now time.Time) *Snapshot {
 	v := sharedView(ch.cluster)
-	return &Snapshot{Version: ch.cluster.Version(), ch: ch, v: v, recorder: discardEvents{},
+	return &Snapshot{ch: ch, v: v, recorder: discardEvents{},
 		clock: fixedNowClock{Clock: ch.clock, now: now}, executing: func(uuid.UUID) sets.Set[string] { return sets.New[string]() }}
 }
 
@@ -247,8 +245,7 @@ func (ch Checks) planningSnapshot() *Snapshot { return ch.frozenSnapshot(ch.reco
 func (ch Checks) freshSnapshot() *Snapshot { return ch.frozenSnapshot(discardEvents{}) }
 
 func (ch Checks) frozenSnapshot(recorder events.Recorder) *Snapshot {
-	version := ch.cluster.Version()
-	return &Snapshot{Version: version, ch: ch, v: frozenView(ch.cluster), recorder: recorder,
+	return &Snapshot{ch: ch, v: frozenView(ch.cluster), recorder: recorder,
 		clock: fixedNowClock{Clock: ch.clock, now: ch.clock.Now()}, executing: func(uuid.UUID) sets.Set[string] { return sets.New[string]() }}
 }
 

@@ -74,10 +74,7 @@ type Check struct {
 	Run   func(ctx context.Context, s *Snapshot, m *Move, step Step) error
 	Keys  func(ctx context.Context, s *Snapshot, m *Move) read
 	store bool
-	// claims marks a check that, before step 1, adds the existing nodes it placed the move's pods on to the move's
-	// footprint (Destinations). The executor runs such checks one at a time.
-	claims bool
-	// from takes a snapshot when the check runs outside an execution round (step 3).
+	// from is how a check reads the shared view when it runs outside an execution round (step 3, tests).
 	from *Checks
 }
 
@@ -125,11 +122,6 @@ func NotRechecked(why string) Check {
 // runsBefore reports whether any of a predicate's checks runs before step.
 func runsBefore(predicate []Check, step Step) bool {
 	return lo.SomeBy(predicate, func(c Check) bool { return lo.Contains(c.Steps, step) })
-}
-
-// claims reports whether any of a predicate's checks claims destinations before step 1.
-func claims(predicate []Check) bool {
-	return lo.SomeBy(predicate, func(c Check) bool { return c.claims })
 }
 
 // Sources: each of the move's sources is still a candidate in the snapshot (Snapshot.Source): an existing node is
@@ -306,7 +298,6 @@ func (ch Checks) Destinations() Check {
 			count("claim-reruns")
 		}
 	})
-	c.claims = true
 	c.Keys = func(_ context.Context, _ *Snapshot, m *Move) read { return m.destinationKeys() }
 	c.store = true
 	return c
@@ -558,7 +549,7 @@ func (ch Checks) Balanced(allPools bool) Check {
 }
 
 // Backoff: none of the move's NodePools is backed off from drift after repeated failed replacements. The back-off
-// state isn't cluster state, so its changes don't end a snapshot; the check reads it fresh instead.
+// state isn't cluster state, so it records no keys; the check reads it fresh every time.
 func (ch Checks) Backoff() Check {
 	return ch.check(CheckBackoff, beforeSteps1And2, func(ctx context.Context, _ *Snapshot, m *Move, _ Step) error {
 		for _, p := range poolShares(m.Sources()) {
