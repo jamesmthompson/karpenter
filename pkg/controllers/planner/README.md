@@ -243,10 +243,10 @@ The design is `scoped_invalidation_design.md` in the planner analysis notes. In 
   its size, and those disrupting or not ready, `state.Cluster.BudgetCount`), recounting a node whenever a change records
   its key, under its own small lock. So reading a NodePool's budget costs O(1) and waits for no reader of cluster
   state; shadow mode recounts every node and compares. Planning's `BuildDisruptionBudgetMapping` reads the same counts
-  instead of copying every node. Values that depend on the clock are
-  valid only at the instant they were computed: every check of an execution round reads at the round's start. The
-  NodePools with their instance types, and the pending pods (which include capacity buffers' virtual pods and depend
-  on volumes, which record no keys), are read again in every round.
+  instead of copying every node. Values that depend on the clock are valid only at the instant they were computed:
+  every check of an execution round reads at the round's start. The NodePools with their instance types, and the
+  pending pods (which include capacity buffers' virtual pods and depend on volumes, which record no keys), are read
+  again in every round.
 - **Stored passes** (results.go). `Check.Keys` says what a passing check read. Sources, destinations, budget and
   balanced store their passes on the move; `Move.Check` reuses one at a later step while it is valid. Limits and
   pending are cheap and always run; backoff and rebootable have no keys. When a key changed, a fingerprint of the
@@ -287,9 +287,9 @@ a spec that recorded one.
 
 **Counters** (`disruption.Counters`, for the benchmark and tests): `check-runs/<check>`, `check-reused/<check>`,
 `view-recomputes/<kind>`, `invalidations/<key kind>`, `fingerprint-matches/<kind>`, `step-reruns/<check>`,
-`claim-reruns`, `multinode-skipped-unchanged`, `generation-skipped/<consolidation type>`, and for the inequalities `inequality-comparisons/<check>` (passes an
-inequality judged), `inequality-cheap-comparisons/<check>`, `kept-by-inequality/<check>`,
-`broken-by-inequality/<check>` and `fallbacks-to-full/<check>`.
+`claim-reruns`, `multinode-skipped-unchanged`, `generation-skipped/<consolidation type>`, and for the inequalities
+`inequality-comparisons/<check>` (passes an inequality judged), `inequality-cheap-comparisons/<check>`,
+`kept-by-inequality/<check>`, `broken-by-inequality/<check>` and `fallbacks-to-full/<check>`.
 
 ## Planning writes nothing
 
