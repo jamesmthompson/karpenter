@@ -60,10 +60,18 @@ const (
 // Check is one named part of a move's predicate. It rechecks one thing the move depends on, before the steps it lists,
 // reading the snapshot it is given. Run returns a failure made with fail or failed when the move should stop; any
 // other error is an error checking.
+//
+// Keys says what a passing Run read: the keys and whole kinds of keys of cluster state, and whether it depends on the
+// clock. Move.Check re-validates them at the end of the step. A check that stores keeps its pass, and Move.Check
+// reuses it at a later step while none of those keys changed (or a changed key's fingerprint is the same) and the
+// clock is the same. A check without Keys reads nothing in cluster state (backoff) or must always read afresh
+// (rebootable), and always runs.
 type Check struct {
 	Name  string
 	Steps []Step
 	Run   func(ctx context.Context, s *Snapshot, m *Move, step Step) error
+	Keys  func(ctx context.Context, s *Snapshot, m *Move) read
+	store bool
 	// claims marks a check that, before step 1, adds the existing nodes it placed the move's pods on to the move's
 	// footprint (Destinations). The executor runs such checks one at a time.
 	claims bool
@@ -126,7 +134,7 @@ func claims(predicate []Check) bool {
 // still a candidate of the move's class (no do-not-disrupt pods, PDBs allow eviction, not nominated, not already being
 // disrupted) and filter still accepts it; an in-flight NodeClaim is still in flight with no pods bound to it.
 func (ch Checks) Sources(filter CandidateFilter) Check {
-	return ch.check(CheckSources, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
+	c := ch.check(CheckSources, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
 		for _, src := range m.Sources() {
 			cand, err := s.Source(ctx, src, m.Class())
 			if err != nil {
@@ -141,13 +149,16 @@ func (ch Checks) Sources(filter CandidateFilter) Check {
 		}
 		return nil
 	})
+	c.Keys = func(_ context.Context, s *Snapshot, m *Move) read { return sourceKeys(s, m) }
+	c.store = true
+	return c
 }
 
 // Budget: the disruption budgets for the move's reason still cover its sources in each NodePool. As in
 // BuildDisruptionBudgetMapping, only initialized sources count against a budget; for the Unhealthy reason (repair),
 // NotReady nodes don't consume the budget either.
 func (ch Checks) Budget() Check {
-	return ch.check(CheckBudget, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
+	c := ch.check(CheckBudget, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
 		budgets, err := s.Budgets(ctx, m.Reason())
 		if err != nil {
 			return err
@@ -157,6 +168,14 @@ func (ch Checks) Budget() Check {
 		}
 		return nil
 	})
+	c.Keys = func(_ context.Context, _ *Snapshot, m *Move) read {
+		r := read{clock: true, keys: []state.Key{state.NodeSetKey}}
+		for pool := range budgetNeed(m.Sources()) {
+			r.keys = append(r.keys, state.PoolKey(pool), state.NodePoolSpecKey(pool))
+		}
+		return r
+	}
+	return c
 }
 
 // BudgetAllows says whether NodePools' remaining disruption budgets cover deleting sources.
@@ -180,7 +199,7 @@ func budgetNeed(sources []*Candidate) map[string]int {
 // creates each NodeClaim; and a static NodePool has room under its node limit for every static NodeClaim the move
 // launches. The queue reserves that room just before it creates them.
 func (ch Checks) Limits() Check {
-	return ch.check(CheckLimits, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
+	c := ch.check(CheckLimits, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
 		for pool, launches := range lo.GroupBy(m.Launches(), func(r *Replacement) string { return r.NodePoolName }) {
 			np, err := s.NodePool(ctx, pool)
 			if err != nil {
@@ -203,6 +222,14 @@ func (ch Checks) Limits() Check {
 		}
 		return nil
 	})
+	c.Keys = func(_ context.Context, _ *Snapshot, m *Move) read {
+		var r read
+		for _, l := range m.Launches() {
+			r.keys = append(r.keys, state.PoolKey(l.NodePoolName), state.NodePoolSpecKey(l.NodePoolName))
+		}
+		return r
+	}
+	return c
 }
 
 // nodeLimit is a NodePool's node limit, or no limit.
@@ -213,7 +240,7 @@ func nodeLimit(np *v1.NodePool) int64 {
 
 // Pending: every pending pod the move binds is still pending.
 func (ch Checks) Pending() Check {
-	return ch.check(CheckPending, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
+	c := ch.check(CheckPending, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
 		pods, err := s.PendingPods(ctx)
 		if err != nil {
 			return err
@@ -226,6 +253,16 @@ func (ch Checks) Pending() Check {
 		}
 		return nil
 	})
+	c.Keys = func(_ context.Context, _ *Snapshot, m *Move) read {
+		r := read{clock: true}
+		for _, a := range m.Of(BindPod) {
+			if a.Pending {
+				r.keys = append(r.keys, state.PendingPodKey(client.ObjectKeyFromObject(a.Pod)))
+			}
+		}
+		return r
+	}
+	return c
 }
 
 // Destinations: the move's pods still have somewhere to go. It runs the scheduling simulation every method plans
@@ -281,6 +318,13 @@ func (ch Checks) Destinations() Check {
 		if err != nil {
 			return failed(err)
 		}
+		if s.dry {
+			return nil
+		}
+		// The simulation reads the whole cluster.
+		m.setDestinationKeys(read{clock: true, noStore: usesDRA(sources, pending, m.PendingPods()),
+			kinds: []state.KeyKind{state.KindNode, state.KindNodeSet, state.KindPendingPod, state.KindPending, state.KindPDB,
+				state.KindDaemonSets, state.KindNodePoolSpec, state.KindInstanceTypes}})
 		placed := sets.New[types.UID]()
 		for _, pods := range append(lo.Map(results.ExistingNodes, func(en *pscheduling.ExistingNode, _ int) []*corev1.Pod { return en.Pods }),
 			lo.Map(results.NewNodeClaims, func(nc *pscheduling.NodeClaim, _ int) []*corev1.Pod { return nc.Pods })...) {
@@ -300,7 +344,36 @@ func (ch Checks) Destinations() Check {
 		return nil
 	})
 	c.claims = true
+	c.Keys = func(_ context.Context, _ *Snapshot, m *Move) read { return m.destinationKeys() }
+	c.store = true
 	return c
+}
+
+// usesDRA reports whether any pod a destinations check moves uses a ResourceClaim. ResourceSlices record no keys, so
+// such a pass is never reused.
+func usesDRA(sources []*Candidate, pending []*corev1.Pod, binds sets.Set[types.UID]) bool {
+	for _, c := range sources {
+		if lo.SomeBy(c.ReschedulablePods(), func(p *corev1.Pod) bool { return len(p.Spec.ResourceClaims) > 0 }) {
+			return true
+		}
+	}
+	return lo.SomeBy(pending, func(p *corev1.Pod) bool { return binds.Has(p.UID) && len(p.Spec.ResourceClaims) > 0 })
+}
+
+// sourceKeys are what the sources check read: for an existing source, what its candidate read (the node with its pods,
+// its queue membership, its NodePool, its pods' PDBs) and the clock; for an in-flight NodeClaim, the node, whether a
+// queued move launches it, and its NodePool.
+func sourceKeys(s *Snapshot, m *Move) read {
+	r := read{clock: true}
+	for _, src := range m.Sources() {
+		id := NodeKey(src.StateNode)
+		kind := lo.Ternary(src.InFlight(), "inflight", "candidate")
+		sub := s.readOf(viewKey{kind: kind, a: id, b: lo.Ternary(src.InFlight(), "", m.Class())})
+		r.keys = append(r.keys, sub.keys...)
+		r.kinds = append(r.kinds, sub.kinds...)
+		r.keys = append(r.keys, state.NodeKey(id), state.QueueKey(id))
+	}
+	return r
 }
 
 // judgeDestinations applies the destinations rules to a simulation and returns the existing nodes it placed the
@@ -326,7 +399,7 @@ func judgeDestinations(results pscheduling.Results, moving sets.Set[types.UID], 
 		return nil, fmt.Errorf("the pods need %d new nodes, the move launches %d", len(got), len(planned))
 	case len(got) == 0 && len(planned) > 0:
 		// As today's validation: the pods now fit without a new node, so there is a cheaper move.
-		return nil, fmt.Errorf("the pods fit on existing nodes, the move launches %d", len(planned))
+		return nil, &optimalityError{err: fmt.Errorf("the pods fit on existing nodes, the move launches %d", len(planned))}
 	case len(got) == 1 && len(planned) == 1:
 		// As today's validation: the instance types the move launches must still be among those that fit.
 		names := sets.New(lo.Map(got[0].InstanceTypeOptions, func(it *cloudprovider.InstanceType, _ int) string { return it.Name })...)
@@ -343,7 +416,7 @@ func judgeDestinations(results pscheduling.Results, moving sets.Set[types.UID], 
 // taint, and the queue evicts them with the rest. A pod the move didn't plan for that doesn't tolerate the taint bound
 // before the taint landed; it stops the move unless a destinations check before step 1 or 2 placed it.
 func (ch Checks) Pods() Check {
-	return ch.check(CheckPods, []Step{StepDelete}, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
+	c := ch.check(CheckPods, []Step{StepDelete}, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
 		evicts := sets.New(lo.Map(m.Of(UnbindPod), func(a Action, _ int) types.UID { return a.Pod.UID })...)
 		for _, src := range m.Sources() {
 			sn, ok := s.node(NodeKey(src.StateNode))
@@ -365,12 +438,16 @@ func (ch Checks) Pods() Check {
 		}
 		return nil
 	})
+	c.Keys = func(_ context.Context, _ *Snapshot, m *Move) read {
+		return read{keys: lo.Map(m.Sources(), func(c *Candidate, _ int) state.Key { return state.NodeKey(NodeKey(c.StateNode)) })}
+	}
+	return c
 }
 
 // Balanced: the move's savings still pass the Balanced check against the snapshot's NodePool totals, in every NodePool
 // it deletes from if allPools, otherwise in those with the Balanced consolidation policy.
 func (ch Checks) Balanced(allPools bool) Check {
-	return ch.check(CheckBalanced, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
+	c := ch.check(CheckBalanced, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
 		pools := poolShares(m.Sources())
 		checked := lo.PickBy(pools, func(_ string, p poolShare) bool {
 			return allPools || p.nodePool.Spec.Disruption.ConsolidationPolicy.IsBalanced()
@@ -389,6 +466,17 @@ func (ch Checks) Balanced(allPools bool) Check {
 		}
 		return nil
 	})
+	c.Keys = func(_ context.Context, _ *Snapshot, m *Move) read {
+		// The totals of a NodePool sum over its nodes' candidates, which also depend on PDBs and queue membership.
+		r := read{clock: true, keys: []state.Key{state.NodeSetKey},
+			kinds: []state.KeyKind{state.KindPDB, state.KindQueue, state.KindPricing, state.KindInstanceTypes}}
+		for pool := range poolShares(m.Sources()) {
+			r.keys = append(r.keys, state.PoolKey(pool), state.NodePoolSpecKey(pool))
+		}
+		return r
+	}
+	c.store = true
+	return c
 }
 
 // Backoff: none of the move's NodePools is backed off from drift after repeated failed replacements. The back-off
