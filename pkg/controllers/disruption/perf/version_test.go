@@ -82,8 +82,18 @@ func (t *timedMethod) Generate(ctx context.Context, budgets map[string]int, cand
 	return moves, err
 }
 
+// passPlanner is the planner of the disruption pass, whose provisioning copy the batch during the pass runs
+// through (duringPass).
+var passPlanner *planner.Planner
+
+// plannerOptions are the planner's defaults, with the PLANNER_* environment variables applied (planner.OptionsFromEnv).
+func plannerOptions() planner.Options {
+	return lo.Must(planner.OptionsFromEnv(planner.DefaultOptions()))
+}
+
 func newDisruptionPass(w *world, st *stats) func(context.Context) error {
-	pl := planner.New(w.env.Clock, w.c, w.cluster, w.prov, w.cp, w.recorder, w.queue, w.clusterCost, planner.DefaultOptions())
+	pl := planner.New(w.env.Clock, w.c, w.cluster, w.prov, w.cp, w.recorder, w.queue, w.clusterCost, plannerOptions())
+	passPlanner = pl
 	methods := disruption.NewMethods(w.ctx, w.env.Clock, w.cluster, w.c, w.prov, w.cp, w.recorder, w.queue, w.clusterCost, disruption.WithDelay(0))
 	ph := &phases{}
 	methods = lo.Map(methods, func(m disruption.Method, _ int) disruption.Method { return &timedMethod{Method: m, st: st, phases: ph} })
@@ -104,6 +114,15 @@ func newDisruptionPass(w *world, st *stats) func(context.Context) error {
 		ph.lastEnd = ph.start
 		_, err := ctrl.Reconcile(ctx)
 		end := time.Now()
+		if g := ctrl.LastGeneration(); g.BudgetHit {
+			st.count("generation-budget-hit", 1)
+			for _, m := range g.StoppedIn {
+				st.count("generation-stopped-in/"+m, 1)
+			}
+			for _, m := range g.NotReached {
+				st.count("generation-not-reached/"+m, 1)
+			}
+		}
 		st.add("phase/generate", ph.lastEnd.Sub(ph.start))
 		st.add("phase/execute", end.Sub(ph.lastEnd))
 		st.count("moves-in-queue", len(w.queue.GetMoves()))
@@ -132,5 +151,18 @@ func newProvisioningBatch(w *world, st *stats) func(context.Context) error {
 		err = pl.Provisioning().PlanProvisioning(ctx, results)
 		st.add("act", time.Since(start))
 		return err
+	}
+}
+
+// duringPass is the provisioning batch the harness runs while a disruption pass runs (PERF_PROVISION=1): the
+// simulation and the provisioning copy of the pass's planner, which executes the provisioning move.
+func duringPass(w *world, _ *stats) func(context.Context) error {
+	return func(ctx context.Context) error {
+		ctx = injection.WithControllerName(ctx, "provisioner")
+		results, err := w.prov.Simulate(ctx)
+		if err != nil {
+			return err
+		}
+		return passPlanner.Provisioning().PlanProvisioning(ctx, results)
 	}
 }

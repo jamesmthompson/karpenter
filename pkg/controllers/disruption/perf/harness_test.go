@@ -214,6 +214,28 @@ func (w *world) build(n int, largePending bool) {
 		ExpectApplied(ctx, w.direct, rs)
 		rss = append(rss, rs)
 	}
+	// With PERF_HARD=<k> (k from 1 to 5) there are no empty nodes, and the bound pods of some ReplicaSets carry
+	// placement constraints, so that the scheduling simulations consolidation runs are expensive: ReplicaSets 0 to 2k-1
+	// spread over zones (maxSkew 1, DoNotSchedule), 2k to 3k-1 have required anti-affinity to themselves by hostname,
+	// 3k to 4k-1 required affinity by zone to app-19, which has pods in every zone. Pending pods carry none.
+	hard := 0
+	if v := os.Getenv("PERF_HARD"); v != "" {
+		hard = lo.Clamp(lo.Must(strconv.Atoi(v)), 1, 5)
+		w.shape["hard"] = hard
+	}
+	constrain := func(opts *test.PodOptions, r int, name string) {
+		self := &metav1.LabelSelector{MatchLabels: map[string]string{"app": name}}
+		switch {
+		case r < 2*hard:
+			opts.TopologySpreadConstraints = []corev1.TopologySpreadConstraint{{MaxSkew: 1, TopologyKey: corev1.LabelTopologyZone,
+				WhenUnsatisfiable: corev1.DoNotSchedule, LabelSelector: self}}
+		case r < 3*hard:
+			opts.PodAntiRequirements = []corev1.PodAffinityTerm{{TopologyKey: corev1.LabelHostname, LabelSelector: self}}
+		case r < 4*hard:
+			opts.PodRequirements = []corev1.PodAffinityTerm{{TopologyKey: corev1.LabelTopologyZone,
+				LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "app-19"}}}}
+		}
+	}
 	podFor := func(i int, cpu, mem int64, nodeName string, pending bool) *corev1.Pod {
 		rs := rss[i%len(rss)]
 		opts := test.PodOptions{
@@ -227,6 +249,7 @@ func (w *world) build(n int, largePending bool) {
 		if pending {
 			return test.UnschedulablePod(opts)
 		}
+		constrain(&opts, i%len(rss), rs.Name)
 		opts.Phase = corev1.PodRunning
 		return test.Pod(opts)
 	}
@@ -263,6 +286,10 @@ func (w *world) build(n int, largePending bool) {
 			w.shape["in-flight"]++
 			continue
 		}
+		if hard > 0 {
+			// Hostname anti-affinity needs the label, which the kubelet sets on real nodes.
+			node.Labels[corev1.LabelHostname] = node.Name
+		}
 		nc.StatusConditions().SetTrue(v1.ConditionTypeLaunched)
 		nc.StatusConditions().SetTrue(v1.ConditionTypeRegistered)
 		nc.StatusConditions().SetTrue(v1.ConditionTypeInitialized)
@@ -273,7 +300,7 @@ func (w *world) build(n int, largePending bool) {
 		// Of every 40 nodes, 2 are empty and 6 underutilized, split evenly between the two NodePools.
 		// With PERF_NOEMPTY=1 there are no empty nodes (those 2 are underutilized too), so upstream's pass, which stops
 		// at the first method that acts, reaches consolidation.
-		case i%40 <= 1 && os.Getenv("PERF_NOEMPTY") != "1":
+		case i%40 <= 1 && os.Getenv("PERF_NOEMPTY") != "1" && hard == 0:
 			w.shape["empty"]++
 		case i%40 <= 7:
 			w.shape["underutilized"]++
@@ -468,8 +495,37 @@ func (w *world) outcome(before map[string]bool) string {
 	created := lo.CountBy(ncs.Items, func(nc v1.NodeClaim) bool { return !before[nc.Name] })
 	now := lo.SliceToMap(ncs.Items, func(nc v1.NodeClaim) (string, bool) { return nc.Name, nc.DeletionTimestamp.IsZero() })
 	deleted := lo.CountBy(lo.Keys(before), func(name string) bool { alive, ok := now[name]; return !ok || !alive })
-	marked := lo.CountBy(w.cluster.DeepCopyNodes(), func(n *state.StateNode) bool { return n.MarkedForDeletion() })
-	return fmt.Sprintf("marked-for-deletion=%d nodeclaims-created=%d nodeclaims-deleted=%d", marked, created, deleted)
+	markedNodes := lo.Filter(w.cluster.DeepCopyNodes(), func(n *state.StateNode, _ int) bool { return n.MarkedForDeletion() })
+	// Planned savings, priced the same way for both versions: the marked nodes' offerings, less each created
+	// NodeClaim's cheapest compatible offering.
+	removed := lo.SumBy(markedNodes, func(n *state.StateNode) float64 {
+		l := n.Labels()
+		return w.cheapest([]string{l[corev1.LabelInstanceTypeStable]}, scheduling.NewLabelRequirements(map[string]string{
+			v1.CapacityTypeLabelKey: l[v1.CapacityTypeLabelKey], corev1.LabelTopologyZone: l[corev1.LabelTopologyZone]}))
+	})
+	added := lo.SumBy(lo.Filter(ncs.Items, func(nc v1.NodeClaim, _ int) bool { return !before[nc.Name] }), func(nc v1.NodeClaim) float64 {
+		reqs := scheduling.NewNodeSelectorRequirementsWithMinValues(nc.Spec.Requirements...)
+		return w.cheapest(reqs.Get(corev1.LabelInstanceTypeStable).Values(),
+			scheduling.NewRequirements(reqs.Get(v1.CapacityTypeLabelKey), reqs.Get(corev1.LabelTopologyZone)))
+	})
+	return fmt.Sprintf("marked-for-deletion=%d nodeclaims-created=%d nodeclaims-deleted=%d savings=%.3f", len(markedNodes), created, deleted, removed-added)
+}
+
+// cheapest is the price of the cheapest available offering, among the named instance types, compatible with offering
+// requirements (capacity type and zone), or 0 if there is none.
+func (w *world) cheapest(types []string, offering scheduling.Requirements) float64 {
+	best := -1.0
+	for _, it := range w.cp.InstanceTypes {
+		if !lo.Contains(types, it.Name) {
+			continue
+		}
+		for _, o := range it.Offerings.Available().Compatible(offering) {
+			if best < 0 || o.Price < best {
+				best = o.Price
+			}
+		}
+	}
+	return max(best, 0)
 }
 
 func (w *world) nodeClaimNames() map[string]bool {
@@ -565,18 +621,52 @@ func benchmark(b *testing.B, pass string, build func(*world, *stats) func(contex
 	if f := os.Getenv("PERF_CPUPROFILE"); f != "" {
 		lo.Must0(pprof.StartCPUProfile(lo.Must(os.Create(f))))
 	}
+	// With PERF_PROVISION=1 a provisioning batch for the pending pods runs PERF_PROVISION_DELAY (1s) into the pass,
+	// in the same process, and again after it: provision-during-pass and provision-after-pass are their wall times,
+	// provision-overlapped counts a batch that finished before the pass did.
+	var provDone chan struct{}
+	var provBatch func(context.Context) error
+	if pass == "disruption" && os.Getenv("PERF_PROVISION") == "1" {
+		provBatch = duringPass(w, st)
+		provDone = make(chan struct{})
+	}
 	b.StartTimer()
 	events0 := w.stateEvents.Load()
 	cpu0, t0 := cpuTime(), time.Now()
+	var passDone atomic.Bool
+	if provBatch != nil {
+		delay := lo.Must(time.ParseDuration(lo.CoalesceOrEmpty(os.Getenv("PERF_PROVISION_DELAY"), "1s")))
+		go func() {
+			defer close(provDone)
+			time.Sleep(delay)
+			start := time.Now()
+			if err := provBatch(w.ctx); err != nil {
+				fmt.Fprintf(os.Stderr, "provisioning during the pass: %v\n", err)
+			}
+			st.add("provision-during-pass", time.Since(start))
+			if !passDone.Load() {
+				st.count("provision-overlapped", 1)
+			}
+		}()
+	}
 	var err error
 	if os.Getenv("PERF_SKIP_PASS") == "" {
 		err = run(w.ctx)
 	}
+	passDone.Store(true)
 	wall, cpu := time.Since(t0), cpuTime()-cpu0
 	st.count("state-events-during-pass", int(w.stateEvents.Load()-events0))
 	b.StopTimer()
 	if os.Getenv("PERF_CPUPROFILE") != "" {
 		pprof.StopCPUProfile()
+	}
+	if provBatch != nil {
+		<-provDone
+		start := time.Now()
+		if err := provBatch(w.ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "provisioning after the pass: %v\n", err)
+		}
+		st.add("provision-after-pass", time.Since(start))
 	}
 	var waits map[string]float64
 	if os.Getenv("PERF_BLOCK") != "" {
