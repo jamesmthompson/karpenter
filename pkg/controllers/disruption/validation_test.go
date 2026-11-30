@@ -113,6 +113,16 @@ func newController(c client.Client, p *provisioning.Provisioner, q *disruption.Q
 	return disruption.NewController(ctx, env.Clock, c, p, cloudProvider, recorder, cluster, q, clusterCost, pl.Install(ctx, methods...)...)
 }
 
+// newSerialController is newController with every method's moves (no wait), and the budgeted methods generating one
+// after the other instead of at once.
+func newSerialController(c client.Client, p *provisioning.Provisioner, q *disruption.Queue) *disruption.Controller {
+	opts := planner.DefaultOptions()
+	opts.ParallelGeneration = false
+	pl := planner.New(env.Clock, c, cluster, p, cloudProvider, recorder, q, clusterCost, opts)
+	methods := disruption.NewMethods(ctx, env.Clock, cluster, c, p, cloudProvider, recorder, q, clusterCost, disruption.WithDelay(0))
+	return disruption.NewController(ctx, env.Clock, c, p, cloudProvider, recorder, cluster, q, clusterCost, pl.Install(ctx, methods...)...)
+}
+
 // plannerMethod returns the default method of type T, whose moves don't wait.
 func plannerMethod[T disruption.Method]() T {
 	m, ok := lo.Find(disruption.NewMethods(ctx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost, disruption.WithDelay(0)),

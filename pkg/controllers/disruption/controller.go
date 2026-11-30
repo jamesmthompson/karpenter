@@ -72,6 +72,8 @@ type Controller struct {
 	// means no budget.
 	generationBudget time.Duration
 	generationClock  clock.PassiveClock
+	// parallelGeneration runs the budgeted methods at once (WithParallelGeneration).
+	parallelGeneration bool
 	// lastGeneration is what the last pass's generation did with its budget; its stopped and unreached methods
 	// generate right after emptiness in the next pass.
 	lastGeneration GenerationOutcome
@@ -81,10 +83,19 @@ type Controller struct {
 const pollingPeriod = 10 * time.Second
 
 type ControllerOptions struct {
-	methods          []Method
-	executor         *Executor
-	generationBudget *time.Duration
-	generationClock  clock.PassiveClock
+	methods            []Method
+	executor           *Executor
+	generationBudget   *time.Duration
+	generationClock    clock.PassiveClock
+	parallelGeneration *bool
+}
+
+// WithParallelGeneration sets whether the budgeted methods (emptiness, joint, multi-node and single-node
+// consolidation) generate at once (the default) or one after the other.
+func WithParallelGeneration(parallel bool) option.Function[ControllerOptions] {
+	return func(o *ControllerOptions) {
+		o.parallelGeneration = &parallel
+	}
 }
 
 // WithMethods replaces the disruption methods (NewMethods).
@@ -129,6 +140,8 @@ func NewController(ctx context.Context, clk clock.Clock, kubeClient client.Clien
 
 		generationBudget: lo.FromPtrOr(o.generationBudget, DefaultGenerationBudget),
 		generationClock:  lo.Ternary[clock.PassiveClock](o.generationClock != nil, o.generationClock, clock.RealClock{}),
+
+		parallelGeneration: lo.FromPtrOr(o.parallelGeneration, true),
 	}
 }
 
@@ -236,35 +249,82 @@ func (c *Controller) reconcileMoves(ctx context.Context) (reconciler.Result, err
 	var plan []*Move
 	var counts []string
 	var budget *generationBudget
+	var mu sync.Mutex // guards notReached while budgeted methods generate in parallel
 	var notReached []string
-	defer func() { c.recordGeneration(budget, notReached) }()
-	for _, m := range c.generationOrder() {
+	order := c.generationOrder()
+	defer func() { c.recordGeneration(order, budget, notReached) }()
+	// generate runs one method against the moves generated before it, under the pass's budget if it is budgeted.
+	generate := func(m Method, before []*Move) (moves []*Move, err error) {
 		c.recordRun(fmt.Sprintf("%T", m))
 		gctx := ctx
-		if budgeted(m) && c.generationBudget > 0 {
-			if budget == nil {
-				budget = &generationBudget{clock: c.generationClock, deadline: c.generationClock.Now().Add(c.generationBudget)}
-			}
+		if budget != nil && budgeted(m) {
 			gctx = withGenerationBudget(ctx, budget)
 			if outOfTime(gctx) {
+				mu.Lock()
+				defer mu.Unlock()
 				notReached = append(notReached, m.ConsolidationType())
 				countf("generation-not-reached/%s", m.ConsolidationType())
-				continue
+				return nil, nil
 			}
 		}
-		moves, err := c.generate(gctx, m, plan)
-		if err != nil {
-			if errors.IsConflict(err) {
-				return reconciler.Result{Requeue: true}, nil
-			}
-			return reconciler.Result{}, serrors.Wrap(fmt.Errorf("disrupting, %w", err), "reason", strings.ToLower(string(m.Reason())))
-		}
+		return c.generate(gctx, m, before)
+	}
+	add := func(m Method, moves []*Move) {
 		for _, mv := range moves {
 			mv.CreatedAt = c.clock.Now()
 		}
 		if len(moves) > 0 {
 			counts = append(counts, fmt.Sprintf("%s:%d", m.ConsolidationType()+string(m.Reason()), len(moves)))
 			plan = append(plan, moves...)
+		}
+	}
+	failed := func(m Method, err error) (reconciler.Result, error) {
+		if errors.IsConflict(err) {
+			return reconciler.Result{Requeue: true}, nil
+		}
+		return reconciler.Result{}, serrors.Wrap(fmt.Errorf("disrupting, %w", err), "reason", strings.ToLower(string(m.Reason())))
+	}
+	// The methods without a budget come first in the order and generate one after the other.
+	first := lo.CountBy(order, func(m Method) bool { return !budgeted(m) })
+	for _, m := range order[:first] {
+		moves, err := generate(m, plan)
+		if err != nil {
+			return failed(m, err)
+		}
+		add(m, moves)
+	}
+	if c.generationBudget > 0 {
+		budget = &generationBudget{clock: c.generationClock, deadline: c.generationClock.Now().Add(c.generationBudget)}
+	}
+	if !c.parallelGeneration {
+		for _, m := range order[first:] {
+			moves, err := generate(m, plan)
+			if err != nil {
+				return failed(m, err)
+			}
+			add(m, moves)
+		}
+	} else {
+		// The budgeted methods generate at once, each against the moves of the methods without a budget. Planning
+		// writes nothing, and the pass snapshot they share is safe for concurrent readers. Their moves join the plan
+		// in the methods' order.
+		budgetedMethods := order[first:]
+		before := append([]*Move(nil), plan...)
+		moves, errs := make([][]*Move, len(budgetedMethods)), make([]error, len(budgetedMethods))
+		var wg sync.WaitGroup
+		for i, m := range budgetedMethods {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				moves[i], errs[i] = generate(m, before)
+			}()
+		}
+		wg.Wait()
+		for i, m := range budgetedMethods {
+			if errs[i] != nil {
+				return failed(m, errs[i])
+			}
+			add(m, moves[i])
 		}
 	}
 	if len(plan) == 0 {
@@ -455,12 +515,22 @@ func (c *Controller) generationOrder() []Method {
 	return out
 }
 
-// recordGeneration records what the pass's generation did with its budget (LastGeneration).
-func (c *Controller) recordGeneration(budget *generationBudget, notReached []string) {
-	out := GenerationOutcome{NotReached: notReached}
+// recordGeneration records what the pass's generation did with its budget (LastGeneration), the methods in
+// generation order whether they generated one after the other or at once.
+func (c *Controller) recordGeneration(order []Method, budget *generationBudget, notReached []string) {
+	position := map[string]int{}
+	for i, m := range order {
+		position[m.ConsolidationType()] = i
+	}
+	inOrder := func(types []string) []string {
+		out := append([]string(nil), types...)
+		sort.SliceStable(out, func(i, j int) bool { return position[out[i]] < position[out[j]] })
+		return out
+	}
+	out := GenerationOutcome{NotReached: inOrder(notReached)}
 	if budget != nil {
 		budget.mu.Lock()
-		out.StoppedIn = append([]string(nil), budget.stoppedIn...)
+		out.StoppedIn = inOrder(budget.stoppedIn)
 		budget.mu.Unlock()
 	}
 	out.BudgetHit = len(out.StoppedIn) > 0 || len(out.NotReached) > 0
