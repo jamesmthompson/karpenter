@@ -26,6 +26,9 @@ package perf_test
 import (
 	"context"
 	"fmt"
+	"os"
+	"runtime"
+	"runtime/pprof"
 	"strings"
 	"time"
 
@@ -39,16 +42,27 @@ import (
 const versionName = "scoped"
 
 // timedMethod times a method's Generate, and wraps every check of every move it generates to time it by name and step.
+// It also records when each Generate ended (phases), so the pass's wall time splits into generation and execution.
 type timedMethod struct {
 	disruption.Method
-	st *stats
+	st     *stats
+	phases *phases
+}
+
+// phases records when the pass started and when the last Generate returned. The time between one Generate's end (or
+// the pass's start) and the next Generate's start is the controller's candidate listing and budget mapping for the
+// methods in between ("before/<method>").
+type phases struct {
+	start, lastEnd time.Time
 }
 
 func (t *timedMethod) Generate(ctx context.Context, budgets map[string]int, candidates ...*disruption.Candidate) ([]*disruption.Move, error) {
 	name := strings.TrimPrefix(fmt.Sprintf("%T", t.Method), "*disruption.")
 	start := time.Now()
+	t.st.add("before/"+name, start.Sub(t.phases.lastEnd))
 	moves, err := t.Method.Generate(ctx, budgets, candidates...)
-	t.st.add("generate/"+name, time.Since(start))
+	t.phases.lastEnd = time.Now()
+	t.st.add("generate/"+name, t.phases.lastEnd.Sub(start))
 	t.st.count("moves/"+name, len(moves))
 	for _, m := range moves {
 		for i := range m.Predicate {
@@ -71,11 +85,27 @@ func (t *timedMethod) Generate(ctx context.Context, budgets map[string]int, cand
 func newDisruptionPass(w *world, st *stats) func(context.Context) error {
 	pl := planner.New(w.env.Clock, w.c, w.cluster, w.prov, w.cp, w.recorder, w.queue, w.clusterCost, planner.DefaultOptions())
 	methods := disruption.NewMethods(w.ctx, w.env.Clock, w.cluster, w.c, w.prov, w.cp, w.recorder, w.queue, w.clusterCost, disruption.WithDelay(0))
-	methods = lo.Map(methods, func(m disruption.Method, _ int) disruption.Method { return &timedMethod{Method: m, st: st} })
+	ph := &phases{}
+	methods = lo.Map(methods, func(m disruption.Method, _ int) disruption.Method { return &timedMethod{Method: m, st: st, phases: ph} })
 	ctrl := disruption.NewController(w.ctx, w.env.Clock, w.c, w.prov, w.cp, w.recorder, w.cluster, w.queue, w.clusterCost, pl.Install(w.ctx, methods...)...)
 	return func(ctx context.Context) error {
 		disruption.ResetCounters()
+		// PERF_MUTEXPROFILE=<file> writes a mutex profile of the pass: where contended locks were held.
+		if f := os.Getenv("PERF_MUTEXPROFILE"); f != "" {
+			runtime.SetMutexProfileFraction(1)
+			defer func() {
+				runtime.SetMutexProfileFraction(0)
+				out := lo.Must(os.Create(f))
+				defer out.Close()
+				lo.Must0(pprof.Lookup("mutex").WriteTo(out, 0))
+			}()
+		}
+		ph.start = time.Now()
+		ph.lastEnd = ph.start
 		_, err := ctrl.Reconcile(ctx)
+		end := time.Now()
+		st.add("phase/generate", ph.lastEnd.Sub(ph.start))
+		st.add("phase/execute", end.Sub(ph.lastEnd))
 		st.count("moves-in-queue", len(w.queue.GetMoves()))
 		for name, n := range disruption.Counters() {
 			st.count(name, int(n))
