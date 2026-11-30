@@ -34,13 +34,6 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 )
 
-// MultiNodeConsolidationTimeoutDuration is how long multi-node consolidation searches in each pass, by default. Today
-// it runs only in a pass where no earlier method acted, with a minute to search. Here it runs in every pass, so its
-// search is bounded like the joint generator's (2s): at 5,000 nodes one simulation of its binary search takes about
-// half a second, so 2s allows about four of its at most seven halvings, and the search returns the largest move found
-// so far. Below about 2,000 nodes the whole search fits.
-const MultiNodeConsolidationTimeoutDuration = 2 * time.Second
-
 // unchangedFor is how long multi-node consolidation skips a search whose candidates haven't changed since it last found
 // nothing. Like ConsolidationState, it searches again at least this often, for changes it can't see (instance type
 // availability, room on nodes that aren't candidates).
@@ -48,12 +41,22 @@ const unchangedFor = 5 * time.Minute
 
 type MultiNodeConsolidation struct {
 	consolidation
-	delay      time.Duration
-	timeBudget time.Duration
-	// lastEmpty is what the last search that found nothing searched, or nil. A search that ran out of time found nothing
-	// only for lack of time, so it isn't recorded (timedOut).
+	delay time.Duration
+	// lastEmpty is what the last search that found nothing searched, or nil. A search the pass's generation budget
+	// stopped found nothing only for lack of time, so it isn't recorded (timedOut).
 	lastEmpty *emptySearch
 	timedOut  bool
+	// resume is where the last search the budget stopped was, or nil: the next search over the same candidates
+	// continues from there.
+	resume *searchResume
+}
+
+// searchResume is a binary search the generation budget stopped: the provider IDs of the candidates it searched
+// (the first max+1, in order), its bounds, and the largest prefix it had found that consolidates (savedMid, or -1).
+type searchResume struct {
+	ids      []string
+	min, max int
+	savedMid int
 }
 
 // emptySearch is a search that found nothing: its candidates' provider IDs, sorted, the keys a change to them records, the cluster
@@ -67,8 +70,7 @@ type emptySearch struct {
 }
 
 func NewMultiNodeConsolidation(c consolidation, opts ...option.Function[MethodOptions]) *MultiNodeConsolidation {
-	return &MultiNodeConsolidation{consolidation: c, delay: moveDelay(opts...),
-		timeBudget: lo.FromPtrOr(option.Resolve(opts...).multiNodeBudget, MultiNodeConsolidationTimeoutDuration)}
+	return &MultiNodeConsolidation{consolidation: c, delay: moveDelay(opts...)}
 }
 
 // unchanged reports whether candidates are the ones the last search that found nothing searched, and none of them, its
@@ -199,6 +201,15 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 	if len(candidates) <= max {
 		max = len(candidates) - 1
 	}
+	ids := lo.Map(candidates[:max+1], func(c *Candidate, _ int) string { return NodeKey(c.StateNode) })
+	// A search the budget stopped over the same candidates continues within its bounds, and falls back to the largest
+	// prefix it had found if nothing larger consolidates.
+	savedMid := -1
+	if r := m.resume; r != nil && slices.Equal(r.ids, ids) {
+		min, max, savedMid = r.min, r.max, r.savedMid
+		log.FromContext(ctx).V(1).Info("resuming multi-node consolidation search where the generation budget stopped it", "min", min, "max", max)
+	}
+	m.resume = nil
 
 	var lastSavedMove *Move
 	var lastSavedPerPool map[string]ScoreResult
@@ -206,28 +217,34 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 	// duplicate emissions.
 	var lastRejectedCmd *Move
 	var lastRejectedPerPool map[string]ScoreResult
-	// Set a timeout
 	m.timedOut = false
-	timeoutCtx, cancel := context.WithTimeout(ctx, m.timeBudget)
+	// stopped records where the pass's generation budget stopped the search, and returns the largest move found so far.
+	stopped := func(min, max int) (*Move, map[string]ScoreResult, error) {
+		m.timedOut = true
+		stop(ctx, m)
+		ConsolidationTimeoutsTotal.Inc(map[string]string{ConsolidationTypeLabel: m.ConsolidationType()})
+		m.resume = &searchResume{ids: ids, min: min, max: max, savedMid: savedMid}
+		if lastSavedMove == nil {
+			log.FromContext(ctx).V(1).Info("failed to find a multi-node consolidation before the generation budget ran out", "last_batch_size", (min+max)/2)
+			return nil, nil, nil
+		}
+		log.FromContext(ctx).V(1).WithValues(lastSavedMove.LogValues()...).Info("stopping multi-node consolidation, the generation budget ran out, returning last valid command")
+		return lastSavedMove, lastSavedPerPool, nil
+	}
+	simCtx, cancel := simulationContext(ctx)
 	defer cancel()
 	for min <= max {
+		if outOfTime(ctx) {
+			return stopped(min, max)
+		}
 		mid := (min + max) / 2
 		candidatesToConsolidate := candidates[0 : mid+1]
 
-		// Pass the timeout context to ensure sub-operations can be canceled
-		cmd, err := m.computeConsolidation(timeoutCtx, m.newMove, candidatesToConsolidate...)
-		// context deadline exceeded will return to the top of the loop and either return nothing or the last saved command
+		// The simulation stops when the budget runs out, on real time.
+		cmd, err := m.computeConsolidation(simCtx, m.newMove, candidatesToConsolidate...)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
-				m.timedOut = true
-				ConsolidationTimeoutsTotal.Inc(map[string]string{ConsolidationTypeLabel: m.ConsolidationType()})
-				if lastSavedMove == nil {
-					log.FromContext(ctx).V(1).Info("failed to find a multi-node consolidation after timeout", "last_batch_size", (min+max)/2)
-					return nil, nil, nil
-				}
-				log.FromContext(ctx).V(1).WithValues(lastSavedMove.LogValues()...).Info("stopping multi-node consolidation after timeout, returning last valid command")
-				return lastSavedMove, lastSavedPerPool, nil
-
+				return stopped(min, max)
 			}
 			return nil, nil, err
 		}
@@ -246,9 +263,25 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 		if validDecision {
 			// We can consolidate NodeClaims [0,mid]
 			lastSavedMove = cmd
+			savedMid = mid
 			min = mid + 1
 		} else {
 			max = mid - 1
+		}
+	}
+	// A resumed search that found nothing larger builds the largest prefix the stopped search had found.
+	if lastSavedMove == nil && savedMid > 0 {
+		cmd, err := m.computeConsolidation(simCtx, m.newMove, candidates[0:savedMid+1]...)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return stopped(savedMid+1, savedMid)
+			}
+			return nil, nil, err
+		}
+		if cmd != nil {
+			if approved, perPool := approveBalanced(ctx, m.recorder, cmd, totals); approved {
+				lastSavedMove, lastSavedPerPool = cmd, perPool
+			}
 		}
 	}
 	// If binary search found no valid command and balanced scoring rejected at

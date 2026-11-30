@@ -34,6 +34,7 @@ import (
 	"github.com/samber/lo"
 	"go.uber.org/multierr"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
 	controllerruntime "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -66,14 +67,24 @@ type Controller struct {
 	executor      *Executor
 	mu            sync.Mutex
 	lastRun       map[string]time.Time
+
+	// generationBudget is how long the budgeted methods may generate in one pass, measured on generationClock; 0
+	// means no budget.
+	generationBudget time.Duration
+	generationClock  clock.PassiveClock
+	// lastGeneration is what the last pass's generation did with its budget; its stopped and unreached methods
+	// generate right after emptiness in the next pass.
+	lastGeneration GenerationOutcome
 }
 
 // pollingPeriod that we inspect cluster to look for opportunities to disrupt
 const pollingPeriod = 10 * time.Second
 
 type ControllerOptions struct {
-	methods  []Method
-	executor *Executor
+	methods          []Method
+	executor         *Executor
+	generationBudget *time.Duration
+	generationClock  clock.PassiveClock
 }
 
 // WithMethods replaces the disruption methods (NewMethods).
@@ -115,11 +126,15 @@ func NewController(ctx context.Context, clk clock.Clock, kubeClient client.Clien
 		lastRun:       map[string]time.Time{},
 		methods:       o.methods,
 		executor:      o.executor,
+
+		generationBudget: lo.FromPtrOr(o.generationBudget, DefaultGenerationBudget),
+		generationClock:  lo.Ternary[clock.PassiveClock](o.generationClock != nil, o.generationClock, clock.RealClock{}),
 	}
 }
 
-// NewMethods returns the disruption methods in the order the controller generates their moves. The order doesn't
-// decide priority: every method's moves go into one plan, which ExecutionOrder ranks by the priority bits each method
+// NewMethods returns the disruption methods in the order the controller generates their moves. Emptiness, joint,
+// multi-node and single-node consolidation share the pass's generation budget, cheapest first (generationOrder). The
+// order doesn't decide priority: every method's moves go into one plan, which ExecutionOrder ranks by the priority bits each method
 // declares (order.go), and complete ties are broken by move ID. methodOpts apply to the consolidation methods
 // (emptiness, multi-node and single-node consolidation) and the joint generator.
 func NewMethods(ctx context.Context, clk clock.Clock, cluster *state.Cluster, kubeClient client.Client, provisioner *provisioning.Provisioner, cp cloudprovider.CloudProvider, recorder events.Recorder, queue *Queue, clusterCost *cost.ClusterCost, methodOpts ...option.Function[MethodOptions]) []Method {
@@ -137,10 +152,11 @@ func NewMethods(ctx context.Context, clk clock.Clock, cluster *state.Cluster, ku
 		NewStaticDrift(c),
 		// Terminate any NodeClaims that have drifted from provisioning specifications, allowing the pods to reschedule.
 		NewDrift(c),
+		// Delete empty nodes across all consolidation policies (WhenEmpty, WhenEmptyOrUnderutilized, Balanced). The
+		// cheapest of the budgeted methods, so it generates first.
+		NewEmptiness(c, methodOpts...),
 		// Cancel in-flight NodeClaims together with underutilized nodes, and launch one node for both their pods.
 		NewJoint(c, methodOpts...),
-		// Delete empty nodes across all consolidation policies (WhenEmpty, WhenEmptyOrUnderutilized, Balanced).
-		NewEmptiness(c, methodOpts...),
 		// Attempt to identify multiple NodeClaims that we can consolidate simultaneously to reduce pod churn
 		NewMultiNodeConsolidation(c, methodOpts...),
 		// And finally fall back our single NodeClaim consolidation to further reduce cluster cost.
@@ -214,9 +230,24 @@ func (c *Controller) reconcileMoves(ctx context.Context) (reconciler.Result, err
 	start := c.clock.Now()
 	var plan []*Move
 	var counts []string
-	for _, m := range c.methods {
+	var budget *generationBudget
+	var notReached []string
+	defer func() { c.recordGeneration(budget, notReached) }()
+	for _, m := range c.generationOrder() {
 		c.recordRun(fmt.Sprintf("%T", m))
-		moves, err := c.generate(ctx, m, plan)
+		gctx := ctx
+		if budgeted(m) && c.generationBudget > 0 {
+			if budget == nil {
+				budget = &generationBudget{clock: c.generationClock, deadline: c.generationClock.Now().Add(c.generationBudget)}
+			}
+			gctx = withGenerationBudget(ctx, budget)
+			if outOfTime(gctx) {
+				notReached = append(notReached, m.ConsolidationType())
+				countf("generation-not-reached/%s", m.ConsolidationType())
+				continue
+			}
+		}
+		moves, err := c.generate(gctx, m, plan)
 		if err != nil {
 			if errors.IsConflict(err) {
 				return reconciler.Result{Requeue: true}, nil
@@ -241,6 +272,9 @@ func (c *Controller) reconcileMoves(ctx context.Context) (reconciler.Result, err
 	}
 	log.FromContext(ctx).Info("planner consolidation pass",
 		"methods", counts,
+		"generation-budget-hit", budget != nil && (len(notReached) > 0 || len(budget.stoppedIn) > 0),
+		"generation-stopped-in", lo.Ternary(budget != nil, budget.stoppedIn, nil),
+		"generation-not-reached", notReached,
 		"moves", len(plan),
 		"deferred", len(outcome.Deferred),
 		"started", len(outcome.Started),
@@ -365,6 +399,59 @@ func outranksAll(move *Move, p Priority, bound float64) bool {
 	default:
 		return move.Savings() > bound
 	}
+}
+
+// budgeted reports whether a method shares the pass's generation budget: emptiness, joint, multi-node and
+// single-node consolidation, the methods with a consolidation type.
+func budgeted(m Method) bool { return m.ConsolidationType() != "" }
+
+// generationOrder is the order the pass generates in: the methods without a budget in their order, then emptiness,
+// then the budgeted methods the last pass's budget stopped partway or didn't reach, then the other budgeted methods,
+// each group in the methods' order. So a method the budget cut off is not cut off again by the methods before it.
+func (c *Controller) generationOrder() []Method {
+	c.mu.Lock()
+	last := c.lastGeneration
+	c.mu.Unlock()
+	starved := sets.New(append(append([]string{}, last.StoppedIn...), last.NotReached...)...)
+	rank := func(m Method) int {
+		switch {
+		case !budgeted(m):
+			return 0
+		case m.ConsolidationType() == EmptyConsolidationType.Name:
+			return 1
+		case starved.Has(m.ConsolidationType()):
+			return 2
+		default:
+			return 3
+		}
+	}
+	out := append([]Method(nil), c.methods...)
+	sort.SliceStable(out, func(i, j int) bool { return rank(out[i]) < rank(out[j]) })
+	return out
+}
+
+// recordGeneration records what the pass's generation did with its budget (LastGeneration).
+func (c *Controller) recordGeneration(budget *generationBudget, notReached []string) {
+	out := GenerationOutcome{NotReached: notReached}
+	if budget != nil {
+		budget.mu.Lock()
+		out.StoppedIn = append([]string(nil), budget.stoppedIn...)
+		budget.mu.Unlock()
+	}
+	out.BudgetHit = len(out.StoppedIn) > 0 || len(out.NotReached) > 0
+	if out.BudgetHit {
+		count("generation-budget-hit")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lastGeneration = out
+}
+
+// LastGeneration is what the last pass's consolidation generation did with its time budget.
+func (c *Controller) LastGeneration() GenerationOutcome {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastGeneration
 }
 
 func (c *Controller) recordRun(s string) {

@@ -49,6 +49,8 @@ const JointConsolidationType = "joint"
 type Joint struct {
 	consolidation
 	timeBudget time.Duration
+	// resumeAt is the in-flight NodeClaim the pass's generation budget stopped the search at, or "".
+	resumeAt   string
 	maxSources int
 }
 
@@ -92,6 +94,11 @@ func (j *Joint) Generate(ctx context.Context, budgets map[string]int, candidates
 		return nil, nil
 	}
 	sort.SliceStable(inFlight, func(a, b int) bool { return inFlight[a].NodeClaim.Name < inFlight[b].NodeClaim.Name })
+	// Resume at the in-flight NodeClaim the pass's generation budget stopped the last search at.
+	if k := lo.IndexOf(lo.Map(inFlight, func(c *Candidate, _ int) string { return c.NodeClaim.Name }), j.resumeAt); k > 0 {
+		inFlight = append(inFlight[k:len(inFlight):len(inFlight)], inFlight[:k]...)
+	}
+	j.resumeAt = ""
 	candidates = j.sortCandidates(ctx, candidates)
 	deadline := time.Now().Add(j.timeBudget)
 	var out []*Move
@@ -99,6 +106,12 @@ func (j *Joint) Generate(ctx context.Context, budgets map[string]int, candidates
 		for _, set := range sourceSets(candidates, j.maxSources-1) {
 			if err := BudgetAllows(budgets, set, j.Reason()); err != nil {
 				continue
+			}
+			if outOfTime(ctx) {
+				stop(ctx, j)
+				j.resumeAt = n.NodeClaim.Name
+				log.FromContext(ctx).V(1).Info("stopping joint move search, the generation budget ran out", "moves", len(out))
+				return out, nil
 			}
 			if time.Now().After(deadline) {
 				log.FromContext(ctx).V(1).Info("stopping joint move search, out of time", "moves", len(out))
