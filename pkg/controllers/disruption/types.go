@@ -60,15 +60,6 @@ type MethodOptions struct {
 	delay           *time.Duration
 	jointTimeBudget *time.Duration
 	maxJointSources *int
-	multiNodeBudget *time.Duration
-}
-
-// WithMultiNodeTimeBudget replaces how long multi-node consolidation searches in each pass
-// (MultiNodeConsolidationTimeoutDuration).
-func WithMultiNodeTimeBudget(d time.Duration) option.Function[MethodOptions] {
-	return func(o *MethodOptions) {
-		o.multiNodeBudget = &d
-	}
 }
 
 // WithDelay replaces how long a consolidation method's moves wait before they are first checked (15 seconds).

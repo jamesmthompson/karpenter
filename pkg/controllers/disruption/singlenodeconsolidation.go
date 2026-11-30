@@ -18,6 +18,7 @@ package disruption
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -37,6 +38,8 @@ type SingleNodeConsolidation struct {
 	consolidation
 	PreviouslyUnseenNodePools sets.Set[string]
 	delay                     time.Duration
+	// resumeAt is the candidate the pass's generation budget stopped at, or "": the next pass starts there.
+	resumeAt string
 }
 
 func NewSingleNodeConsolidation(c consolidation, opts ...option.Function[MethodOptions]) *SingleNodeConsolidation {
@@ -55,10 +58,18 @@ func (s *SingleNodeConsolidation) Generate(ctx context.Context, disruptionBudget
 		return nil, nil
 	}
 	candidates = s.SortCandidates(ctx, candidates)
+	// Resume where the generation budget stopped the last pass: the candidates from there on, then the others.
+	if k := lo.IndexOf(lo.Map(candidates, func(c *Candidate, _ int) string { return NodeKey(c.StateNode) }), s.resumeAt); k > 0 {
+		log.FromContext(ctx).V(1).Info("resuming single-node consolidation where the generation budget stopped it", "candidates_skipped", k)
+		candidates = append(candidates[k:len(candidates):len(candidates)], candidates[:k]...)
+	}
+	s.resumeAt = ""
 	totals, err := s.totals(ctx)
 	if err != nil {
 		return nil, err
 	}
+	simCtx, cancel := simulationContext(ctx)
+	defer cancel()
 
 	// Set a timeout
 	timeout := s.clock.Now().Add(SingleNodeConsolidationTimeoutDuration)
@@ -73,6 +84,14 @@ func (s *SingleNodeConsolidation) Generate(ctx context.Context, disruptionBudget
 
 			s.PreviouslyUnseenNodePools = unseenNodePools
 
+			return nil, nil
+		}
+		// The pass's generation budget ran out: the next pass starts at this candidate.
+		if outOfTime(ctx) {
+			stop(ctx, s)
+			s.resumeAt = NodeKey(candidate.StateNode)
+			s.PreviouslyUnseenNodePools = unseenNodePools
+			log.FromContext(ctx).V(1).Info("stopping single-node consolidation, the generation budget ran out", "candidates_evaluated", i)
 			return nil, nil
 		}
 		// Track that we've seen this nodepool
@@ -92,7 +111,13 @@ func (s *SingleNodeConsolidation) Generate(ctx context.Context, disruptionBudget
 		}
 
 		// compute a possible consolidation option
-		cmd, err := s.computeConsolidation(ctx, s.newMove, candidate)
+		cmd, err := s.computeConsolidation(simCtx, s.newMove, candidate)
+		if errors.Is(err, context.DeadlineExceeded) && outOfTime(ctx) {
+			stop(ctx, s)
+			s.resumeAt = NodeKey(candidate.StateNode)
+			s.PreviouslyUnseenNodePools = unseenNodePools
+			return nil, nil
+		}
 		if err != nil {
 			log.FromContext(ctx).Error(err, "failed computing consolidation")
 			continue

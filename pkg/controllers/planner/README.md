@@ -52,9 +52,19 @@ waiting for any other move.
 **Consolidation copy.** It is the disruption controller's pass. Each pass runs every method, where today each pass
 stops at the first method that acts.
 
-1. Every method generates its moves against the cluster as the pass starts: repair, static drift, drift, joint,
-   emptiness, multi-node and single-node consolidation, in `NewMethods` order. The order only decides which method
-   generates first; it decides nothing about which move wins.
+1. Every method generates its moves against the cluster as the pass starts: repair, static drift, drift, emptiness,
+   joint, multi-node and single-node consolidation, in `NewMethods` order. The order decides nothing about which move
+   wins; it decides which method generates first, which matters for skipped generation (see "Which moves run") and
+   for the generation budget. Emptiness, joint, multi-node and single-node consolidation share one time budget per
+   pass (`ConsolidationTimeBudget`, 30s, on the real clock; provisioning is not under it). Emptiness, the cheapest,
+   goes first. Each method checks the budget between units of work (a single-node candidate, a step of the multi-node
+   binary search, a joint source set), and on the real clock a simulation in progress stops at the deadline too. A
+   method the budget stops keeps the moves it found and resumes where it stopped in the next pass: single-node at the
+   candidate it would have evaluated next, multi-node within the bounds of its binary search if its candidates are
+   the same (falling back to the largest prefix it had found), joint at the in-flight NodeClaim it was trying. A
+   method the budget stopped, or ran out before, generates right after emptiness in the next pass, so later methods
+   aren't skipped forever. Each pass records whether the budget ran out, which methods it stopped in and which it
+   didn't reach (`Controller.LastGeneration`, the pass's log line, and the counters below).
 2. All the moves form one plan, which the executor ranks by `disruption.ExecutionOrder` (see "Which moves run") and
    walks in that order. Each move carries its generator's delay: 15s for emptiness and consolidation (today's
    validation delay), none for repair, static drift, drift and joint moves. A move with no delay runs at once. A
@@ -287,7 +297,8 @@ a spec that recorded one.
 
 **Counters** (`disruption.Counters`, for the benchmark and tests): `check-runs/<check>`, `check-reused/<check>`,
 `view-recomputes/<kind>`, `invalidations/<key kind>`, `fingerprint-matches/<kind>`, `step-reruns/<check>`,
-`claim-reruns`, `multinode-skipped-unchanged`, `generation-skipped/<consolidation type>`, and for the inequalities
+`claim-reruns`, `multinode-skipped-unchanged`, `generation-skipped/<consolidation type>`, `generation-budget-hit`,
+`generation-stopped-in/<consolidation type>`, `generation-not-reached/<consolidation type>`, and for the inequalities
 `inequality-comparisons/<check>` (passes an inequality judged), `inequality-cheap-comparisons/<check>`,
 `kept-by-inequality/<check>`, `broken-by-inequality/<check>` and `fallbacks-to-full/<check>`.
 
@@ -370,10 +381,12 @@ fails on upstream main.
   need doesn't generate (see "Which moves run"). Today a later method still runs when an earlier one's command fails
   validation in the same pass; here, when the higher-ranked moves need the whole budget, that fallback comes one
   pass later, and the skipped method's moves emit no ConsolidationRejected events for the budget.
-- **Multi-node consolidation is bounded.** It searches for at most `MultiNodeTimeBudget` (2s) per pass instead of a
-  minute, and skips the search when its candidates (each node with its pods, its queue membership and its NodePool)
-  haven't changed since it last found nothing, for up to 5 minutes, as `ConsolidationState` forces a search at least
-  that often. A search that ran out of time doesn't count as finding nothing.
+- **Consolidation generation is bounded.** Emptiness, joint, multi-node and single-node consolidation share a time
+  budget per pass (`ConsolidationTimeBudget`, 30s), where today multi-node has a minute and single-node three minutes
+  each, and a method the budget stops resumes there in the next pass (see "A pass of each copy"). Multi-node
+  consolidation also skips the search when its candidates (each node with its pods, its queue membership and its
+  NodePool) haven't changed since it last found nothing, for up to 5 minutes, as `ConsolidationState` forces a search
+  at least that often. A search the budget stopped doesn't count as finding nothing.
 - **EvaluationDurationSeconds** times a method's `Generate`, which no longer includes the 15s validation wait.
 - **Nominations come from the move's actions.** A disruption move nominates only the existing nodes its own pods are
   bound to, not every node its simulation placed pending pods on, and emits no scheduling-failure events for the
@@ -418,7 +431,7 @@ if a value doesn't parse. Unset or empty variables keep the default.
 |---|---|---|---|
 | `JointTimeBudget` | `2s` | `PLANNER_JOINT_TIME_BUDGET` | How long the joint generator searches in each consolidation pass (a Go duration, e.g. `500ms`). |
 | `MaxJointSources` | `8` | `PLANNER_MAX_JOINT_SOURCES` | The most nodes a joint move deletes, its in-flight NodeClaim included (at least 2). |
-| `MultiNodeTimeBudget` | `2s` | `PLANNER_MULTI_NODE_TIME_BUDGET` | How long multi-node consolidation searches in each consolidation pass (a Go duration). Today it has a minute, but runs only in a pass where no earlier method acted; here it runs every pass. At 5,000 nodes one simulation of its binary search takes about half a second, so 2s allows about four of its at most seven halvings, and it returns the largest move found so far. Below about 2,000 nodes the whole search fits. |
+| `ConsolidationTimeBudget` | `30s` | `PLANNER_CONSOLIDATION_TIME_BUDGET` | How long emptiness, joint, multi-node and single-node consolidation may generate in each consolidation pass, together, on the real clock (a Go duration; `0` means no bound). A method the budget stops keeps what it found and resumes where it stopped in the next pass. |
 
 The rest is fixed: provisioning always acts first, the consolidation copy always plans every method's moves together,
 joint moves included, and checks predicates instead of validating, and consolidation moves wait 15s before first

@@ -27,7 +27,7 @@ import (
 )
 
 var _ = Describe("OptionsFromEnv", func() {
-	allVars := []string{planner.EnvJointTimeBudget, planner.EnvMaxJointSources, planner.EnvMultiNodeBudget}
+	allVars := []string{planner.EnvJointTimeBudget, planner.EnvMaxJointSources, planner.EnvConsolidationBudget}
 	setenv := func(name, value string) {
 		Expect(os.Setenv(name, value)).To(Succeed())
 	}
@@ -56,11 +56,11 @@ var _ = Describe("OptionsFromEnv", func() {
 	It("overrides every option that is set", func() {
 		setenv(planner.EnvJointTimeBudget, "500ms")
 		setenv(planner.EnvMaxJointSources, "3")
-		setenv(planner.EnvMultiNodeBudget, "5s")
+		setenv(planner.EnvConsolidationBudget, "5s")
 		Expect(planner.OptionsFromEnv(planner.DefaultOptions())).To(Equal(planner.Options{
-			JointTimeBudget:     500 * time.Millisecond,
-			MaxJointSources:     3,
-			MultiNodeTimeBudget: 5 * time.Second,
+			JointTimeBudget:         500 * time.Millisecond,
+			MaxJointSources:         3,
+			ConsolidationTimeBudget: 5 * time.Second,
 		}))
 	})
 
@@ -81,7 +81,7 @@ var _ = Describe("OptionsFromEnv", func() {
 	},
 		Entry("duration without a unit", planner.EnvJointTimeBudget, "2"),
 		Entry("negative duration", planner.EnvJointTimeBudget, "-1s"),
-		Entry("multi-node budget without a unit", planner.EnvMultiNodeBudget, "2"),
+		Entry("consolidation budget without a unit", planner.EnvConsolidationBudget, "2"),
 		Entry("integer", planner.EnvMaxJointSources, "eight"),
 		Entry("one source: a joint move deletes an in-flight NodeClaim and a node", planner.EnvMaxJointSources, "1"),
 	)
