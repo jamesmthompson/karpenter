@@ -111,6 +111,9 @@ func (m *MultiNodeConsolidation) newMove(sources []*Candidate, launches []*Repla
 	return NewMove(m, []Check{m.Sources(m.recheckFilter), m.Budget(), m.Limits(), m.Destinations(), m.Pods(), m.Balanced(false)}, sources, launches, results)
 }
 
+// maxMultiNodeSources is the most nodes a multi-node consolidation move deletes.
+const maxMultiNodeSources = 100
+
 // Generate returns at most one move: the largest prefix of the candidates, in order, that can be deleted or replaced
 // together.
 func (m *MultiNodeConsolidation) Generate(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]*Move, error) {
@@ -140,9 +143,9 @@ func (m *MultiNodeConsolidation) Generate(ctx context.Context, disruptionBudgetM
 		disruptionBudgetMapping[candidate.NodePool.Name]--
 	}
 
-	// Only consider a maximum batch of 100 NodeClaims to save on computation.
+	// Only consider a maximum batch of maxMultiNodeSources NodeClaims to save on computation.
 	// This could be further configurable in the future.
-	maxParallel := lo.Clamp(len(disruptableCandidates), 0, 100)
+	maxParallel := lo.Clamp(len(disruptableCandidates), 0, maxMultiNodeSources)
 
 	// The search is skipped when its candidates haven't changed since it last found nothing.
 	if m.unchanged(disruptableCandidates) {
@@ -326,3 +329,6 @@ func (m *MultiNodeConsolidation) ConsolidationType() string {
 func (m *MultiNodeConsolidation) Priority() Priority { return PriorityCost }
 
 func (m *MultiNodeConsolidation) Delay() time.Duration { return m.delay }
+
+// maxSources: a multi-node consolidation move deletes at most maxMultiNodeSources nodes (skipGeneration).
+func (m *MultiNodeConsolidation) maxSources() int { return maxMultiNodeSources }

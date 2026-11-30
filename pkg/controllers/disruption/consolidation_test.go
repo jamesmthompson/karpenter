@@ -4573,6 +4573,10 @@ var _ = Describe("Consolidation", func() {
 				disruptionController = newController(env.Client, prov, queue, true)
 				nodeClaims = lo.Ternary(spotToSpot, nodeClaims, spotNodeClaims)
 				nodes = lo.Ternary(spotToSpot, nodes, spotNodes)
+				// The budget leaves room after the multi-nodeclaim move (3 of 10), so single-nodeclaim consolidation
+				// still generates in the same pass and its move is the fallback. When the multi-nodeclaim move needs
+				// the whole budget, single-nodeclaim consolidation doesn't generate (the next spec).
+				nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "10"}}
 				// create our RS so we can link a pod to it
 				rs := test.ReplicaSet()
 				ExpectApplied(ctx, env.Client, rs)
@@ -4666,6 +4670,38 @@ var _ = Describe("Consolidation", func() {
 			Entry("if the candidate is on-demand node", false),
 			Entry("if the candidate is spot node", true),
 		)
+		It("doesn't generate single-nodeclaim moves when the multi-nodeclaim move needs the whole budget", func() {
+			// The multi-nodeclaim move deletes all 3 nodes, the whole budget (100%), and saves more than any
+			// single-nodeclaim move could, so single-nodeclaim consolidation doesn't generate. Had the multi-nodeclaim
+			// move been stopped, its fallback would come in the next pass.
+			rs := test.ReplicaSet()
+			ExpectApplied(ctx, env.Client, rs)
+			pods := test.Pods(3, test.PodOptions{
+				ObjectMeta: metav1.ObjectMeta{Labels: labels,
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion:         "apps/v1",
+							Kind:               "ReplicaSet",
+							Name:               rs.Name,
+							UID:                rs.UID,
+							Controller:         new(true),
+							BlockOwnerDeletion: new(true),
+						},
+					}}})
+			ExpectApplied(ctx, env.Client, rs, pods[0], pods[1], pods[2], nodeClaims[0], nodes[0], nodeClaims[1], nodes[1], nodeClaims[2], nodes[2], nodePool)
+			for i := range pods {
+				ExpectManualBinding(ctx, env.Client, pods[i], nodes[i])
+			}
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{nodes[0], nodes[1], nodes[2]}, []*v1.NodeClaim{nodeClaims[0], nodeClaims[1], nodeClaims[2]})
+			disruption.ResetCounters()
+			ExpectSingletonReconciled(ctx, disruptionController)
+
+			Expect(disruption.Counters()["generation-skipped/single"]).To(BeEquivalentTo(1))
+			moves := queue.GetMoves()
+			Expect(moves).To(HaveLen(1))
+			Expect(moves[0].ConsolidationType()).To(Equal("multi"))
+			Expect(moves[0].Sources()).To(HaveLen(3))
+		})
 	})
 	Context("Node Lifetime Consideration", func() {
 		var nodeClaims []*v1.NodeClaim
