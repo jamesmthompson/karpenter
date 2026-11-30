@@ -4488,24 +4488,23 @@ var _ = Describe("Consolidation", func() {
 					},
 				)
 
-				// Process the item so that the node can be deleted. Both the multi-node replacement of the two nodes and the
-				// single-node delete of the node with one pod wait out the TTL. The delete has the better Balanced score
-				// (half the savings for well under half the disruption), so it runs and the overlapping replacement is
-				// deferred.
+				// Process the item so that the nodes can be deleted. Both the multi-node replacement of the two nodes and the
+				// single-node delete of the node with one pod wait out the TTL and are acceptable. They conflict, and the
+				// replacement saves more, so it runs and the delete is deferred, as upstream.
 				cmds := queue.GetMoves()
 				Expect(cmds).To(HaveLen(1))
-				Expect(cmds[0].ConsolidationType()).To(Equal(disruption.SingleNodeConsolidationType.Name))
-				Expect(cmds[0].Decision()).To(Equal(disruption.DeleteDecision))
+				Expect(cmds[0].ConsolidationType()).To(Equal(disruption.MultiNodeConsolidationType.Name))
+				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 				ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
 
 				// Cascade any deletion of the nodeclaim to the node
-				ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
+				ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0], nodeClaims[1])
 
-				// the node with one pod is deleted and its pod fits on the other
+				// should launch a single smaller replacement node
 				Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
 				Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(1))
-				ExpectNotFound(ctx, env.Client, nodeClaims[1], nodes[1])
-				ExpectExists(ctx, env.Client, nodeClaims[0])
+				// and delete the two large ones
+				ExpectNotFound(ctx, env.Client, nodeClaims[0], nodes[0], nodeClaims[1], nodes[1])
 			},
 			Entry("if the candidate is on-demand node", false),
 			Entry("if the candidate is spot node", true),

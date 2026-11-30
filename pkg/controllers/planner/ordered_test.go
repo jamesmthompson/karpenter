@@ -74,8 +74,9 @@ func generators(ms []*disruption.Move) string {
 
 func TestOrdered(t *testing.T) {
 	// The priority vector comes first: static drift's bit, then drift's, then the cost bit. Moves with the cost bit
-	// then rank by score alone, whichever method made them, with savings breaking ties. Emptiness shares the cost bit,
-	// so it ranks among the consolidation moves, after drift.
+	// then rank by savings, whichever method made them, with score breaking ties: the Balanced threshold decides
+	// whether a move is acceptable, and among acceptable moves the one that saves more goes first. Emptiness shares the
+	// cost bit, so it ranks among the consolidation moves, after drift.
 	moves := []*disruption.Move{
 		ranked(rank{name: "single-low", score: 1}),
 		ranked(rank{name: "single-high", score: 3}),
@@ -85,13 +86,13 @@ func TestOrdered(t *testing.T) {
 		ranked(rank{name: "multi-cheap", score: 2, savings: 1}),
 		ranked(rank{name: "multi-rich", score: 2, savings: 2}),
 	}
-	if got, want := generators(disruption.ExecutionOrder(moves)), "[static-drift drift single-high multi-rich multi-cheap emptiness single-low]"; got != want {
+	if got, want := generators(disruption.ExecutionOrder(moves)), "[static-drift drift multi-rich multi-cheap single-high emptiness single-low]"; got != want {
 		t.Errorf("ExecutionOrder = %v, want %v", got, want)
 	}
 }
 
-func TestOrderedRanksMovesThatPlacePendingPodsByScoreThenSavingsThenDisruption(t *testing.T) {
-	// Moves that place the same pending pod: by score, then savings, then disruption; a provisioning move, which saves
+func TestOrderedRanksMovesThatPlacePendingPodsBySavingsThenScoreThenDisruption(t *testing.T) {
+	// Moves that place the same pending pod: by savings, then score, then disruption; a provisioning move, which saves
 	// nothing and scores 0, last.
 	moves := []*disruption.Move{
 		ranked(rank{name: "provisioning", pending: true}),
@@ -100,7 +101,7 @@ func TestOrderedRanksMovesThatPlacePendingPodsByScoreThenSavingsThenDisruption(t
 		ranked(rank{name: "best", pending: true, score: 4, savings: 0.5}),
 		ranked(rank{name: "gentle", pending: true, score: 2, savings: 1, disruptionCost: 1}),
 	}
-	if got, want := generators(disruption.ExecutionOrder(moves)), "[best gentle rough poor provisioning]"; got != want {
+	if got, want := generators(disruption.ExecutionOrder(moves)), "[poor gentle rough best provisioning]"; got != want {
 		t.Errorf("ExecutionOrder = %v, want %v", got, want)
 	}
 }
