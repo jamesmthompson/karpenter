@@ -268,7 +268,7 @@ func (q *Queue) waitOrTerminate(ctx context.Context, m *Move) (err error) {
 	}
 	// Step 3 of a move: the replacements are initialized. A failing predicate stops the move before any NodeClaim is
 	// deleted; the replacements stay and consolidation reclaims them if they end up underutilized. Step 3 runs outside
-	// any execution round, so its checks read a fresh snapshot.
+	// any execution round, so its checks read the shared view with the clock as it is.
 	if err := m.Check(ctx, nil, StepDelete); err != nil {
 		return NewUnrecoverableError(err)
 	}
@@ -462,7 +462,7 @@ func (q *Queue) unmarkDisrupted(ctx context.Context, m *Move, err error) error {
 //     for its new nodes and delete its other sources (step 3).
 //
 // The executor has already checked the step-1 predicate. round is the execution round the move runs in; its step-2
-// checks read the round's snapshot, or a fresh one if round is nil.
+// checks read the round's snapshot of the shared view, or the view with the clock as it is if round is nil.
 //
 //nolint:gocyclo
 func (q *Queue) Start(ctx context.Context, m *Move, round *Round) error {
