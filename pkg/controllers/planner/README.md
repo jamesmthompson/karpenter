@@ -66,7 +66,11 @@ stops at the first method that acts.
    the same (falling back to the largest prefix it had found), joint at the in-flight NodeClaim it was trying. A
    method the budget stopped, or ran out before, generates right after emptiness in the next pass, so later methods
    aren't skipped forever. Each pass records whether the budget ran out, which methods it stopped in and which it
-   didn't reach (`Controller.LastGeneration`, the pass's log line, and the counters below).
+   didn't reach (`Controller.LastGeneration`, the pass's log line, and the counters below). By default
+   (`ParallelGeneration`) the budgeted methods generate at once, after the methods without a budget, each against
+   the moves of those methods only; their moves join the plan in the methods' order. Planning writes nothing, and the
+   pass snapshot they share is safe for concurrent readers. With `ParallelGeneration` off they generate one after the
+   other in the order above.
 2. All the moves form one plan, which the executor ranks by `disruption.ExecutionOrder` (see "Which moves run") and
    walks in that order. Each move carries its generator's delay: 15s for emptiness and consolidation (today's
    validation delay), none for repair, static drift, drift and joint moves. A move with no delay runs at once. A
@@ -164,7 +168,9 @@ that is not initialized needs no budget, so a method with one always generates. 
 changes. When they do, the skipped method's moves would each have waited for those higher-ranked moves and then been
 stopped by their budget check or deferred; they would have run only if a higher-ranked move gave its share back (its
 predicate stopped it, it was deferred or failed) or the budget grew during the wait. Those fallbacks now wait for the
-next pass.
+next pass. Generating at once, a budgeted method sees only the moves of the methods without a budget (repair, static
+drift, drift), so only those can make it skip; generating one after the other, it also sees the earlier budgeted
+methods' moves (a multi-node move that saves more than any single-node move could makes single-node skip).
 
 ## What a predicate checks
 
@@ -425,6 +431,7 @@ if a value doesn't parse. Unset or empty variables keep the default.
 | `MaxJointSources` | `8` | `PLANNER_MAX_JOINT_SOURCES` | The most nodes a joint move deletes, its in-flight NodeClaim included (at least 2). |
 | `JointReadyAllowance` | `5s` | `PLANNER_JOINT_READY_ALLOWANCE` | How much later than an in-flight NodeClaim a joint move's new node may be ready (a Go duration). Both are estimated with the same expected launch time, so this is in effect how old an in-flight NodeClaim a joint move may cancel: older ones are left to launch, and their pending pods don't wait for a second launch. |
 | `ConsolidationTimeBudget` | `30s` | `PLANNER_CONSOLIDATION_TIME_BUDGET` | How long emptiness, joint, multi-node and single-node consolidation may generate in each consolidation pass, together, on the real clock (a Go duration; `0` means no bound). A method the budget stops keeps what it found and resumes where it stopped in the next pass. |
+| `ParallelGeneration` | `true` | `PLANNER_PARALLEL_GENERATION` | Whether emptiness, joint, multi-node and single-node consolidation generate at once (`true`) or one after the other (`false`), within the pass's time budget. |
 
 The rest is fixed: provisioning always acts first, the consolidation copy always plans every method's moves together,
 joint moves included, and checks predicates instead of validating, and consolidation moves wait 15s before first
