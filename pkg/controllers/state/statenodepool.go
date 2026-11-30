@@ -43,15 +43,22 @@ type NodePoolState struct {
 	nodePoolNameToNodeClaimState map[string]NodeClaimState // node pool name -> node claim state (Active and Deleting node claim names)
 	nodeClaimNameToNodePoolName  map[string]string         // node claim name -> node pool name
 	nodePoolNameToNodePoolLimit  map[string]*atomic.Int64  // node pool -> nodepool limit
-	// version is the cluster state's change counter (Cluster.Version), or nil outside a Cluster.
-	version *atomic.Uint64
+	// changes is the cluster state's change log (Cluster.LastChanged), or nil outside a Cluster.
+	changes *changeLog
 }
 
-// changed records a change in the cluster state's change counter.
-func (n *NodePoolState) changed() {
-	if n.version != nil {
-		n.version.Add(1)
+// changed records a change to a NodePool's counts in the cluster state's change log.
+func (n *NodePoolState) changed(npName string) {
+	if n.changes != nil {
+		n.changes.record(PoolKey(npName))
 	}
+}
+
+// NodePoolOf is the NodePool a NodeClaim is tracked under, or "".
+func (n *NodePoolState) NodePoolOf(ncName string) string {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.nodeClaimNameToNodePoolName[ncName]
 }
 
 func NewNodePoolState() *NodePoolState {
@@ -71,7 +78,7 @@ func (n *NodePoolState) SetNodeClaimMapping(npName, ncName string) {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	defer n.changed()
+	defer n.changed(npName)
 
 	n.ensureNodePoolEntry(npName)
 	n.nodeClaimNameToNodePoolName[ncName] = npName
@@ -81,7 +88,7 @@ func (n *NodePoolState) SetNodeClaimMapping(npName, ncName string) {
 func (n *NodePoolState) MarkNodeClaimActive(npName, ncName string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	defer n.changed()
+	defer n.changed(npName)
 	n.ensureNodePoolEntry(npName)
 
 	n.nodePoolNameToNodeClaimState[npName].PendingDisruption.Delete(ncName)
@@ -93,7 +100,7 @@ func (n *NodePoolState) MarkNodeClaimActive(npName, ncName string) {
 func (n *NodePoolState) MarkNodeClaimDeleting(npName, ncName string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	defer n.changed()
+	defer n.changed(npName)
 	n.ensureNodePoolEntry(npName)
 
 	n.nodePoolNameToNodeClaimState[npName].PendingDisruption.Delete(ncName)
@@ -105,7 +112,7 @@ func (n *NodePoolState) MarkNodeClaimDeleting(npName, ncName string) {
 func (n *NodePoolState) MarkNodeClaimPendingDisruption(npName, ncName string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	defer n.changed()
+	defer n.changed(npName)
 	n.ensureNodePoolEntry(npName)
 
 	n.nodePoolNameToNodeClaimState[npName].Active.Delete(ncName)
@@ -117,9 +124,8 @@ func (n *NodePoolState) MarkNodeClaimPendingDisruption(npName, ncName string) {
 func (n *NodePoolState) Cleanup(ncName string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	defer n.changed()
-
 	npName := n.nodeClaimNameToNodePoolName[ncName]
+	defer n.changed(npName)
 
 	if npState, exists := n.nodePoolNameToNodeClaimState[npName]; exists {
 		npState.Deleting.Delete(ncName)
@@ -148,7 +154,7 @@ func (n *NodePoolState) GetNodeCount(npName string) (active, deleting, pendingdi
 func (n *NodePoolState) ReserveNodeCount(np string, limit int64, wantedLimit int64) int64 {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	defer n.changed()
+	defer n.changed(np)
 
 	n.ensureNodePoolEntry(np)
 	active, deleting, pendingdisruption := n.nodeCounts(np)
@@ -193,7 +199,7 @@ func (n *NodePoolState) UsedNodeCount(np string) int64 {
 func (n *NodePoolState) ReleaseNodeCount(npName string, count int64) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	defer n.changed()
+	defer n.changed(npName)
 
 	// We retry until CompareAndSwap is successful
 	for {
@@ -253,7 +259,9 @@ func (n *NodePoolState) ensureNodePoolEntry(np string) {
 func (n *NodePoolState) Reset() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	defer n.changed()
+	if n.changes != nil {
+		defer n.changes.record()
+	}
 	n.nodePoolNameToNodeClaimState = make(map[string]NodeClaimState)
 	n.nodeClaimNameToNodePoolName = make(map[string]string)
 	n.nodePoolNameToNodePoolLimit = make(map[string]*atomic.Int64)
