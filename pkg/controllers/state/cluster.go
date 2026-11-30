@@ -808,12 +808,14 @@ func (c *Cluster) UpdateDaemonSet(ctx context.Context, daemonset *appsv1.DaemonS
 	}
 	if pod != nil {
 		c.daemonSetPods.Store(client.ObjectKeyFromObject(daemonset), pod.DeepCopy())
+		c.changed(DaemonSetsKey)
 	}
 	return nil
 }
 
 func (c *Cluster) DeleteDaemonSet(key types.NamespacedName) {
 	c.daemonSetPods.Delete(key)
+	c.changed(DaemonSetsKey)
 }
 
 // WARNING
