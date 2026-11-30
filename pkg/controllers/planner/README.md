@@ -5,8 +5,8 @@ the provisioner acts on its simulations through the planner, and the disruption 
 through it. "Today" below means upstream Karpenter, which this replaces.
 
 This is a teaching implementation. Where clarity and the eventual goal (parallel planners, correct moves, never worse
-than today) conflicted with performance, it chose clarity and correctness. Each method reads its own snapshot of the
-cluster when it generates. A predicate's checks read a shared view of the cluster whose values are recomputed only when
+than today) conflicted with performance, it chose clarity and correctness. Every method reads one snapshot of the
+cluster, taken as the pass starts. A predicate's checks read a shared view of the cluster whose values are recomputed only when
 what they read changed, and a check's pass is reused at a later step while what it read is unchanged ("Scoped
 invalidation").
 
@@ -288,7 +288,10 @@ The design is `scoped_invalidation_design.md` in the planner analysis notes. In 
   The cheap comparison decides first (free resources against what the move needs, the budget left against what it
   needs, the score against the threshold); only a change it can't judge runs the full check or simulation. In shadow
   mode every pass an inequality keeps is also checked in full, and any disagreement fails the test.
-- Planning reuses nothing across passes: generators read private snapshots.
+- Planning reuses nothing across passes. Within a pass every method reads one private snapshot, taken as the pass
+  starts (the controller's pass snapshot): candidates, multi-node and single-node consolidation's NodePool totals, and
+  the joint generator's in-flight NodeClaims. Each node's candidate for a class is computed once per pass, and its
+  Blocked and Unconsolidatable events are published once per pass, not once per method.
 
 **Shadow mode** (test only, `disruption.EnableShadowMode`). Every value the view reuses and every pass a move reuses is
 also recomputed fresh, and a mismatch is recorded (`disruption.ShadowMismatches`). A destinations rerun that fails only
@@ -377,6 +380,10 @@ fails on upstream main.
   narrowed savings.
 - **Static reservations at execution.** The node count is reserved in step 2, not while planning.
 - **Reboots at execution.** The reboot is handed off when the move executes, not while repair plans it.
+- **One snapshot per pass.** Today each method lists its candidates when it runs, and each listing publishes its own
+  Blocked and Unconsolidatable events. Here every method of a pass reads one snapshot taken as the pass starts, so a
+  change that lands while an earlier method generates is seen in the next pass, and each node's events are published
+  once per pass and class.
 - **Skipped generation.** A cost method whose every move would need budget that higher-ranked moves of the pass already
   need doesn't generate (see "Which moves run"). Today a later method still runs when an earlier one's command fails
   validation in the same pass; here, when the higher-ranked moves need the whole budget, that fallback comes one

@@ -59,9 +59,12 @@ func MakeConsolidation(clock clock.Clock, cluster *state.Cluster, kubeClient cli
 	return consolidation{Checks: NewChecks(clock, cluster, kubeClient, provisioner, cloudProvider, recorder, queue, nil)}
 }
 
-// totals are the NodePool totals a consolidation method scores its moves against, from a snapshot it takes when it
-// generates.
+// totals are the NodePool totals a consolidation method scores its moves against: from the pass's planning snapshot,
+// or outside a pass from a snapshot it takes when it generates.
 func (c *consolidation) totals(ctx context.Context) (map[string]NodePoolTotals, error) {
+	if s := passSnapshot(ctx); s != nil {
+		return s.Totals(ctx)
+	}
 	return c.freshSnapshot().Totals(ctx)
 }
 
