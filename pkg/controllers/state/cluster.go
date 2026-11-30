@@ -104,16 +104,34 @@ type Cluster struct {
 	bufferPodCountsMu sync.RWMutex
 	bufferPodCounts   map[string]int
 
-	// version counts the changes to cluster state (changed). NodePoolState counts its changes in it too.
-	version *atomic.Uint64
+	// changes records the version at which each key last changed (changed). NodePoolState records its changes in it
+	// too.
+	changes *changeLog
 }
 
-// Version is a counter that every change to cluster state increments: nodes, NodeClaims, pods, nominations, marks for
-// deletion, buffer pod counts and NodePool node counts. Two readings with the same version saw the same state.
-func (c *Cluster) Version() uint64 { return c.version.Load() }
+// Version is the global sequence of changes: every change to cluster state increments it (nodes, NodeClaims, pods,
+// nominations, marks for deletion, buffer pod counts and NodePool node counts), and so does every change recorded with
+// Changed. Each change also records the keys it touched (LastChanged). Two readings with the same version saw the same
+// state.
+func (c *Cluster) Version() uint64 { return c.changes.version.Load() }
 
-// changed records a change to cluster state.
-func (c *Cluster) changed() { c.version.Add(1) }
+// changed records a change to cluster state that touched keys. Callers hold c.mu, so a reader that read the version
+// before its first read sees either the old state or a newer version.
+func (c *Cluster) changed(keys ...Key) { c.changes.record(keys...) }
+
+// nodeKeys are the keys a change to the node with providerID touches: the node and its NodePool. c.mu must be held.
+func (c *Cluster) nodeKeys(providerID string) []Key {
+	if providerID == "" {
+		return nil
+	}
+	keys := []Key{NodeKey(providerID)}
+	if n, ok := c.nodes[providerID]; ok {
+		if pool := n.Labels()[v1.NodePoolLabelKey]; pool != "" {
+			keys = append(keys, PoolKey(pool))
+		}
+	}
+	return keys
+}
 
 type ClusterOptions struct {
 	repairPolicyMatcher *health.RepairPolicyMatcher
@@ -129,11 +147,11 @@ func WithRepairPolicyMatcher(matcher *health.RepairPolicyMatcher) option.Functio
 
 func NewCluster(clk clock.Clock, client client.Client, cloudProvider cloudprovider.CloudProvider, opts ...option.Function[ClusterOptions]) *Cluster {
 	o := option.Resolve(opts...)
-	version := &atomic.Uint64{}
+	changes := newChangeLog()
 	nodePoolState := NewNodePoolState()
-	nodePoolState.version = version
+	nodePoolState.changes = changes
 	return &Cluster{
-		version:                   version,
+		changes:                   changes,
 		repairPolicyMatcher:       o.repairPolicyMatcher,
 		clock:                     clk,
 		kubeClient:                client,
@@ -325,7 +343,7 @@ func (c *Cluster) IsNodeNominated(providerID string) bool {
 func (c *Cluster) NominateNodeForPod(ctx context.Context, providerID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	defer c.changed()
+	defer c.changed(c.nodeKeys(providerID)...)
 
 	if n, ok := c.nodes[providerID]; ok {
 		n.Nominate(ctx, c.clock) // extends nomination window if already nominated
@@ -343,7 +361,18 @@ func (c *Cluster) NominateNodeForPod(ctx context.Context, providerID string) {
 func (c *Cluster) UpdateBufferPodCounts(counts map[string]int) {
 	c.bufferPodCountsMu.Lock()
 	defer c.bufferPodCountsMu.Unlock()
-	defer c.changed()
+	var keys []Key
+	for id, n := range c.bufferPodCounts {
+		if counts[id] != n {
+			keys = append(keys, NodeKey(id))
+		}
+	}
+	for id, n := range counts {
+		if _, ok := c.bufferPodCounts[id]; !ok && n != 0 {
+			keys = append(keys, NodeKey(id))
+		}
+	}
+	defer c.changed(keys...)
 	c.bufferPodCounts = counts
 }
 
@@ -364,7 +393,7 @@ func (c *Cluster) BufferPodCount(providerID string) int {
 func (c *Cluster) UnmarkForDeletion(providerIDs ...string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	defer c.changed()
+	defer c.changed(lo.FlatMap(providerIDs, func(id string, _ int) []Key { return c.nodeKeys(id) })...)
 
 	for _, id := range providerIDs {
 		if n, ok := c.nodes[id]; ok {
@@ -382,7 +411,7 @@ func (c *Cluster) UnmarkForDeletion(providerIDs ...string) {
 func (c *Cluster) MarkForDeletion(providerIDs ...string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	defer c.changed()
+	defer c.changed(lo.FlatMap(providerIDs, func(id string, _ int) []Key { return c.nodeKeys(id) })...)
 
 	for _, id := range providerIDs {
 		if n, ok := c.nodes[id]; ok {
@@ -399,7 +428,11 @@ func (c *Cluster) MarkForDeletion(providerIDs ...string) {
 func (c *Cluster) UpdateNodeClaim(nodeClaim *v1.NodeClaim) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	defer c.changed()
+	keys := append(c.nodeKeys(c.nodeClaimNameToProviderID[nodeClaim.Name]), c.nodeKeys(nodeClaim.Status.ProviderID)...)
+	if pool := nodeClaim.Labels[v1.NodePoolLabelKey]; pool != "" {
+		keys = append(keys, PoolKey(pool))
+	}
+	defer func() { c.changed(append(keys, c.nodeKeys(nodeClaim.Status.ProviderID)...)...) }()
 
 	// If the nodeclaim has a providerID, create a StateNode for it, and populate the data.
 	// We only need to do this for a nodeclaim with a providerID as nodeclaims without provider IDs haven't
@@ -425,7 +458,11 @@ func (c *Cluster) UpdateNodeClaim(nodeClaim *v1.NodeClaim) {
 func (c *Cluster) DeleteNodeClaim(name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	defer c.changed()
+	keys := c.nodeKeys(c.nodeClaimNameToProviderID[name])
+	if pool := c.NodePoolState.NodePoolOf(name); pool != "" {
+		keys = append(keys, PoolKey(pool))
+	}
+	defer c.changed(keys...)
 
 	c.cleanupNodeClaim(name)
 	ClusterStateNodesCount.Set(float64(len(c.nodes)), nil)
@@ -434,7 +471,8 @@ func (c *Cluster) DeleteNodeClaim(name string) {
 func (c *Cluster) UpdateNode(ctx context.Context, node *corev1.Node) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	defer c.changed()
+	keys := c.nodeKeys(c.nodeNameToProviderID[node.Name])
+	defer func() { c.changed(append(keys, c.nodeKeys(c.nodeNameToProviderID[node.Name])...)...) }()
 
 	managed := node.Labels[v1.NodePoolLabelKey] != ""
 	initialized := node.Labels[v1.NodeInitializedLabelKey] != ""
@@ -463,7 +501,7 @@ func (c *Cluster) UpdateNode(ctx context.Context, node *corev1.Node) error {
 func (c *Cluster) DeleteNode(name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	defer c.changed()
+	defer c.changed(c.nodeKeys(c.nodeNameToProviderID[name])...)
 	c.cleanupNode(name)
 	ClusterStateNodesCount.Set(float64(len(c.nodes)), nil)
 }
@@ -471,7 +509,16 @@ func (c *Cluster) DeleteNode(name string) {
 func (c *Cluster) UpdatePod(ctx context.Context, pod *corev1.Pod) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	defer c.changed()
+	nn := client.ObjectKeyFromObject(pod)
+	keys := c.podKeys(nn)
+	_, wasBound := c.bindings[nn]
+	defer func() {
+		// A bound pod that completes is not pending afterwards: it only frees its node.
+		if after := c.podKeys(nn); !wasBound || !podutils.IsTerminal(pod) {
+			keys = append(keys, after...)
+		}
+		c.changed(keys...)
+	}()
 
 	var err error
 	if podutils.IsTerminal(pod) {
@@ -635,12 +682,23 @@ func (c *Cluster) PodSchedulingSuccessTimeRegistrationHealthyCheck(podKey types.
 func (c *Cluster) DeletePod(podKey types.NamespacedName) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	defer c.changed()
+	defer c.changed(c.podKeys(podKey)...)
 
 	c.antiAffinityPods.Delete(podKey)
 	c.updateNodeUsageFromPodCompletion(podKey)
 	c.ClearPodSchedulingMappings(podKey)
 	c.MarkUnconsolidated()
+}
+
+// podKeys are the keys a change to a pod touches: its namespace, the node it is bound to and that node's NodePool, and,
+// if cluster state doesn't know it as bound (it is pending, or was until now), the pod as a pending pod and the pending
+// set. UpdatePod calls it before and after the change, so a pod that binds touches both. c.mu must be held.
+func (c *Cluster) podKeys(pod types.NamespacedName) []Key {
+	keys := []Key{NamespaceKey(pod.Namespace)}
+	if nodeName, bound := c.bindings[pod]; bound {
+		return append(keys, c.nodeKeys(c.nodeNameToProviderID[nodeName])...)
+	}
+	return append(keys, PendingPodKey(pod), PendingKey)
 }
 
 func (c *Cluster) ClearPodSchedulingMappings(podKey types.NamespacedName) {
@@ -696,6 +754,7 @@ func (c *Cluster) Reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	defer c.changed()
+	c.changes.epoch.Add(1)
 	c.clusterState = time.Time{}
 	c.unsyncedStartTime = time.Time{}
 	c.lastUnsyncedLogTime = time.Time{}
