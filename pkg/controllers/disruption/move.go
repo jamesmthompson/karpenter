@@ -553,8 +553,8 @@ func (m *Move) LogValues() []any {
 }
 
 // Check evaluates the move's predicate before a step: the checks that run before that step, in order, all reading one
-// snapshot. s is the execution round's snapshot; if it is nil, the first check that runs takes a fresh one. The first
-// failing check stops the move with a *PredicateError naming it.
+// snapshot. s is the execution round's snapshot; if it is nil, the first check that runs takes one. The first failing
+// check stops the move with a *PredicateError naming it.
 func (m *Move) Check(ctx context.Context, s *Snapshot, step Step) error {
 	for _, c := range m.Predicate {
 		if !lo.Contains(c.Steps, step) {
@@ -562,6 +562,7 @@ func (m *Move) Check(ctx context.Context, s *Snapshot, step Step) error {
 		}
 		if s == nil && c.from != nil {
 			s = c.from.Snapshot()
+			s.v.sync(ctx, c.from.kubeClient)
 		}
 		if err := c.Run(ctx, s, m, step); err != nil {
 			if f, ok := lo.ErrorsAs[*checkFailure](err); ok {

@@ -56,11 +56,13 @@ const (
 	KindDaemonSets
 	// KindDRA is ResourceSlices and ResourceClaims. It has one key.
 	KindDRA
+	// KindNodeSet is which nodes cluster state has and the NodePool each belongs to. It has one key.
+	KindNodeSet
 	numKinds
 )
 
 var kindNames = [numKinds]string{"node", "pool", "pending-pod", "pending", "namespace", "nodepool-spec", "pdb", "queue",
-	"instance-types", "pricing", "daemonsets", "dra"}
+	"instance-types", "pricing", "daemonsets", "dra", "node-set"}
 
 func (k KeyKind) String() string {
 	if k < numKinds {
@@ -104,6 +106,7 @@ var (
 	PricingKey       = Key{Kind: KindPricing}
 	DaemonSetsKey    = Key{Kind: KindDaemonSets}
 	DRAKey           = Key{Kind: KindDRA}
+	NodeSetKey       = Key{Kind: KindNodeSet}
 )
 
 // maxKeys bounds the change log. When it holds more keys, the older half is forgotten and treated as changed at the
@@ -133,6 +136,9 @@ type changeLog struct {
 
 	pending      []PendingChange
 	pendingStart int // index of the oldest entry once the ring is full
+
+	// tracked are the kinds whose informers are running, so their changes are recorded as they happen.
+	tracked [numKinds]atomic.Bool
 }
 
 func newChangeLog() *changeLog { return &changeLog{last: map[Key]uint64{}} }
@@ -243,3 +249,10 @@ func (c *Cluster) PendingChangesSince(at uint64) (changes []PendingChange, compl
 	complete = n < pendingLogSize || c.changes.pending[c.changes.pendingStart].Version <= at
 	return changes, complete
 }
+
+// Track records that changes to kind are recorded as they happen: its informer is running. Results that read things of
+// an untracked kind must find their changes some other way.
+func (c *Cluster) Track(kind KeyKind) { c.changes.tracked[kind].Store(true) }
+
+// Tracks reports whether changes to kind are recorded as they happen (Track).
+func (c *Cluster) Tracks(kind KeyKind) bool { return c.changes.tracked[kind].Load() }

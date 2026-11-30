@@ -84,7 +84,7 @@ func (j *Joint) newMove(sources []*Candidate, launches []*Replacement, results p
 // up to maxSources nodes, as long as the budget covers them and the time budget lasts. The moves it returns overlap;
 // the executor starts the best and defers the rest.
 func (j *Joint) Generate(ctx context.Context, budgets map[string]int, candidates ...*Candidate) ([]*Move, error) {
-	inFlight, err := j.Snapshot().InFlight(ctx)
+	inFlight, err := j.freshSnapshot().InFlight(ctx)
 	if err != nil {
 		return nil, err
 	}
