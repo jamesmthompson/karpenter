@@ -61,11 +61,14 @@ func ExecutionOrder(moves []*Move) []*Move {
 		if a.PlacesPendingPods() != b.PlacesPendingPods() {
 			return a.PlacesPendingPods()
 		}
-		if a.Score != b.Score {
-			return a.Score > b.Score
-		}
+		// The Balanced threshold decides whether a move is acceptable at all (the balanced check). Among acceptable
+		// moves, the one that saves more goes first, so a small move with a high ratio can't block a much larger one
+		// it conflicts with (a single-node delete deferring a 100-node merge). Score breaks ties.
 		if a.Savings() != b.Savings() {
 			return a.Savings() > b.Savings()
+		}
+		if a.Score != b.Score {
+			return a.Score > b.Score
 		}
 		if a.DisruptionCost() != b.DisruptionCost() {
 			return a.DisruptionCost() < b.DisruptionCost()

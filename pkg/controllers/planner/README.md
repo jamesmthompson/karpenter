@@ -105,17 +105,19 @@ is ready.
    moves share the cost bit. Each generator declares the bits its moves set (`Generator.Priority`). A move that does
    two things, such as a drift replacement that is also cheaper, may set two bits and then beats a move with only one
    of them; no generator does that yet. The bit values in order.go are the whole policy, so changing it is changing
-   data: giving two bits the same value merges them and lets score decide between their moves, and the type could
+   data: giving two bits the same value merges them and lets savings decide between their moves, and the type could
    later become a weight.
 2. Within an equal vector, moves that place pending pods come first, as the paper's stage 4 says.
-3. Then by score alone, whichever generator made the move. A move's score is the Balanced score (`ScorePools`, the
-   lowest across the NodePools it deletes from), computed for every move with the cost bit that deletes something,
-   also in NodePools without the Balanced policy. The provisioning move scores 0. Only the Balanced threshold, in
-   Balanced NodePools, decides whether a move beats doing nothing; the score only orders.
-4. Ties break by savings, then lower disruption cost, then ID.
+3. Then by savings, whichever generator made the move. The Balanced threshold, checked by each move's balanced
+   check, decides whether a move is acceptable at all; among acceptable moves, the one that saves more goes first.
+   This keeps a small move with a high ratio from blocking a much larger one it conflicts with: in the benchmark, a
+   single-node delete ranked by ratio deferred a 101-node merge. The provisioning move saves nothing, so it comes last.
+4. Ties break by score (the Balanced score, `ScorePools`, the lowest across the NodePools a move deletes from,
+   computed for every move with the cost bit that deletes something, also in NodePools without the Balanced policy),
+   then lower disruption cost, then ID.
 
-Today the method's position (emptiness, then multi-node, then single-node) decides which consolidation runs; here a
-single-node move with a better score outranks a multi-node move on the same nodes.
+Today the method's position (emptiness, then multi-node, then single-node) decides which consolidation runs; here the
+acceptable move that saves the most wins, whichever method made it.
 
 Both copies use one rule, in `Executor.Execute`. The executor walks a plan's moves in `disruption.ExecutionOrder`
 order. A move that shares a node or pod with a move that started earlier in the pass is deferred to the next pass,
