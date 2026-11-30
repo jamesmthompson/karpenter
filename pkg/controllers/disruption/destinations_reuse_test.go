@@ -17,6 +17,8 @@ limitations under the License.
 package disruption_test
 
 import (
+	"time"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
@@ -99,6 +101,58 @@ var _ = Describe("Destinations reuse", func() {
 		ExpectPodsStateUpdated(pod)
 		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(2))
+	})
+})
+
+// Multi-node consolidation skips a search whose candidates haven't changed since it last found nothing.
+var _ = Describe("Multi-node consolidation skip", func() {
+	It("skips an unchanged search that found nothing, and searches again when a candidate changes", func() {
+		nodePool := test.NodePool(v1.NodePool{Spec: v1.NodePoolSpec{Disruption: v1.Disruption{
+			ConsolidateAfter:    v1.MustParseNillableDuration("0s"),
+			ConsolidationPolicy: v1.ConsolidationPolicyWhenEmptyOrUnderutilized,
+			Budgets:             []v1.Budget{{Nodes: "100%"}},
+		}}})
+		// Two nodes whose pods use the same host port: they can't share a node, so no multi-node move exists.
+		nodeClaims, nodes := test.NodeClaimsAndNodes(2, v1.NodeClaim{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+				v1.NodePoolLabelKey:            nodePool.Name,
+				corev1.LabelInstanceTypeStable: leastExpensiveInstance.Name,
+				v1.CapacityTypeLabelKey:        leastExpensiveOffering.Requirements.Get(v1.CapacityTypeLabelKey).Any(),
+				corev1.LabelTopologyZone:       leastExpensiveOffering.Requirements.Get(corev1.LabelTopologyZone).Any(),
+			}},
+			Status: v1.NodeClaimStatus{Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")}},
+		})
+		for _, nc := range nodeClaims {
+			nc.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
+		}
+		pods := test.Pods(2, test.PodOptions{HostPorts: []int32{8080}})
+		ExpectApplied(ctx, env.Client, nodePool, nodeClaims[0], nodes[0], nodeClaims[1], nodes[1], pods[0], pods[1])
+		ExpectManualBinding(ctx, env.Client, pods[0], nodes[0])
+		ExpectManualBinding(ctx, env.Client, pods[1], nodes[1])
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
+
+		multi := disruption.NewMultiNodeConsolidation(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
+		generate := func() []*disruption.Move {
+			// Something elsewhere changed, so the cluster-wide consolidated state doesn't skip the search.
+			env.Clock.Step(time.Second)
+			cluster.MarkUnconsolidated()
+			candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, multi.ShouldDisrupt, multi.Class(), queue)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(candidates).To(HaveLen(2))
+			moves, err := multi.Generate(ctx, map[string]int{nodePool.Name: 10}, candidates...)
+			Expect(err).ToNot(HaveOccurred())
+			return moves
+		}
+		disruption.ResetCounters()
+		Expect(generate()).To(BeEmpty())
+		Expect(disruption.Counters()["multinode-skipped-unchanged"]).To(BeEquivalentTo(0))
+		Expect(generate()).To(BeEmpty())
+		Expect(disruption.Counters()["multinode-skipped-unchanged"]).To(BeEquivalentTo(1))
+
+		// A candidate's pod changes: the search runs again.
+		ExpectPodsStateUpdated(pods[0])
+		Expect(generate()).To(BeEmpty())
+		Expect(disruption.Counters()["multinode-skipped-unchanged"]).To(BeEquivalentTo(1))
 	})
 })
 
