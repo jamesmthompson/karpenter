@@ -82,8 +82,10 @@ type view struct {
 	// nodes are a frozen view's nodes, copied from cluster state when it was made, or nil.
 	nodes map[string]*state.StateNode
 
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	entries map[viewKey]*entry
+	// computing are the values being computed now: a reader of one waits for it instead of computing it again.
+	computing map[viewKey]chan struct{}
 
 	competition competition
 
@@ -146,34 +148,52 @@ func (v *view) valid(e *entry, now time.Time) (state.Key, bool) {
 // get returns the value stored under k if it is still valid for a reader at now, or computes and stores it. equal
 // compares a reused value with a fresh one in shadow mode.
 func (v *view) get(k viewKey, now time.Time, compute func() (any, read, error), equal func(a, b any) bool) (any, error) {
-	v.mu.Lock()
-	e, ok := v.entries[k]
-	v.mu.Unlock()
-	if ok {
-		stale, valid := v.valid(e, now)
-		if valid {
-			if shadowEnabled() && !v.frozen {
-				v.shadow(k, e, now, compute, equal)
+	for {
+		v.mu.RLock()
+		e, ok := v.entries[k]
+		v.mu.RUnlock()
+		if ok {
+			stale, valid := v.valid(e, now)
+			if valid {
+				if shadowEnabled() && !v.frozen {
+					v.shadow(k, e, now, compute, equal)
+				}
+				return e.value, e.err
 			}
-			return e.value, e.err
+			if stale.Name == "clock" {
+				count("invalidations/clock")
+			} else {
+				countf("invalidations/%s", stale.Kind)
+			}
 		}
-		if stale.Name == "clock" {
-			count("invalidations/clock")
-		} else {
-			countf("invalidations/%s", stale.Kind)
+		// One reader computes; the others wait for it and look again.
+		v.mu.Lock()
+		if wait, busy := v.computing[k]; busy {
+			v.mu.Unlock()
+			<-wait
+			continue
 		}
+		if v.computing == nil {
+			v.computing = map[viewKey]chan struct{}{}
+		}
+		done := make(chan struct{})
+		v.computing[k] = done
+		v.mu.Unlock()
+
+		countf("view-recomputes/%s", k.kind)
+		ne := &entry{epoch: v.cluster.Epoch(), at: v.cluster.Version()}
+		val, r, err := compute()
+		ne.value, ne.err, ne.keys, ne.kinds = val, err, r.keys, r.kinds
+		if r.clock {
+			ne.until = now
+		}
+		v.mu.Lock()
+		v.entries[k] = ne
+		delete(v.computing, k)
+		v.mu.Unlock()
+		close(done)
+		return val, err
 	}
-	countf("view-recomputes/%s", k.kind)
-	ne := &entry{epoch: v.cluster.Epoch(), at: v.cluster.Version()}
-	val, r, err := compute()
-	ne.value, ne.err, ne.keys, ne.kinds = val, err, r.keys, r.kinds
-	if r.clock {
-		ne.until = now
-	}
-	v.mu.Lock()
-	v.entries[k] = ne
-	v.mu.Unlock()
-	return val, err
 }
 
 // shadow recomputes a reused value and records a mismatch. A value whose inputs changed while it was recomputed is
@@ -495,7 +515,8 @@ func (s *Snapshot) Budgets(ctx context.Context, reason v1.DisruptionReason) (map
 	out := make(map[string]int, len(pools.byName))
 	for name, np := range pools.byName {
 		val, err := s.v.get(viewKey{kind: "budget", a: string(reason), b: name}, s.now(), func() (any, read, error) {
-			b := disruptionBudgets(s.clock, []*v1.NodePool{np}, s.nodesOf(m.byPool[name]), reason)[name]
+			numNodes, disrupting := s.poolBudgetStats(name, m.byPool[name], reason)
+			b := max(np.MustGetAllowedDisruptions(s.clock, numNodes, reason)-disrupting, 0)
 			return b, read{keys: []state.Key{state.PoolKey(name), state.NodePoolSpecKey(name), state.NodeSetKey}, clock: true}, nil
 		}, func(a, b any) bool { return a.(int) == b.(int) })
 		if err != nil {
@@ -504,6 +525,33 @@ func (s *Snapshot) Budgets(ctx context.Context, reason v1.DisruptionReason) (map
 		out[name] = val.(int)
 	}
 	return out, nil
+}
+
+// poolBudgetStats counts a NodePool's nodes towards its disruption budgets and those already being disrupted
+// (NodePoolStatsFromNodes). The shared view reads them from cluster state, under its read lock and without copying
+// nodes; a frozen view reads its own copies.
+func (s *Snapshot) poolBudgetStats(pool string, ids []string, reason v1.DisruptionReason) (numNodes, disrupting int) {
+	add := func(n *state.StateNode) {
+		if n.Labels()[v1.NodePoolLabelKey] != pool {
+			return
+		}
+		if counts, disrupts := budgetFacts(n, reason); counts {
+			numNodes++
+			if disrupts {
+				disrupting++
+			}
+		}
+	}
+	if s.v.frozen {
+		for _, id := range ids {
+			if n, ok := s.v.nodes[id]; ok {
+				add(n)
+			}
+		}
+		return numNodes, disrupting
+	}
+	s.ch.cluster.ReadNodes(ids, add)
+	return numNodes, disrupting
 }
 
 // Totals returns each NodePool's total cost and disruption cost, the Balanced score's denominators, computed over every
@@ -754,8 +802,8 @@ func (r *Round) restart() {
 
 // readOf is what the stored value under k read, if there is one.
 func (s *Snapshot) readOf(k viewKey) read {
-	s.v.mu.Lock()
-	defer s.v.mu.Unlock()
+	s.v.mu.RLock()
+	defer s.v.mu.RUnlock()
 	e, ok := s.v.entries[k]
 	if !ok {
 		return read{}
