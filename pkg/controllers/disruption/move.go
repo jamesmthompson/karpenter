@@ -169,6 +169,11 @@ type Move struct {
 	// destKeys is what the move's last destinations check read, and destNodes the existing nodes it placed pods on.
 	destKeys  read
 	destNodes sets.Set[string]
+	destNeeds map[string]corev1.ResourceList
+	// checkedScore is the lowest Balanced score the move's balanced check last found, or its inequality re-scored.
+	checkedScore *float64
+	// balancedAllPools is whether the move's balanced check checks every NodePool it deletes from.
+	balancedAllPools bool
 }
 
 // Reason is the disruption reason the move's deletions are budgeted against (its generator's).
