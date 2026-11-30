@@ -179,7 +179,8 @@ NodePools, instance types, daemonsets and topology itself, as every simulation d
 - **pods** (3): before step 3 the sources are tainted and marked deleting, so only pods that don't tolerate the
   disruption taint (they bound before the taint landed) need a destination: one the move planned, or one a
   destinations check found. Pods that tolerate the taint are evicted, as today.
-- **balanced** (1, 2): the move's savings still pass the Balanced check against the snapshot's NodePool totals: in
+- **balanced** (1, 2): the move's savings, with its sources' current disruption cost (a source that lost pods
+  disrupts less), still pass the Balanced check against the view's NodePool totals: in
   Balanced NodePools for consolidation moves, in every NodePool for joint moves. The totals leave out in-flight
   NodeClaims.
 - **backoff** (1, 2): the move's NodePool is not in drift back-off.
@@ -227,8 +228,8 @@ The design is `scoped_invalidation_design.md` in the planner analysis notes. In 
   valid only at the instant they were computed: every check of an execution round reads at the round's start. The
   NodePools with their instance types, and the pending pods (which include capacity buffers' virtual pods and depend
   on volumes, which record no keys), are read again in every round.
-- **Stored passes** (results.go). `Check.Keys` says what a passing check read. Sources, destinations and balanced
-  store their passes on the move; `Move.Check` reuses one at a later step while it is valid. Budget, limits and
+- **Stored passes** (results.go). `Check.Keys` says what a passing check read. Sources, destinations, budget and
+  balanced store their passes on the move; `Move.Check` reuses one at a later step while it is valid. Limits and
   pending are cheap and always run; backoff and rebootable have no keys. When a key changed, a fingerprint of the
   fields the check read decides: nodes and pending pods have one, and a move's own sources leave out the disruption
   taint and condition its step 1 adds, so its own write doesn't make step 2 run its checks again. After a step's
@@ -242,6 +243,22 @@ The design is `scoped_invalidation_design.md` in the planner analysis notes. In 
   Destinations), and a pending pod that appears or changes and could be placed on one of them (its taints, tolerations,
   node selector and required node affinity, never capacity) invalidates those moves' passes. Competition between moves
   stays the footprint rule.
+- **One-direction inequalities** (monotone.go). When a stored pass's keys changed and the fingerprints differ, the
+  check's inequality decides before anything runs again: the pass recorded the quantities it relied on, and a change
+  that can only keep them true keeps it. Each check's entry in `monotone` says which direction it tolerates and what
+  falls back:
+
+  | Check | Kept when | Falls back to the full check |
+  |---|---|---|
+  | sources | pods only leave a source (its pods now are a subset of those it had, each unchanged; the node otherwise unchanged) | any other change to a source; a consolidation source left with no reschedulable pod; queue, NodePool, PDB, instance-type changes |
+  | destinations | pods leave a source or a destination, or a destination's allocatable grows: each destination's free allocatable (every resource, pods included) still covers what the move planned to place there. Less than that invalidates the pass, and the simulation runs again | label, taint, condition, mark or nomination changes on a destination; a new pod there with topology spread, pod (anti-)affinity, host ports or volumes; any pod change in a namespace of the move's pods with topology spread or pod (anti-)affinity; DRA (never stored); NodePool, instance-type, price, PDB, pending-pod changes |
+  | budget | the NodePools' remaining allowed disruptions still cover the move | NodePool changes |
+  | balanced | the score, re-scored from the move's savings, its sources' current disruption cost and the current totals, is still at or above the threshold | NodePool, instance-type and price changes |
+  | pods, limits, pending, backoff, rebootable | never kept by an inequality: pods runs once, the others are cheap or always read afresh | |
+
+  The cheap comparison decides first (free resources against what the move needs, the budget left against what it
+  needs, the score against the threshold); only a change it can't judge runs the full check or simulation. In shadow
+  mode every pass an inequality keeps is also checked in full, and any disagreement fails the test.
 - Planning reuses nothing across passes: generators read private snapshots.
 
 **Shadow mode** (test only, `disruption.EnableShadowMode`). Every value the view reuses and every pass a move reuses is
@@ -251,7 +268,9 @@ a spec that recorded one.
 
 **Counters** (`disruption.Counters`, for the benchmark and tests): `check-runs/<check>`, `check-reused/<check>`,
 `view-recomputes/<kind>`, `invalidations/<key kind>`, `fingerprint-matches/<kind>`, `step-reruns/<check>`,
-`claim-reruns`.
+`claim-reruns`, `multinode-skipped-unchanged`, and for the inequalities `inequality-comparisons/<check>` (passes an
+inequality judged), `inequality-cheap-comparisons/<check>`, `kept-by-inequality/<check>`,
+`broken-by-inequality/<check>` and `fallbacks-to-full/<check>`.
 
 ## Planning writes nothing
 

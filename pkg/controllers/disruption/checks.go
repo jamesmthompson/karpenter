@@ -25,6 +25,7 @@ import (
 
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
@@ -169,6 +170,7 @@ func (ch Checks) Budget() Check {
 		}
 		return r
 	}
+	c.store = true
 	return c
 }
 
@@ -323,7 +325,7 @@ func (ch Checks) destinations(ctx context.Context, s *Snapshot, m *Move) (sets.S
 	moving := sourcePods.Union(m.PendingPods())
 	if moving.Len() == 0 {
 		if !s.dry {
-			m.setDestinations(destinationReads(m, sources, nil, nil, nil), nil)
+			m.setDestinations(destinationReads(m, sources, nil, nil, nil), nil, nil)
 		}
 		return sets.New[string](), nil
 	}
@@ -353,7 +355,16 @@ func (ch Checks) destinations(ctx context.Context, s *Snapshot, m *Move) (sets.S
 		return used, nil
 	}
 	binds := lo.Filter(pending, func(p *corev1.Pod, _ int) bool { return m.PendingPods().Has(p.UID) })
-	m.setDestinations(destinationReads(m, sources, binds, *pdbs, used), used)
+	needs := map[string]corev1.ResourceList{}
+	for _, en := range results.ExistingNodes {
+		if id := NodeKey(en.StateNode); used.Has(id) {
+			pods := lo.Filter(en.Pods, func(p *corev1.Pod, _ int) bool { return moving.Has(p.UID) })
+			need := resources.RequestsForPods(pods...)
+			need[corev1.ResourcePods] = *resource.NewQuantity(int64(len(pods)), resource.DecimalSI)
+			needs[id] = need
+		}
+	}
+	m.setDestinations(destinationReads(m, sources, binds, *pdbs, used), used, needs)
 	placed := sets.New[types.UID]()
 	for _, pods := range append(lo.Map(results.ExistingNodes, func(en *pscheduling.ExistingNode, _ int) []*corev1.Pod { return en.Pods }),
 		lo.Map(results.NewNodeClaims, func(nc *pscheduling.NodeClaim, _ int) []*corev1.Pod { return nc.Pods })...) {
@@ -517,21 +528,13 @@ func (ch Checks) Pods() Check {
 // it deletes from if allPools, otherwise in those with the Balanced consolidation policy.
 func (ch Checks) Balanced(allPools bool) Check {
 	c := ch.check(CheckBalanced, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
-		pools := poolShares(m.Sources())
-		checked := lo.PickBy(pools, func(_ string, p poolShare) bool {
-			return allPools || p.nodePool.Spec.Disruption.ConsolidationPolicy.IsBalanced()
-		})
-		if len(checked) == 0 {
-			return nil
-		}
-		totals, err := s.Totals(ctx)
+		m.setBalancedAllPools(allPools)
+		approved, score, err := balancedScore(ctx, s, m, allPools, !s.dry)
 		if err != nil {
 			return err
 		}
-		for pool, r := range ScorePools(m.Savings(), m.Sources(), totals) {
-			if _, ok := checked[pool]; ok && !r.Approved() {
-				return fail("NodePool %s scores %.3f, below the threshold %.3f", pool, r.Score(), r.Threshold())
-			}
+		if !approved {
+			return fail("the move scores %.3f, below the Balanced threshold", score)
 		}
 		return nil
 	})
@@ -546,6 +549,35 @@ func (ch Checks) Balanced(allPools bool) Check {
 	}
 	c.store = true
 	return c
+}
+
+// balancedScore scores the move in the NodePools the balanced check checks (every NodePool it deletes from if
+// allPools, otherwise the Balanced ones) against the view's current totals, with its savings and its sources' current
+// disruption cost (a source that lost pods disrupts less), and reports whether every one approves and the lowest
+// score. A move with no checked NodePool is approved. record keeps the score on the move.
+func balancedScore(ctx context.Context, s *Snapshot, m *Move, allPools, record bool) (bool, float64, error) {
+	checked := lo.PickBy(poolShares(m.Sources()), func(_ string, p poolShare) bool {
+		return allPools || p.nodePool.Spec.Disruption.ConsolidationPolicy.IsBalanced()
+	})
+	if len(checked) == 0 {
+		return true, 0, nil
+	}
+	totals, err := s.Totals(ctx)
+	if err != nil {
+		return false, 0, err
+	}
+	sources := lo.Map(m.Sources(), func(src *Candidate, _ int) *Candidate {
+		if cur, err := s.Source(ctx, src, m.Class()); err == nil {
+			return cur
+		}
+		return src
+	})
+	scores := lo.PickBy(ScorePools(m.Savings(), sources, totals), func(pool string, _ ScoreResult) bool { _, ok := checked[pool]; return ok })
+	score := lowestScore(scores)
+	if record {
+		m.setCheckedScore(score)
+	}
+	return lo.EveryBy(lo.Values(scores), func(r ScoreResult) bool { return r.Approved() }), score, nil
 }
 
 // Backoff: none of the move's NodePools is backed off from drift after repeated failed replacements. The back-off
