@@ -68,8 +68,9 @@ stops at the first method that acts.
    aren't skipped forever. Each pass records whether the budget ran out, which methods it stopped in and which it
    didn't reach (`Controller.LastGeneration`, the pass's log line, and the counters below). By default
    (`ParallelGeneration`) the budgeted methods generate at once, after the methods without a budget, each against
-   the moves of those methods only; their moves join the plan in the methods' order. Planning writes nothing, and the
-   pass snapshot they share is safe for concurrent readers. With `ParallelGeneration` off they generate one after the
+   the moves of those methods only. Their moves join the plan in the methods' order, and a method's moves are dropped
+   when generating one after the other would have skipped it for the moves before it, so the plan is the one serial
+   generation makes. Planning writes nothing, and the pass snapshot they share is safe for concurrent readers. With `ParallelGeneration` off they generate one after the
    other in the order above.
 2. All the moves form one plan, which the executor ranks by `disruption.ExecutionOrder` (see "Which moves run") and
    walks in that order. Each move carries its generator's delay: 15s for emptiness and consolidation (today's
@@ -168,9 +169,10 @@ that is not initialized needs no budget, so a method with one always generates. 
 changes. When they do, the skipped method's moves would each have waited for those higher-ranked moves and then been
 stopped by their budget check or deferred; they would have run only if a higher-ranked move gave its share back (its
 predicate stopped it, it was deferred or failed) or the budget grew during the wait. Those fallbacks now wait for the
-next pass. Generating at once, a budgeted method sees only the moves of the methods without a budget (repair, static
-drift, drift), so only those can make it skip; generating one after the other, it also sees the earlier budgeted
-methods' moves (a multi-node move that saves more than any single-node move could makes single-node skip).
+next pass. Generating at once (`ParallelGeneration`), every budgeted method generates, and the rule is applied after:
+a method's moves are dropped when the moves before it, in the order above, would have made it skip. So the plan is the
+one generating one after the other makes: a multi-node move that needs the whole budget and saves more than any
+single-node move could still keeps single-node's moves out of the plan.
 
 ## What a predicate checks
 

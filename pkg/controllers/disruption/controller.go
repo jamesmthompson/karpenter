@@ -21,6 +21,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -254,7 +255,7 @@ func (c *Controller) reconcileMoves(ctx context.Context) (reconciler.Result, err
 	order := c.generationOrder()
 	defer func() { c.recordGeneration(order, budget, notReached) }()
 	// generate runs one method against the moves generated before it, under the pass's budget if it is budgeted.
-	generate := func(m Method, before []*Move) (moves []*Move, err error) {
+	generate := func(m Method, before []*Move) (moves []*Move, in skipInputs, err error) {
 		c.recordRun(fmt.Sprintf("%T", m))
 		gctx := ctx
 		if budget != nil && budgeted(m) {
@@ -264,10 +265,10 @@ func (c *Controller) reconcileMoves(ctx context.Context) (reconciler.Result, err
 				defer mu.Unlock()
 				notReached = append(notReached, m.ConsolidationType())
 				countf("generation-not-reached/%s", m.ConsolidationType())
-				return nil, nil
+				return nil, skipInputs{}, nil
 			}
 		}
-		return c.generate(gctx, m, before)
+		return c.generateFrom(gctx, m, before)
 	}
 	add := func(m Method, moves []*Move) {
 		for _, mv := range moves {
@@ -287,7 +288,7 @@ func (c *Controller) reconcileMoves(ctx context.Context) (reconciler.Result, err
 	// The methods without a budget come first in the order and generate one after the other.
 	first := lo.CountBy(order, func(m Method) bool { return !budgeted(m) })
 	for _, m := range order[:first] {
-		moves, err := generate(m, plan)
+		moves, _, err := generate(m, plan)
 		if err != nil {
 			return failed(m, err)
 		}
@@ -298,7 +299,7 @@ func (c *Controller) reconcileMoves(ctx context.Context) (reconciler.Result, err
 	}
 	if !c.parallelGeneration {
 		for _, m := range order[first:] {
-			moves, err := generate(m, plan)
+			moves, _, err := generate(m, plan)
 			if err != nil {
 				return failed(m, err)
 			}
@@ -307,22 +308,30 @@ func (c *Controller) reconcileMoves(ctx context.Context) (reconciler.Result, err
 	} else {
 		// The budgeted methods generate at once, each against the moves of the methods without a budget. Planning
 		// writes nothing, and the pass snapshot they share is safe for concurrent readers. Their moves join the plan
-		// in the methods' order.
+		// in the methods' order, and a method's moves are dropped if generating one after the other would have
+		// skipped it for the moves before it (skipGeneration), so the plan is the one serial generation makes.
 		budgetedMethods := order[first:]
 		before := append([]*Move(nil), plan...)
 		moves, errs := make([][]*Move, len(budgetedMethods)), make([]error, len(budgetedMethods))
+		inputs := make([]skipInputs, len(budgetedMethods))
 		var wg sync.WaitGroup
 		for i, m := range budgetedMethods {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				moves[i], errs[i] = generate(m, before)
+				moves[i], inputs[i], errs[i] = generate(m, before)
 			}()
 		}
 		wg.Wait()
 		for i, m := range budgetedMethods {
 			if errs[i] != nil {
 				return failed(m, errs[i])
+			}
+			if len(moves[i]) > 0 && skipGeneration(m, plan, inputs[i].budgets, inputs[i].candidates) {
+				countf("generation-skipped/%s", m.ConsolidationType())
+				log.FromContext(ctx).V(1).Info("dropping generated moves, higher-ranked moves of the pass need every NodePool's budget left",
+					"consolidation-type", m.ConsolidationType(), "moves", len(moves[i]))
+				continue
 			}
 			add(m, moves[i])
 		}
@@ -365,6 +374,19 @@ func (c *Controller) reconcileMoves(ctx context.Context) (reconciler.Result, err
 // methods generated: if the ones that outrank every move this method could make already need every NodePool's budget
 // left for it, the method doesn't generate (skipGeneration).
 func (c *Controller) generate(ctx context.Context, disruption Method, plan []*Move) ([]*Move, error) {
+	moves, _, err := c.generateFrom(ctx, disruption, plan)
+	return moves, err
+}
+
+// skipInputs are what skipGeneration reads of a method's generation: its candidates and the budgets it was given.
+type skipInputs struct {
+	candidates []*Candidate
+	budgets    map[string]int
+}
+
+// generateFrom is generate, and also returns what skipGeneration reads, so that moves generated at once can be
+// dropped as generating one after the other would have skipped them.
+func (c *Controller) generateFrom(ctx context.Context, disruption Method, plan []*Move) ([]*Move, skipInputs, error) {
 	defer metrics.Measure(EvaluationDurationSeconds, map[string]string{
 		metrics.ReasonLabel:    strings.ToLower(string(disruption.Reason())),
 		ConsolidationTypeLabel: disruption.ConsolidationType(),
@@ -377,7 +399,7 @@ func (c *Controller) generate(ctx context.Context, disruption Method, plan []*Mo
 		candidates, err = GetCandidates(ctx, c.cluster, c.kubeClient, c.recorder, c.clock, c.cloudProvider, disruption.ShouldDisrupt, disruption.Class(), c.queue)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("determining candidates, %w", err)
+		return nil, skipInputs{}, fmt.Errorf("determining candidates, %w", err)
 	}
 	EligibleNodes.Set(float64(len(candidates)), map[string]string{
 		metrics.ReasonLabel: strings.ToLower(string(disruption.Reason())),
@@ -385,23 +407,24 @@ func (c *Controller) generate(ctx context.Context, disruption Method, plan []*Mo
 
 	// If there are no candidates, move to the next disruption
 	if len(candidates) == 0 {
-		return nil, nil
+		return nil, skipInputs{}, nil
 	}
 	disruptionBudgetMapping, err := BuildDisruptionBudgetMapping(ctx, c.cluster, c.clock, c.kubeClient, c.cloudProvider, c.recorder, disruption.Reason())
 	if err != nil {
-		return nil, fmt.Errorf("building disruption budgets, %w", err)
+		return nil, skipInputs{}, fmt.Errorf("building disruption budgets, %w", err)
 	}
+	in := skipInputs{candidates: candidates, budgets: maps.Clone(disruptionBudgetMapping)}
 	if skipGeneration(disruption, plan, disruptionBudgetMapping, candidates) {
 		countf("generation-skipped/%s", disruption.ConsolidationType())
 		log.FromContext(ctx).V(1).Info("not generating, higher-ranked moves of the pass need every NodePool's budget left",
 			"reason", strings.ToLower(string(disruption.Reason())), "consolidation-type", disruption.ConsolidationType(), "candidates", len(candidates))
-		return nil, nil
+		return nil, in, nil
 	}
 	moves, err := disruption.Generate(ctx, disruptionBudgetMapping, candidates...)
 	if err != nil {
-		return nil, fmt.Errorf("computing disruption decision, %w", err)
+		return nil, in, fmt.Errorf("computing disruption decision, %w", err)
 	}
-	return lo.Filter(moves, func(m *Move, _ int) bool { return m.Decision() != NoOpDecision }), nil
+	return lo.Filter(moves, func(m *Move, _ int) bool { return m.Decision() != NoOpDecision }), in, nil
 }
 
 // boundedMethod is a method whose generation the controller may skip (skipGeneration): each of its moves removes some
