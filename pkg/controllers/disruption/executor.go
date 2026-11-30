@@ -52,11 +52,14 @@ type Executor struct {
 	inflight map[uuid.UUID]*Move
 	// checkMu serializes the step-1 checks that claim destinations, and the claiming.
 	checkMu sync.Mutex
+	// claimedAt is the cluster state version at which each node was last claimed into an executing move's footprint
+	// (claim). It is cleared when no move is executing, since only executing moves check.
+	claimedAt map[string]uint64
 }
 
 // NewExecutor returns an executor whose rounds take their snapshots with checks.
 func NewExecutor(checks Checks) *Executor {
-	e := &Executor{checks: checks, inflight: map[uuid.UUID]*Move{}}
+	e := &Executor{checks: checks, inflight: map[uuid.UUID]*Move{}, claimedAt: map[string]uint64{}}
 	e.cond = sync.NewCond(&e.mu)
 	return e
 }
@@ -101,6 +104,13 @@ func (o Outcome) String() string {
 // budgets allow (admit).
 func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...Outcome) Outcome {
 	round := newRound(e.checks, e.executingNodes)
+	round.claim = e.claim
+	// The moves' checks before steps 1 and 2 are done when the round ends; their destinations need no more pushing.
+	defer func() {
+		for _, m := range moves {
+			sharedView(e.checks.cluster).unwatch(m)
+		}
+	}()
 	if lo.SomeBy(moves, scored) {
 		if totals, err := round.Snapshot(ctx).Totals(ctx); err == nil {
 			score(moves, totals)
@@ -255,11 +265,34 @@ func (e *Executor) check(ctx context.Context, round *Round, m *Move) error {
 	if !runsBefore(m.Predicate, StepTaint) {
 		return nil
 	}
-	if claims(m.Predicate) {
-		e.checkMu.Lock()
-		defer e.checkMu.Unlock()
-	}
 	return m.Check(ctx, round.Snapshot(ctx), StepTaint)
+}
+
+// claim is the optimistic claim a destinations check makes before step 1: under the executor's lock, it refuses nodes
+// another executing move uses (the move stops) and nodes claimed since the check's simulation began at version at
+// (the check runs again), and otherwise claims the nodes into the move's footprint. Destinations checks run in
+// parallel; only this is serialized.
+func (e *Executor) claim(m *Move, used sets.Set[string], at uint64) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	taken := sets.New[string]()
+	for id, other := range e.inflight {
+		if id != m.ID {
+			taken = taken.Union(other.Footprint().Nodes().Intersection(used))
+		}
+	}
+	if taken.Len() > 0 {
+		return fail("the move's pods were placed on nodes another executing move is using: %v", sets.List(taken))
+	}
+	if since := lo.Filter(sets.List(used), func(n string, _ int) bool { return e.claimedAt[n] > at }); len(since) > 0 {
+		return &claimedSinceError{nodes: since}
+	}
+	v := e.checks.cluster.Version()
+	for n := range used {
+		e.claimedAt[n] = v
+	}
+	m.Claim(used)
+	return nil
 }
 
 // executingNodes returns the existing nodes the moves executing now, other than self, use.
@@ -353,6 +386,9 @@ func (e *Executor) release(m *Move) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	delete(e.inflight, m.ID)
+	if len(e.inflight) == 0 {
+		e.claimedAt = map[string]uint64{}
+	}
 	e.cond.Broadcast()
 }
 

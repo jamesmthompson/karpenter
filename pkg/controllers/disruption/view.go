@@ -85,6 +85,8 @@ type view struct {
 	mu      sync.Mutex
 	entries map[viewKey]*entry
 
+	competition competition
+
 	// syncMu guards what sync last saw of inputs whose informers aren't running.
 	syncMu    sync.Mutex
 	seenPools map[string]string
@@ -108,7 +110,9 @@ func sharedView(cluster *state.Cluster) *view {
 }
 
 func newView(cluster *state.Cluster, frozen bool) *view {
-	return &view{cluster: cluster, frozen: frozen, entries: map[viewKey]*entry{}}
+	v := &view{cluster: cluster, frozen: frozen, entries: map[viewKey]*entry{}}
+	v.competition.cursor = cluster.Version()
+	return v
 }
 
 // frozenView is a private view of the cluster's nodes as they are now, copied at once, like a snapshot.
@@ -206,6 +210,8 @@ type Snapshot struct {
 	executing func(self uuid.UUID) sets.Set[string]
 	// dry marks a snapshot that shadow mode reruns a check against: the check must not change the move.
 	dry bool
+	// claimer claims destinations for an execution round's snapshot (Executor.claim).
+	claimer func(m *Move, used sets.Set[string], at uint64) error
 }
 
 type poolUsage struct {
@@ -710,6 +716,8 @@ type Round struct {
 	checks Checks
 	// executing returns the existing nodes the moves executing now, other than the given one, use.
 	executing func(self uuid.UUID) sets.Set[string]
+	// claim claims destinations into a move's footprint (Executor.claim).
+	claim func(m *Move, used sets.Set[string], at uint64) error
 	// rank is each move's position in the round's ExecutionOrder, and awaiting the moves that will ask for budget and
 	// haven't been admitted yet. The executor's lock guards both.
 	rank     map[*Move]int
@@ -735,6 +743,7 @@ func (r *Round) Snapshot(ctx context.Context) *Snapshot {
 	if r.executing != nil {
 		s.executing = r.executing
 	}
+	s.claimer = r.claim
 	return s
 }
 
@@ -757,6 +766,132 @@ func (s *Snapshot) readOf(k viewKey) read {
 	return read{keys: e.keys, kinds: e.kinds, clock: !e.until.IsZero()}
 }
 
-// pushPendingChanges invalidates the stored destinations passes that pending pods changed since they were stored may
-// compete with.
-func (v *view) pushPendingChanges(context.Context, *Snapshot) {}
+// competition is the push side of invalidation: the existing nodes stored destinations passes placed their moves' pods
+// on (the footprints' Destinations), each with the moves and the version their pass was read at. A pending pod that
+// appears or changes and could compete for one of those nodes invalidates those moves' passes. cursor is the last
+// version of the pending-pod change log already pushed.
+type competition struct {
+	mu     sync.Mutex
+	cursor uint64
+	byNode map[string]map[*Move]uint64
+}
+
+// watchDestinations indexes a move's stored destinations pass, read at version at, by the nodes it placed pods on.
+// Changes between at and the cursor were pushed before the move was indexed, so they are tested against it now.
+func (v *view) watchDestinations(ctx context.Context, s *Snapshot, m *Move, nodes sets.Set[string], at uint64) {
+	c := &v.competition
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v.unwatchLocked(m)
+	if nodes.Len() == 0 {
+		return
+	}
+	changes, complete := v.cluster.PendingChangesSince(at)
+	if !complete {
+		m.invalidate(CheckDestinations)
+		return
+	}
+	for _, p := range s.pendingPods(ctx, lo.Filter(changes, func(ch state.PendingChange, _ int) bool { return ch.Version <= c.cursor })) {
+		if lo.SomeBy(nodes.UnsortedList(), func(n string) bool { sn, _ := s.node(n); return competes(p, sn) }) {
+			m.invalidate(CheckDestinations)
+			return
+		}
+	}
+	if c.byNode == nil {
+		c.byNode = map[string]map[*Move]uint64{}
+	}
+	for n := range nodes {
+		if c.byNode[n] == nil {
+			c.byNode[n] = map[*Move]uint64{}
+		}
+		c.byNode[n][m] = at
+	}
+}
+
+// unwatch drops a move from the index, once its checks before steps 1 and 2 are done.
+func (v *view) unwatch(m *Move) {
+	v.competition.mu.Lock()
+	defer v.competition.mu.Unlock()
+	v.unwatchLocked(m)
+}
+
+func (v *view) unwatchLocked(m *Move) {
+	for n, moves := range v.competition.byNode {
+		delete(moves, m)
+		if len(moves) == 0 {
+			delete(v.competition.byNode, n)
+		}
+	}
+}
+
+// pushPendingChanges pushes the pending-pod changes since the cursor through the index: a pod that is still pending
+// and could compete for an indexed node (competes) invalidates the passes of that node's moves read before the change.
+// If the change log no longer reaches back to the cursor, every indexed pass is invalidated.
+func (v *view) pushPendingChanges(ctx context.Context, s *Snapshot) {
+	c := &v.competition
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	changes, complete := v.cluster.PendingChangesSince(c.cursor)
+	if len(changes) > 0 {
+		c.cursor = changes[len(changes)-1].Version
+	}
+	if !complete {
+		for _, moves := range c.byNode {
+			for m := range moves {
+				m.invalidate(CheckDestinations)
+			}
+		}
+		c.byNode = nil
+		return
+	}
+	if len(c.byNode) == 0 {
+		return
+	}
+	latest := map[types.NamespacedName]uint64{}
+	for _, ch := range changes {
+		latest[ch.Pod] = ch.Version
+	}
+	for _, p := range s.pendingPods(ctx, changes) {
+		version := latest[client.ObjectKeyFromObject(p)]
+		for n, moves := range c.byNode {
+			sn, _ := s.node(n)
+			if !competes(p, sn) {
+				continue
+			}
+			for m, at := range moves {
+				if version > at {
+					count("invalidations/competing-pending-pod-pushed")
+					m.invalidate(CheckDestinations)
+					delete(moves, m)
+				}
+			}
+		}
+	}
+}
+
+// pendingPods returns the pods named by changes that exist and are still unbound. A pod that was deleted or bound
+// can only free room on the indexed nodes, or changed a node's key if it bound to one.
+func (s *Snapshot) pendingPods(ctx context.Context, changes []state.PendingChange) []*corev1.Pod {
+	var out []*corev1.Pod
+	for _, nn := range lo.Uniq(lo.Map(changes, func(ch state.PendingChange, _ int) types.NamespacedName { return ch.Pod })) {
+		p := &corev1.Pod{}
+		if err := s.ch.kubeClient.Get(ctx, nn, p); err != nil || p.Spec.NodeName != "" {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// claim claims the existing nodes a destinations check placed a move's pods on into its footprint. An execution
+// round's snapshots claim through the executor (Executor.claim); outside a round nothing else executes.
+func (s *Snapshot) claim(m *Move, used sets.Set[string], at uint64) error {
+	if s.claimer != nil {
+		return s.claimer(m, used, at)
+	}
+	if taken := used.Intersection(s.executing(m.ID)); taken.Len() > 0 {
+		return fail("the move's pods were placed on nodes another executing move is using: %v", sets.List(taken))
+	}
+	m.Claim(used)
+	return nil
+}
