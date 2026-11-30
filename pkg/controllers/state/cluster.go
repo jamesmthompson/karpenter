@@ -153,6 +153,18 @@ func (c *Cluster) DeepCopyNode(providerID string) *StateNode {
 	return nil
 }
 
+// ReadNodes calls fn for each state node with one of providerIDs, under cluster state's read lock. fn must not keep
+// the node or change it.
+func (c *Cluster) ReadNodes(providerIDs []string, fn func(*StateNode)) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, id := range providerIDs {
+		if n, ok := c.nodes[id]; ok {
+			fn(n)
+		}
+	}
+}
+
 // NodeMembers returns the provider ID of every state node with its NodePool ("" for none), without copying nodes.
 func (c *Cluster) NodeMembers() map[string]string {
 	c.mu.RLock()
