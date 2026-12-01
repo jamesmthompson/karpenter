@@ -1,0 +1,132 @@
+//go:build test_instrument || test_performance
+
+/*
+Copyright The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+package disruption
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"sync/atomic"
+)
+
+// This file is built only for tests (-tags test_instrument) and the benchmark (-tags test_performance). Without
+// those tags, instrument_off.go turns every call below into nothing.
+
+// Counters: how often each check ran, and what generation did. They are process-wide.
+//
+//   - check-runs/<check>: a check ran.
+//   - claim-reruns, multinode-skipped-unchanged, generation-*: see the README's "Counters".
+var counters sync.Map // string -> *atomic.Int64
+
+func count(name string) {
+	c, ok := counters.Load(name)
+	if !ok {
+		c, _ = counters.LoadOrStore(name, &atomic.Int64{})
+	}
+	c.(*atomic.Int64).Add(1)
+}
+
+func countf(format string, args ...any) { count(fmt.Sprintf(format, args...)) }
+
+// Counters returns the counters' values.
+func Counters() map[string]int64 {
+	out := map[string]int64{}
+	counters.Range(func(k, v any) bool {
+		out[k.(string)] = v.(*atomic.Int64).Load()
+		return true
+	})
+	return out
+}
+
+// CounterNames returns the counters' names, sorted.
+func CounterNames() []string {
+	var out []string
+	counters.Range(func(k, _ any) bool {
+		out = append(out, k.(string))
+		return true
+	})
+	sort.Strings(out)
+	return out
+}
+
+// ResetCounters sets every counter to 0.
+func ResetCounters() {
+	counters.Range(func(k, _ any) bool {
+		counters.Delete(k)
+		return true
+	})
+}
+
+// Shadow mode: every check that fails is run again with a fresh reader that writes nothing, and every budget read
+// recounts every NodePool's nodes; a fresh pass, or a recount that differs from the kept counts, is a mismatch. A
+// suite turns it on (EnableShadowMode) and fails a spec that recorded a mismatch (ShadowMismatches).
+var (
+	shadowOn         atomic.Bool
+	shadowMu         sync.Mutex
+	shadowMismatches []string
+	shadowCompared   atomic.Int64
+)
+
+// EnableShadowMode turns shadow mode on or off.
+func EnableShadowMode(on bool) { shadowOn.Store(on) }
+
+func shadowMismatch(format string, args ...any) {
+	shadowMu.Lock()
+	defer shadowMu.Unlock()
+	shadowMismatches = append(shadowMismatches, fmt.Sprintf(format, args...))
+}
+
+// ShadowMismatches returns the mismatches recorded since the last call, and how many comparisons were made, and
+// clears both.
+func ShadowMismatches() ([]string, int64) {
+	shadowMu.Lock()
+	defer shadowMu.Unlock()
+	out := shadowMismatches
+	shadowMismatches = nil
+	return out, shadowCompared.Swap(0)
+}
+
+// shadowCheckFailed runs a check that failed again with a fresh reader, writing nothing, and records a mismatch if it
+// passes there: nothing a move carries from earlier may make a check fail that a fresh check passes. A destinations
+// failure that comes from the claim (another move holds the nodes) is not compared, since a check run without
+// claiming can't see it.
+func shadowCheckFailed(ctx context.Context, s *Reader, m *Move, c Check, step Step, err error) {
+	var refused *claimRefusedError
+	if !shadowOn.Load() || s == nil || s.dry || errors.As(err, &refused) {
+		return
+	}
+	fresh := s.ch.Reader()
+	fresh.executing, fresh.dry = s.executing, true
+	shadowCompared.Add(1)
+	if c.Run(ctx, fresh, m, step) == nil {
+		shadowMismatch("check %s of move %s before step %s failed (%v), a fresh check passes", c.Name, m.ID, step, err)
+	}
+}
+
+// shadowBudgetRead recounts every NodePool's nodes at a budget read and records a mismatch with the kept counts.
+func shadowBudgetRead(s *Reader) {
+	if !shadowOn.Load() {
+		return
+	}
+	shadowCompared.Add(1)
+	if err := s.ch.cluster.VerifyBudgetCounts(); err != nil {
+		shadowMismatch("budget counts: %v", err)
+	}
+}

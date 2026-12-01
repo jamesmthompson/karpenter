@@ -93,9 +93,9 @@ var _ = Describe("Emptiness", func() {
 			moves, err := emptiness.Generate(ctx, map[string]int{nodePool.Name: 10}, candidates...)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(moves).To(HaveLen(1))
-			disruption.ResetCounters()
+			resetCounters()
 			Expect(moves[0].Check(ctx, nil, disruption.StepTaint)).To(Succeed())
-			Expect(disruption.Counters()["check-runs/sources"]).To(BeEquivalentTo(1))
+			expectCounter("check-runs/sources", 1)
 
 			// The move's own step 1: the disruption taint. The node is still a candidate of the move's class.
 			node = ExpectExists(ctx, env.Client, node)
@@ -103,7 +103,7 @@ var _ = Describe("Emptiness", func() {
 			ExpectApplied(ctx, env.Client, node)
 			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
 			Expect(moves[0].Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
-			Expect(disruption.Counters()["check-runs/sources"]).To(BeEquivalentTo(2))
+			expectCounter("check-runs/sources", 2)
 
 			// A pod binds: the node is no longer empty.
 			pod := test.Pod()
@@ -112,7 +112,7 @@ var _ = Describe("Emptiness", func() {
 			ExpectPodsStateUpdated(pod)
 			err = moves[0].Check(ctx, nil, disruption.StepLaunch)
 			Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckSources), "%v", err)
-			Expect(disruption.Counters()["check-runs/sources"]).To(BeEquivalentTo(3))
+			expectCounter("check-runs/sources", 3)
 		})
 	})
 	Context("Metrics", func() {
@@ -438,10 +438,10 @@ var _ = Describe("Emptiness", func() {
 			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, nodeClaim2, node2)
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node, node2}, []*v1.NodeClaim{nodeClaim, nodeClaim2})
-			disruption.ResetCounters()
+			resetCounters()
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			Expect(disruption.Counters()["generation-skipped/empty"]).To(BeEquivalentTo(1))
+			expectCounter("generation-skipped/empty", 1)
 			moves := queue.GetMoves()
 			Expect(moves).To(HaveLen(1))
 			Expect(moves[0].Reason()).To(Equal(v1.DisruptionReasonDrifted))
@@ -454,10 +454,10 @@ var _ = Describe("Emptiness", func() {
 			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, nodeClaim2, node2)
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node, node2}, []*v1.NodeClaim{nodeClaim, nodeClaim2})
-			disruption.ResetCounters()
+			resetCounters()
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			Expect(disruption.Counters()).ToNot(HaveKey("generation-skipped/empty"))
+			expectCounter("generation-skipped/empty", 0)
 			moves := queue.GetMoves()
 			Expect(lo.Map(moves, func(m *disruption.Move, _ int) v1.DisruptionReason { return m.Reason() })).To(
 				ConsistOf(v1.DisruptionReasonDrifted, v1.DisruptionReasonEmpty))

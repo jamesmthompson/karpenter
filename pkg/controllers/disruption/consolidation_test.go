@@ -4697,10 +4697,10 @@ var _ = Describe("Consolidation", func() {
 				ExpectManualBinding(ctx, env.Client, pods[i], nodes[i])
 			}
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{nodes[0], nodes[1], nodes[2]}, []*v1.NodeClaim{nodeClaims[0], nodeClaims[1], nodeClaims[2]})
-			disruption.ResetCounters()
+			resetCounters()
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			Expect(disruption.Counters()["generation-skipped/single"]).To(BeEquivalentTo(1))
+			expectCounter("generation-skipped/single", 1)
 			moves := queue.GetMoves()
 			Expect(moves).To(HaveLen(1))
 			Expect(moves[0].ConsolidationType()).To(Equal("multi"))

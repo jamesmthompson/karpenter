@@ -78,9 +78,9 @@ var _ = Describe("Destinations before each step", func() {
 		move = moves[0]
 		Expect(move.Sources()).To(HaveLen(1))
 		dest = otherNode(nodes, move.Sources()[0].Name())
-		disruption.ResetCounters()
+		resetCounters()
 		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
-		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(1))
+		expectCounter("check-runs/destinations", 1)
 	})
 
 	It("passes again when an unrelated pending pod appears, simulating again", func() {
@@ -88,14 +88,14 @@ var _ = Describe("Destinations before each step", func() {
 		ExpectApplied(ctx, env.Client, pod)
 		ExpectPodsStateUpdated(pod)
 		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
-		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(2))
+		expectCounter("check-runs/destinations", 2)
 	})
 	It("passes again when a pending pod that could compete for the destination appears", func() {
 		pod := test.UnschedulablePod()
 		ExpectApplied(ctx, env.Client, pod)
 		ExpectPodsStateUpdated(pod)
 		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
-		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(2))
+		expectCounter("check-runs/destinations", 2)
 	})
 	It("passes again when a pod binds to the destination and leaves the room the move needs", func() {
 		pod := test.Pod()
@@ -103,7 +103,7 @@ var _ = Describe("Destinations before each step", func() {
 		ExpectManualBinding(ctx, env.Client, pod, dest)
 		ExpectPodsStateUpdated(pod)
 		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
-		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(2))
+		expectCounter("check-runs/destinations", 2)
 	})
 	It("agrees with a check on a fresh snapshot, through random changes to the destination and pending pods", func() {
 		// Shadow mode runs every failing check again on a fresh snapshot; a disagreement fails the spec.
@@ -147,7 +147,7 @@ var _ = Describe("Destinations before each step", func() {
 			}
 			_ = move.Check(ctx, nil, disruption.StepLaunch)
 		}
-		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(31))
+		expectCounter("check-runs/destinations", 31)
 	})
 	It("runs the simulation again when the destination's taints change", func() {
 		dest = ExpectExists(ctx, env.Client, dest)
@@ -198,16 +198,16 @@ var _ = Describe("Multi-node consolidation skip", func() {
 			Expect(err).ToNot(HaveOccurred())
 			return moves
 		}
-		disruption.ResetCounters()
+		resetCounters()
 		Expect(generate()).To(BeEmpty())
-		Expect(disruption.Counters()["multinode-skipped-unchanged"]).To(BeEquivalentTo(0))
+		expectCounter("multinode-skipped-unchanged", 0)
 		Expect(generate()).To(BeEmpty())
-		Expect(disruption.Counters()["multinode-skipped-unchanged"]).To(BeEquivalentTo(1))
+		expectCounter("multinode-skipped-unchanged", 1)
 
 		// A candidate's pod changes: the search runs again.
 		ExpectPodsStateUpdated(pods[0])
 		Expect(generate()).To(BeEmpty())
-		Expect(disruption.Counters()["multinode-skipped-unchanged"]).To(BeEquivalentTo(1))
+		expectCounter("multinode-skipped-unchanged", 1)
 	})
 })
 
@@ -270,9 +270,9 @@ var _ = Describe("Checks against changes to the move's nodes", func() {
 		Expect(moves).To(HaveLen(1))
 		move = moves[0]
 		Expect(move.Sources()[0].Name()).To(Equal(nodes[0].Name))
-		disruption.ResetCounters()
+		resetCounters()
 		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
-		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(1), "%v", disruption.Counters())
+		expectCounter("check-runs/destinations", 1)
 	}
 
 	It("passes again when two of its source's three pods are deleted", func() {
@@ -282,10 +282,9 @@ var _ = Describe("Checks against changes to the move's nodes", func() {
 			ExpectPodsStateUpdated(p)
 		}
 		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
-		counters := disruption.Counters()
-		Expect(counters["check-runs/destinations"]).To(BeEquivalentTo(2), "%v", counters)
-		Expect(counters["check-runs/sources"]).To(BeEquivalentTo(2))
-		Expect(counters["check-runs/balanced"]).To(BeEquivalentTo(2))
+		expectCounter("check-runs/destinations", 2)
+		expectCounter("check-runs/sources", 2)
+		expectCounter("check-runs/balanced", 2)
 	})
 	It("scores the move with current prices: a source that became nearly free fails the balanced check", func() {
 		setup(v1.ConsolidationPolicyBalanced, test.PodOptions{})
@@ -318,7 +317,7 @@ var _ = Describe("Checks against changes to the move's nodes", func() {
 		ExpectPodsStateUpdated(big)
 		err := move.Check(ctx, nil, disruption.StepLaunch)
 		Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckDestinations), "%v", err)
-		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(2))
+		expectCounter("check-runs/destinations", 2)
 	})
 	It("passes again when a pod changes in the namespace of the move's topology-spread pods", func() {
 		labels := map[string]string{"app": "spread"}
@@ -330,6 +329,6 @@ var _ = Describe("Checks against changes to the move's nodes", func() {
 		ExpectManualBinding(ctx, env.Client, other, nodes[1])
 		ExpectPodsStateUpdated(other)
 		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
-		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(2))
+		expectCounter("check-runs/destinations", 2)
 	})
 })

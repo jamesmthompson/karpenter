@@ -20,7 +20,7 @@ package perf_test
 
 // The scoped-invalidation branch's side of the benchmark: the disruption controller built through the planner as
 // newController in pkg/controllers/disruption/validation_test.go builds it, with the 15s wait set to 0 (WithDelay(0)).
-// The pass also reports the disruption package's counters (disruption.Counters): check runs and reuses, the view's
+// The pass also reports the disruption package's counters (disruption.Counters): check runs and
 // recomputes, and invalidations by key kind.
 
 import (
@@ -71,7 +71,7 @@ func (t *timedMethod) Generate(ctx context.Context, budgets map[string]int, cand
 				continue
 			}
 			inner, check := c.Run, c.Name
-			c.Run = func(ctx context.Context, s *disruption.Snapshot, m *disruption.Move, step disruption.Step) error {
+			c.Run = func(ctx context.Context, s *disruption.Reader, m *disruption.Move, step disruption.Step) error {
 				start := time.Now()
 				err := inner(ctx, s, m, step)
 				t.st.add(fmt.Sprintf("check/%s/%s", check, step), time.Since(start))

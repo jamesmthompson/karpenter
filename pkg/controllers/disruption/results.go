@@ -18,7 +18,6 @@ package disruption
 
 import (
 	"context"
-	"errors"
 
 	"github.com/samber/lo"
 )
@@ -46,29 +45,10 @@ func (m *Move) runCheck(ctx context.Context, s *Reader, c Check, step Step) erro
 	countf("check-runs/%s", c.Name)
 	if err := c.Run(ctx, s, m, step); err != nil {
 		if f, ok := lo.ErrorsAs[*checkFailure](err); ok {
-			if shadowEnabled() && s != nil && !s.dry {
-				shadowFailure(ctx, s, m, c, step, f.err)
-			}
+			shadowCheckFailed(ctx, s, m, c, step, f.err)
 			return &PredicateError{Check: c.Name, Step: step, Err: f.err}
 		}
 		return err
 	}
 	return nil
-}
-
-// shadowFailure runs a check that failed again against a fresh, private snapshot of the cluster with the same clock,
-// writing nothing, and records a mismatch if it passes there: nothing read from earlier may make a check fail that a
-// fresh check passes. A destinations failure that comes from the claim (another move holds the nodes) is not compared,
-// since a check run without claiming can't see it.
-func shadowFailure(ctx context.Context, s *Reader, m *Move, c Check, step Step, err error) {
-	var refused *claimRefusedError
-	if errors.As(err, &refused) {
-		return
-	}
-	fresh := s.ch.Reader()
-	fresh.executing, fresh.dry = s.executing, true
-	shadowCompared.Add(1)
-	if c.Run(ctx, fresh, m, step) == nil {
-		shadowMismatch("check %s of move %s before step %s failed (%v), a fresh check passes", c.Name, m.ID, step, err)
-	}
 }

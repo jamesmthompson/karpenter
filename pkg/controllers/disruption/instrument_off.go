@@ -1,0 +1,28 @@
+//go:build !test_instrument && !test_performance
+
+/*
+Copyright The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+package disruption
+
+import "context"
+
+// Without the test_instrument or test_performance build tag, the counters and shadow mode (instrument.go) are
+// nothing.
+
+func count(string)                                                          {}
+func countf(string, ...any)                                                 {}
+func shadowCheckFailed(context.Context, *Reader, *Move, Check, Step, error) {}
+func shadowBudgetRead(*Reader)                                              {}
