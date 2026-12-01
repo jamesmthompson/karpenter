@@ -18,7 +18,10 @@ package disruption
 
 import (
 	"context"
+	"slices"
 	"time"
+
+	"github.com/samber/lo"
 
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -42,9 +45,11 @@ func BuildDisruptionBudgetMapping(ctx context.Context, cluster *state.Cluster, c
 	return NewChecks(clk, cluster, kubeClient, nil, cloudProvider, recorder, nil, nil).planningReader().PlanningBudgets(ctx, reason)
 }
 
-// NodePoolStats counts every node of cluster state towards its NodePool's disruption budgets (NodePoolStatsFromNodes).
+// NodePoolStats recounts every node of cluster state towards its NodePool's disruption budgets (state.CountBudgets).
 func NodePoolStats(cluster *state.Cluster, reason v1.DisruptionReason) (numNodes, disrupting map[string]int) {
-	return NodePoolStatsFromNodes(cluster.DeepCopyNodes(), reason)
+	counts := state.CountBudgets(slices.Values(cluster.DeepCopyNodes()))
+	return lo.MapValues(counts, func(c state.BudgetCount, _ string) int { return c.Nodes }),
+		lo.MapValues(counts, func(c state.BudgetCount, _ string) int { return c.DisruptingFor(reason) })
 }
 
 // WithSpentGenerationBudget is ctx with a pass's generation budget that is already spent, for specs that call a

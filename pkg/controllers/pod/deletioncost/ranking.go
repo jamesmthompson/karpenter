@@ -19,6 +19,7 @@ package deletioncost
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/samber/lo"
@@ -68,9 +69,9 @@ func RankNodes(ctx context.Context, kubeClient client.Client, clk clock.Clock, n
 	normal := groups[partitionNormal]
 	cleanupOnly := groups[partitionCleanupOnly]
 
+	counts := state.CountBudgets(slices.Values(nodes))
 	budgetFor := func(reason v1.DisruptionReason) map[string]int {
-		numNodes, disrupting := disruption.NodePoolStatsFromNodes(nodes, reason)
-		return disruption.NodePoolBudgetMap(ctx, clk, nodePoolMap, numNodes, disrupting, reason)
+		return disruption.NodePoolBudgetMap(clk, nodePoolMap, counts, reason)
 	}
 	driftBudget := budgetFor(v1.DisruptionReasonDrifted)
 	consolidationBudget := budgetFor(v1.DisruptionReasonUnderutilized)

@@ -279,11 +279,15 @@ func (s *Reader) budgetsOf(pools map[string]*v1.NodePool, reason v1.DisruptionRe
 	shadowBudgetRead(s)
 	out := make(map[string]poolBudget, len(pools))
 	for name, np := range pools {
-		count := s.ch.cluster.BudgetCount(name)
-		out[name] = poolBudget{nodePool: np, allowed: np.MustGetAllowedDisruptions(s.ch.clock, count.Nodes, reason),
-			nodes: count.Nodes, busy: count.DisruptingFor(reason)}
+		out[name] = newPoolBudget(np, s.ch.clock, s.ch.cluster.BudgetCount(name), reason)
 	}
 	return out
+}
+
+// newPoolBudget is a NodePool's budget for reason, with its nodes counted as count.
+func newPoolBudget(np *v1.NodePool, clk clock.Clock, count state.BudgetCount, reason v1.DisruptionReason) poolBudget {
+	return poolBudget{nodePool: np, allowed: np.MustGetAllowedDisruptions(clk, count.Nodes, reason), nodes: count.Nodes,
+		busy: count.DisruptingFor(reason)}
 }
 
 // Totals returns the total cost and disruption cost of each NodePool that inPool accepts (every NodePool if inPool is

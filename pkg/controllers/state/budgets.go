@@ -18,6 +18,8 @@ package state
 
 import (
 	"fmt"
+	"iter"
+	"maps"
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
@@ -192,20 +194,27 @@ func (c *Cluster) BudgetCount(nodePool string) BudgetCount {
 	return c.budgets.byPool[nodePool]
 }
 
+// CountBudgets counts nodes into their NodePools' BudgetCounts from scratch. It is the one recount: VerifyBudgetCounts
+// compares the kept counts with it, and pod deletion cost ranking counts with it.
+func CountBudgets(nodes iter.Seq[*StateNode]) map[string]BudgetCount {
+	out := map[string]BudgetCount{}
+	for n := range nodes {
+		pool := n.Labels()[v1.NodePoolLabelKey]
+		count := out[pool]
+		count.add(n.BudgetFacts(), 1)
+		if count != (BudgetCount{}) {
+			out[pool] = count
+		}
+	}
+	return out
+}
+
 // VerifyBudgetCounts recounts every NodePool's BudgetCount from the state nodes and returns an error if a kept count
-// differs. Shadow mode calls it.
+// differs. Shadow mode and the specs call it.
 func (c *Cluster) VerifyBudgetCounts() error {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	fresh := map[string]BudgetCount{}
-	for _, n := range c.nodes {
-		pool := n.Labels()[v1.NodePoolLabelKey]
-		count := fresh[pool]
-		count.add(n.BudgetFacts(), 1)
-		if count != (BudgetCount{}) {
-			fresh[pool] = count
-		}
-	}
+	fresh := CountBudgets(maps.Values(c.nodes))
 	c.budgets.mu.Lock()
 	defer c.budgets.mu.Unlock()
 	for pool := range fresh {

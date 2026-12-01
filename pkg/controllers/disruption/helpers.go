@@ -310,42 +310,10 @@ func BuildNodePoolMap(ctx context.Context, kubeClient client.Client, cloudProvid
 	return nodePoolMap, nodePoolToInstanceTypesMap, nil
 }
 
-func NodePoolBudgetMap(ctx context.Context, clk clock.Clock, nodePools map[string]*v1.NodePool, numNodes, disrupting map[string]int, reason v1.DisruptionReason) map[string]int {
-	out := map[string]int{}
-	for name, np := range nodePools {
-		allowed := np.MustGetAllowedDisruptions(clk, numNodes[name], reason)
-		remaining := allowed - disrupting[name]
-		if remaining < 0 {
-			log.FromContext(ctx).V(1).WithValues(
-				"nodePool", name,
-				"reason", string(reason),
-				"allowed", allowed,
-				"disrupting", disrupting[name],
-			).Info("disruption budget already exhausted; clamping to 0")
-			remaining = 0
-		}
-		out[name] = remaining
-	}
-	return out
-}
-
-// NodePoolStatsFromNodes counts the nodes of each NodePool towards its disruption budgets, and those already being
-// disrupted for reason, as cluster state keeps them (state.Cluster.BudgetCount). Pod deletion cost ranking uses it.
-func NodePoolStatsFromNodes(nodes []*state.StateNode, reason v1.DisruptionReason) (numNodes, disrupting map[string]int) {
-	numNodes = map[string]int{}
-	disrupting = map[string]int{}
-	for _, node := range nodes {
-		f := node.BudgetFacts()
-		if !f.Counts {
-			continue
-		}
-		nodePool := node.Labels()[v1.NodePoolLabelKey]
-		numNodes[nodePool]++
-		if f.DisruptingFor(reason) {
-			disrupting[nodePool]++
-		}
-	}
-	return numNodes, disrupting
+// NodePoolBudgetMap is the disruption budget left for reason in each NodePool, given its nodes as its budgets count
+// them (state.CountBudgets), by the formula Reader.Budgets uses (newPoolBudget). Pod deletion cost ranking uses it.
+func NodePoolBudgetMap(clk clock.Clock, nodePools map[string]*v1.NodePool, counts map[string]state.BudgetCount, reason v1.DisruptionReason) map[string]int {
+	return lo.MapValues(nodePools, func(np *v1.NodePool, name string) int { return newPoolBudget(np, clk, counts[name], reason).left() })
 }
 
 // templateCompatible reports whether the NodePool template could launch into the offering. An offering outside its
