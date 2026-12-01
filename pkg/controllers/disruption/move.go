@@ -164,8 +164,6 @@ type Move struct {
 	// placed are source pods the move didn't plan for that a destinations check before step 1 or 2 found a place for.
 	// Before step 3 they are evicted with the rest.
 	placed sets.Set[types.UID]
-	// destinations is the conditions the move's last passing destinations check relied on, or nil.
-	destinations *destinationsPass
 	// checkedScore is the lowest Balanced score the move's balanced check last found.
 	checkedScore *float64
 }

@@ -23,19 +23,6 @@ import (
 	"github.com/samber/lo"
 )
 
-// destinationsPass is the move's last destinations pass, or nil.
-func (m *Move) destinationsPass() *destinationsPass {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.destinations
-}
-
-func (m *Move) setDestinationsPass(p *destinationsPass) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.destinations = p
-}
-
 func (m *Move) setCheckedScore(score float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -69,12 +56,9 @@ func (m *Move) Check(ctx context.Context, s *Snapshot, step Step) error {
 	return nil
 }
 
-// runCheck runs one check. The destinations check counts its own runs: those that simulate (check-runs) and those its
-// conditions kept (check-kept).
+// runCheck runs one check.
 func (m *Move) runCheck(ctx context.Context, s *Snapshot, c Check, step Step) error {
-	if c.Name != CheckDestinations {
-		countf("check-runs/%s", c.Name)
-	}
+	countf("check-runs/%s", c.Name)
 	if err := c.Run(ctx, s, m, step); err != nil {
 		if f, ok := lo.ErrorsAs[*checkFailure](err); ok {
 			if shadowEnabled() && s != nil && !s.dry {
@@ -98,8 +82,6 @@ func shadowFailure(ctx context.Context, s *Snapshot, m *Move, c Check, step Step
 	}
 	fresh := s.ch.frozenSnapshot(discardEvents{})
 	fresh.clock, fresh.executing, fresh.dry = s.clock, s.executing, true
-	saved := m.destinationsPass()
-	defer m.setDestinationsPass(saved)
 	shadowCompared.Add(1)
 	if c.Run(ctx, fresh, m, step) == nil {
 		shadowMismatch("check %s of move %s before step %s failed (%v), a fresh check passes", c.Name, m.ID, step, err)

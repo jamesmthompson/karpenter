@@ -23,14 +23,11 @@ import (
 	"sync/atomic"
 )
 
-// Counters for the benchmark and tests: how often checks run, how often the destinations check's conditions kept its
-// pass and which condition made it simulate again, and how often a view computed each kind of value it keeps. They are
-// process-wide.
+// Counters for the benchmark and tests: how often each check ran, and how often a planning snapshot computed each
+// kind of value. They are process-wide.
 //
-//   - check-runs/<check>: a check ran in full (for destinations, a simulation ran).
-//   - check-kept/destinations: the destinations pass's conditions held, and the simulation didn't run.
-//   - destinations-rerun/<condition>: the condition that failed and ran the simulation again.
-//   - view-computes/<kind>: a frozen view computed a value of kind, or the shared view a per-round one.
+//   - check-runs/<check>: a check ran (for destinations, a simulation ran).
+//   - view-computes/<kind>: a frozen view computed a value of kind.
 var counters sync.Map // string -> *atomic.Int64
 
 func count(name string) {
