@@ -52,9 +52,8 @@ type viewKey struct {
 }
 
 // view is how checks and planning read the cluster. One view per cluster is shared by every check (sharedView): it
-// reads every value afresh, except the NodePools' instance types, which it reads once per execution round (perRound). Planning and shadow recomputation use private, frozen views, which compute each
-// value once, as a snapshot does. No value is kept for longer because of what it read: a check reads the cluster as
-// it is.
+// keeps nothing and computes every value at each read, from the cluster as it is then. Planning and shadow
+// recomputation use private, frozen views, which copy the nodes once and compute each value once, as a snapshot does.
 type view struct {
 	cluster *state.Cluster
 	frozen  bool
@@ -130,16 +129,16 @@ func (v *view) get(k viewKey, compute func() (any, error)) (any, error) {
 // Snapshot is how a check reads the cluster: the view's nodes, each node's candidate for a disruption class, the
 // disruption budgets for a reason, the NodePool totals the Balanced score is computed against, the in-flight
 // NodeClaims a joint move may cancel, the pending pods, the PDBs, each node's pods, and NodeClaims from the API server.
-// Every value comes from the cluster's shared view, which keeps it with the keys it read and recomputes it only when
-// one of them changed (or, for a clock-dependent value, when the reader's clock differs). A snapshot reads with its
-// clock fixed: an execution round's snapshots at the round's start (Round.Snapshot).
+// A check's snapshot (Checks.Snapshot) reads the shared view, which computes every value at each read, and the clock
+// as it is at each read. A planning or shadow snapshot (frozenSnapshot) reads a frozen view with the clock fixed when
+// it was taken, so every candidate of a method gets the same disruption cost.
 //
 // A snapshot built for checks publishes no events.
 type Snapshot struct {
 	ch       Checks
 	v        *view
 	recorder events.Recorder
-	// clock is fixed, so every candidate gets the same disruption cost.
+	// clock is the live clock for a check's snapshot, and fixed for a frozen one.
 	clock clock.Clock
 	// executing returns the existing nodes the moves executing now, other than the given one, use. Only an
 	// execution round's snapshot has it.
@@ -602,8 +601,8 @@ func (s *Snapshot) NodeClaim(ctx context.Context, name string) (*v1.NodeClaim, e
 	return nc, nil
 }
 
-// Round is one execution round: one call to Executor.Execute. Every check in the round reads the shared view with the
-// clock fixed at the round's start; the plan's wait starts the round again.
+// Round is one execution round: one call to Executor.Execute. Its snapshots read the shared view and the clock as they
+// are at each read, and claim through the executor.
 type Round struct {
 	checks Checks
 	// executing returns the existing nodes the moves executing now, other than the given one, use.

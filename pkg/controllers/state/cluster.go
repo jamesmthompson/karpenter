@@ -114,8 +114,8 @@ type Cluster struct {
 
 // Version is the global sequence of changes: every change to cluster state increments it (nodes, NodeClaims, pods,
 // nominations, marks for deletion, buffer pod counts and NodePool node counts), and so does every change recorded with
-// Changed. Each change also records the keys it touched (LastChanged). Two readings with the same version saw the same
-// state.
+// Changed. Each change also records the keys it touched (ChangedSince). Multi-node consolidation's skip of an unchanged
+// search is the one reader.
 func (c *Cluster) Version() uint64 { return c.changes.version.Load() }
 
 // changed records a change to cluster state that touched keys. Callers hold c.mu, so a reader that read the version

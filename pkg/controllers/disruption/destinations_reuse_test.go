@@ -36,8 +36,7 @@ import (
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
 
-// A destinations pass returns the conditions its simulation relied on; before step 2 they are evaluated again against
-// the cluster as it is, and the simulation runs again only if one of them fails.
+// The destinations check runs its simulation before step 1 and again before step 2, against the cluster as it is.
 var _ = Describe("Destinations before each step", func() {
 	var move *disruption.Move
 	var dest *corev1.Node
