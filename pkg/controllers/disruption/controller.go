@@ -429,7 +429,9 @@ func (c *Controller) generateFrom(ctx context.Context, disruption Method, before
 		return nil, fmt.Errorf("determining candidates, %w", err)
 	}
 	if budgeted(disruption) {
-		taken := sets.New(lo.FlatMap(before, func(m *Move, _ int) []string { return lo.Map(m.Sources(), func(c *Candidate, _ int) string { return NodeKey(c.StateNode) }) })...)
+		taken := sets.New(lo.FlatMap(before, func(m *Move, _ int) []string {
+			return lo.Map(m.Sources(), func(c *Candidate, _ int) string { return NodeKey(c.StateNode) })
+		})...)
 		candidates = lo.Reject(candidates, func(c *Candidate, _ int) bool { return taken.Has(NodeKey(c.StateNode)) })
 	}
 	EligibleNodes.Set(float64(len(candidates)), map[string]string{

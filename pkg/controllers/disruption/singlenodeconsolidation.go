@@ -148,7 +148,6 @@ func (s *SingleNodeConsolidation) Priority() Priority { return PriorityCost }
 
 func (s *SingleNodeConsolidation) Delay() time.Duration { return s.delay }
 
-
 // SortCandidates applies the consolidation sort, then interweaves by NodePool.
 func (s *SingleNodeConsolidation) SortCandidates(ctx context.Context, candidates []*Candidate) []*Candidate {
 	candidates = s.sortCandidates(ctx, candidates)

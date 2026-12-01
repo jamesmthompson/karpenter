@@ -127,4 +127,3 @@ func (e *Emptiness) ConsolidationType() string {
 func (e *Emptiness) Priority() Priority { return PriorityCost }
 
 func (e *Emptiness) Delay() time.Duration { return e.delay }
-

@@ -378,4 +378,3 @@ func (m *MultiNodeConsolidation) ConsolidationType() string {
 func (m *MultiNodeConsolidation) Priority() Priority { return PriorityCost }
 
 func (m *MultiNodeConsolidation) Delay() time.Duration { return m.delay }
-
