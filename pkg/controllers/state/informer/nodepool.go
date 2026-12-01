@@ -64,7 +64,7 @@ func (c *NodePoolController) Name() string {
 func (c *NodePoolController) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	ctx = injection.WithControllerName(ctx, c.Name()) //nolint:ineffassign,staticcheck
 
-	// Results computed from the NodePool (the disruption checks' candidates, budgets and limits) read it again.
+	// Multi-node consolidation searches again when a candidate's NodePool changed (MultiNodeConsolidation.unchanged).
 	c.cluster.Changed(state.NodePoolSpecKey(req.Name))
 	np := &v1.NodePool{}
 	if err := c.kubeClient.Get(ctx, req.NamespacedName, np); err != nil {
@@ -86,7 +86,6 @@ func (c *NodePoolController) Reconcile(ctx context.Context, req reconcile.Reques
 }
 
 func (c *NodePoolController) Register(ctx context.Context, m manager.Manager) error {
-	c.cluster.Track(state.KindNodePoolSpec)
 	return controllerruntime.NewControllerManagedBy(m).
 		Named(c.Name()).
 		For(&v1.NodePool{}, builder.WithPredicates(nodepoolutils.IsManagedPredicateFuncs(c.cloudProvider))).

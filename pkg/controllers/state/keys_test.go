@@ -19,16 +19,12 @@ package state_test
 import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
-	"sigs.k8s.io/karpenter/pkg/controllers/state/informer"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
@@ -42,7 +38,7 @@ var _ = Describe("Keyed changes", func() {
 	changed := func(keys ...state.Key) []state.Key {
 		var out []state.Key
 		for _, k := range keys {
-			if cluster.LastChanged(k) > at {
+			if _, ok := cluster.ChangedSince(at, k); ok {
 				out = append(out, k)
 			}
 		}
@@ -66,33 +62,33 @@ var _ = Describe("Keyed changes", func() {
 
 	pid := func() string { return node.Spec.ProviderID }
 
-	It("records the node and its NodePool for node and NodeClaim updates", func() {
+	It("records the node for node and NodeClaim updates", func() {
 		node.Labels["x"] = "y"
 		ExpectApplied(ctx, env.Client, node)
 		ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
-		Expect(changed(state.NodeKey(pid()), state.PoolKey(nodePool.Name))).To(HaveLen(2))
-		Expect(changed(state.NodeKey("other"), state.PoolKey("other"), state.PendingKey)).To(BeEmpty())
+		Expect(changed(state.NodeKey(pid()))).To(HaveLen(1))
+		Expect(changed(state.NodeKey("other"))).To(BeEmpty())
 
 		mark()
 		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
-		Expect(changed(state.NodeKey(pid()), state.PoolKey(nodePool.Name))).To(HaveLen(2))
+		Expect(changed(state.NodeKey(pid()))).To(HaveLen(1))
 	})
-	It("records the node and its NodePool for deletions", func() {
+	It("records the node for deletions", func() {
 		cluster.DeleteNodeClaim(nodeClaim.Name)
-		Expect(changed(state.NodeKey(pid()), state.PoolKey(nodePool.Name))).To(HaveLen(2))
+		Expect(changed(state.NodeKey(pid()))).To(HaveLen(1))
 		mark()
 		cluster.DeleteNode(node.Name)
 		Expect(changed(state.NodeKey(pid()))).To(HaveLen(1))
 	})
-	It("records the node and its NodePool for marks for deletion and nominations", func() {
+	It("records the node for marks for deletion and nominations", func() {
 		cluster.MarkForDeletion(pid())
-		Expect(changed(state.NodeKey(pid()), state.PoolKey(nodePool.Name))).To(HaveLen(2))
+		Expect(changed(state.NodeKey(pid()))).To(HaveLen(1))
 		mark()
 		cluster.UnmarkForDeletion(pid())
-		Expect(changed(state.NodeKey(pid()), state.PoolKey(nodePool.Name))).To(HaveLen(2))
+		Expect(changed(state.NodeKey(pid()))).To(HaveLen(1))
 		mark()
 		cluster.NominateNodeForPod(ctx, pid())
-		Expect(changed(state.NodeKey(pid()), state.PoolKey(nodePool.Name))).To(HaveLen(2))
+		Expect(changed(state.NodeKey(pid()))).To(HaveLen(1))
 	})
 	It("records only the nodes whose buffer pod count changed", func() {
 		cluster.UpdateBufferPodCounts(map[string]int{pid(): 1, "b": 2})
@@ -102,37 +98,27 @@ var _ = Describe("Keyed changes", func() {
 		Expect(changed(state.NodeKey(pid()))).To(BeEmpty())
 		Expect(changed(state.NodeKey("b"), state.NodeKey("c"))).To(HaveLen(2))
 	})
-	It("records a pending pod, the pending set and its namespace, then its node when it binds", func() {
+	It("records the node a pod binds to, and every change to a bound pod", func() {
 		pod := test.UnschedulablePod()
 		ExpectApplied(ctx, env.Client, pod)
 		ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(pod))
-		podKey := state.PendingPodKey(client.ObjectKeyFromObject(pod))
-		Expect(changed(podKey, state.PendingKey, state.NamespaceKey(pod.Namespace))).To(HaveLen(3))
 		Expect(changed(state.NodeKey(pid()))).To(BeEmpty())
-		changes, complete := cluster.PendingChangesSince(at)
-		Expect(complete).To(BeTrue())
-		Expect(changes).ToNot(BeEmpty())
-		Expect(changes[0].Pod).To(Equal(client.ObjectKeyFromObject(pod)))
 
-		mark()
 		ExpectManualBinding(ctx, env.Client, pod, node)
 		ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(pod))
-		Expect(changed(podKey, state.PendingKey, state.NodeKey(pid()), state.PoolKey(nodePool.Name))).To(HaveLen(4))
+		Expect(changed(state.NodeKey(pid()))).To(HaveLen(1))
 
-		// A status update of a bound pod changes only its node, its NodePool and its namespace.
 		mark()
 		ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(pod))
-		Expect(changed(podKey, state.PendingKey)).To(BeEmpty())
-		Expect(changed(state.NodeKey(pid()), state.PoolKey(nodePool.Name), state.NamespaceKey(pod.Namespace))).To(HaveLen(3))
+		Expect(changed(state.NodeKey(pid()))).To(HaveLen(1))
 
 		mark()
 		cluster.DeletePod(client.ObjectKeyFromObject(pod))
-		Expect(changed(podKey, state.PendingKey)).To(BeEmpty())
 		Expect(changed(state.NodeKey(pid()))).To(HaveLen(1))
 	})
 	It("records keys changed by their owners", func() {
-		cluster.Changed(state.NodePoolSpecKey("a"), state.PDBKey(types.NamespacedName{Namespace: "ns", Name: "p"}))
-		Expect(changed(state.NodePoolSpecKey("a"), state.PDBKey(types.NamespacedName{Namespace: "ns", Name: "p"}))).To(HaveLen(2))
+		cluster.Changed(state.NodePoolSpecKey("a"), state.QueueKey(pid()))
+		Expect(changed(state.NodePoolSpecKey("a"), state.QueueKey(pid()))).To(HaveLen(2))
 		Expect(changed(state.NodePoolSpecKey("b"))).To(BeEmpty())
 		k, ok := cluster.ChangedSince(at, state.NodePoolSpecKey("b"), state.NodePoolSpecKey("a"))
 		Expect(ok).To(BeTrue())
@@ -146,46 +132,6 @@ var _ = Describe("Keyed changes", func() {
 	It("records the NodePool object when the NodePool informer sees it", func() {
 		ExpectReconcileSucceeded(ctx, nodePoolController, client.ObjectKeyFromObject(nodePool))
 		Expect(changed(state.NodePoolSpecKey(nodePool.Name))).To(HaveLen(1))
-	})
-	It("records instance types and prices when pricing refreshes", func() {
-		ExpectSingletonReconciled(ctx, informer.NewPricingController(env.Client, cloudProvider, clusterCost).WithCluster(cluster))
-		Expect(changed(state.InstanceTypesKey, state.PricingKey)).To(HaveLen(2))
-	})
-	It("records DaemonSets", func() {
-		cluster.DeleteDaemonSet(types.NamespacedName{Namespace: "ns", Name: "ds"})
-		Expect(changed(state.DaemonSetsKey)).To(HaveLen(1))
-	})
-	It("records a PDB, and its namespace when it is created, changes its spec or is deleted", func() {
-		pdbController := informer.NewPDBController(env.Client, cluster)
-		pdb := test.PodDisruptionBudget(test.PDBOptions{Labels: map[string]string{"app": "a"}, MaxUnavailable: lo.ToPtr(intstr.FromInt32(1))})
-		ExpectApplied(ctx, env.Client, pdb)
-		key, nsKey := state.PDBKey(client.ObjectKeyFromObject(pdb)), state.PDBInNamespaceKey(pdb.Namespace)
-		ExpectReconcileSucceeded(ctx, pdbController, client.ObjectKeyFromObject(pdb))
-		Expect(changed(key, nsKey)).To(HaveLen(2))
-
-		// A status change (same generation) changes only the PDB.
-		mark()
-		ExpectReconcileSucceeded(ctx, pdbController, client.ObjectKeyFromObject(pdb))
-		Expect(changed(key)).To(HaveLen(1))
-		Expect(changed(nsKey)).To(BeEmpty())
-
-		mark()
-		pdb.Spec.MaxUnavailable = lo.ToPtr(intstr.FromInt32(2))
-		ExpectApplied(ctx, env.Client, pdb)
-		ExpectReconcileSucceeded(ctx, pdbController, client.ObjectKeyFromObject(pdb))
-		Expect(changed(key, nsKey)).To(HaveLen(2))
-
-		mark()
-		ExpectDeleted(ctx, env.Client, pdb)
-		ExpectReconcileSucceeded(ctx, pdbController, client.ObjectKeyFromObject(pdb))
-		Expect(changed(key, nsKey)).To(HaveLen(2))
-	})
-	It("records the NodePool for NodePoolState changes", func() {
-		cluster.NodePoolState.ReserveNodeCount(nodePool.Name, 10, 1)
-		Expect(changed(state.PoolKey(nodePool.Name))).To(HaveLen(1))
-		mark()
-		cluster.NodePoolState.ReleaseNodeCount(nodePool.Name, 1)
-		Expect(changed(state.PoolKey(nodePool.Name))).To(HaveLen(1))
 	})
 })
 

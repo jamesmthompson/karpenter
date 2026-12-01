@@ -31,7 +31,6 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
-	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/state/cost"
 )
 
@@ -43,14 +42,6 @@ type PricingController struct {
 	client        client.Client
 	cloudProvider cloudprovider.CloudProvider
 	clusterCost   *cost.ClusterCost
-	cluster       *state.Cluster
-}
-
-// WithCluster makes the controller record, after each refresh, that instance types and prices may have changed, so
-// results computed from them (the disruption checks' candidates) read them again.
-func (c *PricingController) WithCluster(cluster *state.Cluster) *PricingController {
-	c.cluster = cluster
-	return c
 }
 
 func NewPricingController(client client.Client, cloudProvider cloudprovider.CloudProvider, clusterCost *cost.ClusterCost) *PricingController {
@@ -76,9 +67,6 @@ func (c *PricingController) Reconcile(ctx context.Context) (reconciler.Result, e
 			continue
 		}
 		c.clusterCost.UpdateOfferings(ctx, &np, newIts)
-	}
-	if c.cluster != nil {
-		c.cluster.Changed(state.InstanceTypesKey, state.PricingKey)
 	}
 	if errs != nil {
 		return reconciler.Result{}, fmt.Errorf("refreshing pricing info, %w", errs)

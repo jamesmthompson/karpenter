@@ -33,7 +33,6 @@ func (m *Move) Check(ctx context.Context, s *Snapshot, step Step) error {
 		}
 		if s == nil && c.from != nil {
 			s = c.from.Snapshot()
-			s.v.sync(ctx, c.from.kubeClient)
 		}
 		if err := m.runCheck(ctx, s, c, step); err != nil {
 			return err

@@ -47,7 +47,7 @@ import (
 func (ch Checks) Destinations() Check {
 	return ch.check(CheckDestinations, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
 		for attempt := 0; ; attempt++ {
-			at := ch.cluster.Version()
+			at := s.claimCount()
 			used, err := ch.destinations(ctx, s, m)
 			if err != nil || s.dry {
 				return err
