@@ -56,8 +56,8 @@ type Executor struct {
 	claims    uint64
 	claimedAt map[string]uint64
 	// rank is each move's position in the order the executor ranked them: a round's moves in ExecutionOrder, each
-	// round's below every earlier round's, since the earlier round's moves were generated first. awaiting are the
-	// moves that will ask for budget and haven't been admitted yet. Budget goes to awaiting moves in rank order.
+	// round's below every earlier round's. awaiting are the moves that will ask for budget and haven't been admitted
+	// yet. Budget goes to awaiting moves by priority vector, then rank (ahead).
 	rank     map[*Move]int
 	nextRank int
 	awaiting map[*Move]bool
@@ -110,11 +110,26 @@ func (o Outcome) String() string {
 // a move that shares a node or pod with any of them is deferred. Those moves get budget first (admit). Moves that share no node, pod
 // or rechecked limits run in parallel, as far as their NodePools' disruption budgets allow.
 func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...Footprint) Outcome {
+	return e.ranked(ctx, moves).execute(ctx, earlier...)
+}
+
+// rankedPlan is a plan the executor has ranked (order) and not yet run.
+type rankedPlan struct {
+	e       *Executor
+	round   *Round
+	ordered []*Move
+}
+
+// ranked ranks a plan's moves, so that they get budget ahead of the plans ranked after it, and returns it to execute.
+func (e *Executor) ranked(ctx context.Context, moves []*Move) rankedPlan {
 	round := e.newRound()
-	ordered := e.order(ctx, round, moves)
-	deps := dependencies(ordered, earlier)
-	errs, deferred := e.runAll(ctx, round, ordered, deps)
-	return e.outcome(ctx, ordered, errs, deferred)
+	return rankedPlan{e: e, round: round, ordered: e.order(ctx, round, moves)}
+}
+
+func (p rankedPlan) execute(ctx context.Context, earlier ...Footprint) Outcome {
+	deps := dependencies(p.ordered, earlier)
+	errs, deferred := p.e.runAll(ctx, p.round, p.ordered, deps)
+	return p.e.outcome(ctx, p.ordered, errs, deferred)
 }
 
 func (e *Executor) newRound() *Round {
@@ -365,8 +380,8 @@ func (e *Executor) stopAwaiting(round *Round, m *Move) {
 
 // admit blocks until m can run alongside the moves executing now, then records it as executing. It can run when no
 // executing move shares a node or pod with it or rechecks the same NodePool's limits, and every NodePool it removes
-// nodes from has budget left for it after the shares of the executing moves and of the higher-ranked moves still
-// awaiting admission. So budget goes to moves in rank order, and moves that fit run together. Shares of every reason
+// nodes from has budget left for it after the shares of the executing moves and of the moves ahead of it (ahead) still
+// awaiting admission. So budget goes to moves by priority, then rank, and moves that fit run together. Shares of every reason
 // count against a NodePool's budget, as a node marked for deletion counts against every reason's budget.
 //
 // A NodePool's budget left counts the nodes already marked deleting. It is read under the executor's lock, in the
@@ -408,8 +423,8 @@ func (e *Executor) admit(ctx context.Context, round *Round, m *Move) error {
 	}
 }
 
-// budgetHeld is how many disruptions the executing moves, and the moves of the round ranked above m that still await
-// admission, take from each NodePool's budget.
+// budgetHeld is how many disruptions the executing moves, and the moves ahead of m that still await admission, take
+// from each NodePool's budget.
 func (e *Executor) budgetHeld(round *Round, m *Move) map[string]int {
 	held := map[string]int{}
 	add := func(other *Move) {
@@ -421,11 +436,21 @@ func (e *Executor) budgetHeld(round *Round, m *Move) map[string]int {
 		add(other)
 	}
 	for other := range e.awaiting {
-		if e.rank[other] < e.rank[m] {
+		if e.ahead(other, m) {
 			add(other)
 		}
 	}
 	return held
+}
+
+// ahead reports whether a gets budget before b: it has the higher priority vector (order.go), or the same vector and
+// the higher rank. So a move's priority bits decide first across plans as within one, whichever plan was ranked
+// first: a repair or drift move awaiting admission is always ahead of a consolidation move.
+func (e *Executor) ahead(a, b *Move) bool {
+	if a.Priority() != b.Priority() {
+		return a.Priority() > b.Priority()
+	}
+	return e.rank[a] < e.rank[b]
 }
 
 func (e *Executor) release(m *Move) {

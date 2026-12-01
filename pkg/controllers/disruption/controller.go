@@ -270,8 +270,11 @@ func (c *Controller) reconcileMoves(ctx context.Context) (reconciler.Result, err
 	// What the first round takes is read before it executes: executing a move rewrites it.
 	first := p.plan
 	firstPlanned, firstFootprints := plannedBy(first), lo.Map(first, func(m *Move, _ int) Footprint { return m.Footprint() })
+	// The first round is ranked before the second is generated, so its moves get budget ahead of the second's of the
+	// same priority vector.
+	firstRanked := c.executor.ranked(ctx, first)
 	executed := make(chan Outcome, 1)
-	go func() { executed <- c.executor.Execute(ctx, first) }()
+	go func() { executed <- firstRanked.execute(ctx) }()
 	m, err := p.generateTogether(ctx, p.order[len(firstRound):], firstPlanned)
 	if err != nil {
 		<-executed

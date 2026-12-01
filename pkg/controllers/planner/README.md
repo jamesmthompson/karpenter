@@ -78,8 +78,10 @@ stops at the first method that acts.
      consolidation moves in the same pass. If no NodePool has budget left, the method doesn't generate at all.
    - **Ranking.** Each round is ranked by `disruption.ExecutionOrder` (see "Which moves run"), so among moves ranked
      together savings come first, whichever method made them. A second-round move that shares a node or pod with a
-     first-round move is deferred to the next pass, and the first round's moves get budget first (`Executor.admit`
-     gives budget in rank order across rounds).
+     first-round move is deferred to the next pass. Budget goes to moves awaiting admission by priority vector first,
+     then rank (`Executor.ahead`), across rounds as within one: a repair, static drift or drift move always gets
+     budget before a consolidation move, and the first round, ranked before the second is generated, gets it before
+     the second round's moves of the same vector.
    - **Delays.** Each move carries its generator's delay: 15s for emptiness and consolidation (today's validation
      delay, a check that the cluster has settled), none for repair, static drift, drift and joint moves. Each move's
      delay starts when it is generated, and its first check runs after it (`Executor.waitDelay`); a move with no delay
@@ -161,9 +163,8 @@ Moves run in parallel unless they share a node or pod, both recheck the same Nod
 disruption budget is used up (`Executor.admit`). A NodePool's budget is a count, not a lock: the executor admits as many moves that remove nodes from a NodePool as the budget left now allows, after the shares of
 the moves executing now. So every empty node's move runs at once, as upstream's single emptiness command did. A move
 that finds the budget used up waits only while an executing move holds some of it, since that move may roll back;
-otherwise it runs, and its budget check stops it. Budget goes in rank order: a move also leaves room for the
-higher-ranked moves of the plan that haven't been admitted yet, so a lower-ranked move never takes budget a
-higher-ranked one needs. Moves of every reason count against a NodePool's budget, as upstream counts every node
+otherwise it runs, and its budget check stops it. Budget goes by priority vector, then rank: a move also leaves room
+for the moves ahead of it that haven't been admitted yet, so it never takes budget a move ahead of it needs. Moves of every reason count against a NodePool's budget, as upstream counts every node
 marked for deletion. Two moves that add nodes in the same NodePool and recheck its limits still run one
 after the other. A move that is not rechecked (a provisioning move) waits for nothing.
 

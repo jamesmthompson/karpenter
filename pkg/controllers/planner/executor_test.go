@@ -71,6 +71,11 @@ type driftGenerator struct{ testGenerator }
 
 func (driftGenerator) Priority() disruption.Priority { return disruption.PriorityDrift }
 
+// driftRanked is a generator's moves with the drift bit instead of its own.
+type driftRanked struct{ disruption.Generator }
+
+func (driftRanked) Priority() disruption.Priority { return disruption.PriorityDrift }
+
 // fakeMove is a provisioning move with nothing to create. It binds a pod of its own to each of nodes, and places the
 // pending pods pending on a new node, so its footprint holds those nodes and pods. check is its predicate. Execute
 // doesn't score a move that deletes nothing, so a spec orders fake moves by setting Score.
@@ -299,6 +304,35 @@ var _ = Describe("Parallel emptiness", func() {
 		out := pl.Execute(ctx, []*disruption.Move{lower, higher, slow})
 		Expect(out.Started).To(ConsistOf(higher))
 		Expect(disruption.PredicateCheck(out.Stopped[lower])).To(Equal(disruption.CheckBudget))
+	})
+
+	It("gives budget to a higher-priority move of a later plan before a lower-priority move of an earlier plan", func() {
+		moves, _ := emptinessMoves(0)
+		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "1"}}
+		ExpectApplied(ctx, env.Client, nodePool)
+		ordered := disruption.ExecutionOrder(moves[:2])
+		cost, drift := ordered[0], ordered[1]
+		drift.Generator = driftRanked{drift.Generator}
+		// A move on the cost move's node holds it back, awaiting admission, while the drift move's plan is ranked.
+		holding := make(chan struct{})
+		slow := fakeMove("slow", []string{disruption.NodeKey(cost.Sources()[0].StateNode)}, func(context.Context, disruption.Step) error {
+			close(holding)
+			time.Sleep(500 * time.Millisecond)
+			return &disruption.PredicateError{Check: "test", Step: disruption.StepTaint, Err: errors.New("stopped")}
+		})
+		slow.Generator = driftGenerator{}
+		var earlier disruption.Outcome
+		done := make(chan struct{})
+		go func() {
+			defer GinkgoRecover()
+			defer close(done)
+			earlier = pl.Execute(ctx, []*disruption.Move{cost, slow})
+		}()
+		Eventually(holding).Should(BeClosed())
+		later := pl.Execute(ctx, []*disruption.Move{drift})
+		Eventually(done).Should(BeClosed())
+		Expect(later.Started).To(ConsistOf(drift))
+		Expect(disruption.PredicateCheck(earlier.Stopped[cost])).To(Equal(disruption.CheckBudget))
 	})
 
 	It("runs as many at once as the budget has left, and the budget check stops the rest", func() {
