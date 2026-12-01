@@ -98,3 +98,61 @@ var _ = Describe("Destinations after pods leave the destination nodes", func() {
 		Expect(moves[0].Check(ctx, nil, disruption.StepTaint)).To(Succeed())
 	})
 })
+
+var _ = Describe("Destinations claim before step 2", func() {
+	It("claims the existing node the step-2 simulation places the moved pod on", func() {
+		nodePool := test.NodePool(v1.NodePool{Spec: v1.NodePoolSpec{Disruption: v1.Disruption{
+			ConsolidateAfter:    v1.MustParseNillableDuration("0s"),
+			ConsolidationPolicy: v1.ConsolidationPolicyWhenEmptyOrUnderutilized,
+			Budgets:             []v1.Budget{{Nodes: "100%"}},
+		}}})
+		nodeClaims, nodes := test.NodeClaimsAndNodes(3, v1.NodeClaim{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+				v1.NodePoolLabelKey:            nodePool.Name,
+				corev1.LabelInstanceTypeStable: mostExpensiveInstance.Name,
+				v1.CapacityTypeLabelKey:        mostExpensiveOffering.Requirements.Get(v1.CapacityTypeLabelKey).Any(),
+				corev1.LabelTopologyZone:       mostExpensiveOffering.Requirements.Get(corev1.LabelTopologyZone).Any(),
+			}},
+			Status: v1.NodeClaimStatus{Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("32"), corev1.ResourcePods: resource.MustParse("100")}},
+		})
+		for _, nc := range nodeClaims {
+			nc.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
+		}
+		rs := test.ReplicaSet()
+		ExpectApplied(ctx, env.Client, rs)
+		pod := func(cpu string) *corev1.Pod {
+			return test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: new(true), BlockOwnerDeletion: new(true)}}},
+				ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu)}}})
+		}
+		// nodes[0] holds the pod to move; nodes[1] and nodes[2] each have room for it.
+		moved, keep1, keep2 := pod("10"), pod("15"), pod("15")
+		ExpectApplied(ctx, env.Client, nodePool, nodeClaims[0], nodes[0], nodeClaims[1], nodes[1], nodeClaims[2], nodes[2], moved, keep1, keep2)
+		ExpectManualBinding(ctx, env.Client, moved, nodes[0])
+		ExpectManualBinding(ctx, env.Client, keep1, nodes[1])
+		ExpectManualBinding(ctx, env.Client, keep2, nodes[2])
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
+
+		single := disruption.NewSingleNodeConsolidation(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
+		candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, single.ShouldDisrupt, single.Class(), queue)
+		Expect(err).ToNot(HaveOccurred())
+		candidates = lo.Filter(candidates, func(c *disruption.Candidate, _ int) bool { return c.Name() == nodes[0].Name })
+		moves, err := single.Generate(ctx, map[string]int{nodePool.Name: 10}, candidates...)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(moves).To(HaveLen(1))
+		move := moves[0]
+		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		claimed := move.Footprint().Destinations
+		Expect(claimed.Len()).To(Equal(1))
+
+		// The node step 1 claimed fills up; step 2's simulation places the pod on the other one, which it claims.
+		first := lo.Ternary(claimed.Has(nodes[1].Spec.ProviderID), nodes[1], nodes[2])
+		other := lo.Ternary(first == nodes[1], nodes[2], nodes[1])
+		filler := pod("15")
+		ExpectApplied(ctx, env.Client, filler)
+		ExpectManualBinding(ctx, env.Client, filler, first)
+		ExpectPodsStateUpdated(filler)
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		Expect(move.Footprint().Destinations.Has(other.Spec.ProviderID)).To(BeTrue())
+	})
+})
