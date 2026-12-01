@@ -156,9 +156,10 @@ var _ = Describe("Churn", func() {
 		Expect(cmd.DisruptionCost()).To(Equal(lo.SumBy(cmd.Sources(), func(c *disruption.Candidate) float64 {
 			return lo.Ternary(c.InFlight(), 0, c.RescheduleDisruptionCost)
 		})))
-		Expect(cmd.Score).To(BeNumerically("~", cmd.Savings()/priceOf(general4x16), 1e-9))
-		Expect(cmd.Score).To(BeNumerically(">=", 0.5), "the joint move passes the Balanced check in every NodePool")
-		AddReportEntry("churn score", fmt.Sprintf("savings %.3f/h, pool cost %.3f/h, score %.4f, threshold 0.5", cmd.Savings(), priceOf(general4x16), cmd.Score))
+		// The move started, so its balanced check passed; its score is this.
+		score := cmd.Savings() / priceOf(general4x16)
+		Expect(score).To(BeNumerically(">=", 0.5), "the joint move passes the Balanced check in every NodePool")
+		AddReportEntry("churn score", fmt.Sprintf("savings %.3f/h, pool cost %.3f/h, score %.4f, threshold 0.5", cmd.Savings(), priceOf(general4x16), score))
 		// N ran nothing, so it was deleted as soon as C was created; A waits for C.
 		ExpectNodeClaimsCascadeDeletion(ctx, env.Client, ncN)
 		ExpectNotFound(ctx, env.Client, ncN)

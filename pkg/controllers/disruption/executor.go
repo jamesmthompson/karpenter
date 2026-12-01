@@ -127,13 +127,16 @@ func (e *Executor) newRound() *Round {
 	return round
 }
 
-// order scores the moves with the cost bit against the NodePools' totals now, puts them in ExecutionOrder, and
+// order scores the moves with the cost bit that tie in savings against the NodePools' totals now, puts them in ExecutionOrder, and
 // records each move's rank. Budget goes to moves in rank order: a move that will ask for budget awaits admission until
 // it is admitted or gives up, and lower-ranked moves leave room for it (admit).
 func (e *Executor) order(ctx context.Context, round *Round, moves []*Move) []*Move {
-	if lo.SomeBy(moves, scored) {
-		if totals, err := round.Reader(ctx).Totals(ctx, nil); err == nil {
-			score(moves, totals)
+	// ExecutionOrder reads a move's score only to break a tie in savings, so only moves that tie are scored, against
+	// the totals of the NodePools they delete from: the order is the one scoring every move gives.
+	if tied := tiedOnSavings(moves); len(tied) > 0 {
+		pools := sets.New(lo.FlatMap(tied, func(m *Move, _ int) []string { return lo.Keys(poolShares(m.Sources())) })...)
+		if totals, err := round.Reader(ctx).Totals(ctx, pools.Has); err == nil {
+			score(tied, totals)
 		}
 	}
 	ordered := ExecutionOrder(moves)

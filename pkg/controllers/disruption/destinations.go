@@ -68,13 +68,9 @@ func (ch Checks) Destinations() Check {
 // destinations runs the simulation for the move's pods, judges it, records which of the sources' pods it placed
 // (Move.wasPlaced, for the pods check), and returns the existing nodes it placed the move's pods on.
 func (ch Checks) destinations(ctx context.Context, s *Reader, m *Move) (sets.Set[string], error) {
-	sources := make([]*Candidate, 0, len(m.Sources()))
-	for _, src := range m.Sources() {
-		cand, err := s.Source(ctx, src, m.Class())
-		if err != nil {
-			return nil, err
-		}
-		sources = append(sources, cand)
+	sources, err := s.Sources(ctx, m.Sources(), m.Class())
+	if err != nil {
+		return nil, err
 	}
 	sourcePods := sets.New[types.UID]()
 	for _, c := range sources {

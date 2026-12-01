@@ -142,7 +142,8 @@ is ready.
    This keeps a small move with a high ratio from blocking a much larger one it conflicts with: in the benchmark, a
    single-node delete ranked by ratio deferred a 101-node merge. The provisioning move saves nothing, so it comes last.
 4. Ties break by score (the Balanced score, `ScorePools`, the lowest across the NodePools a move deletes from,
-   computed for every move with the cost bit that deletes something, also in NodePools without the Balanced policy),
+   computed for the moves with the cost bit that delete something and tie with another in savings, also in NodePools
+   without the Balanced policy),
    then lower disruption cost, then ID.
 
 Today the method's position (emptiness, then multi-node, then single-node) decides which consolidation runs; here the
@@ -181,7 +182,7 @@ as they are at the read (see "How a predicate is evaluated again"). Readers for 
 destinations check simulates against the nodes, pending pods and PDBs as they are; the scheduler it builds still reads its
 NodePools, instance types, daemonsets and topology itself, as every simulation does.
 
-- **sources** (before steps 1 and 2): each source is still a candidate (`Reader.Source`). An
+- **sources** (before steps 1 and 2): each source is still a candidate (`Reader.Sources`). An
   existing node is still a candidate of the move's class (`NewCandidate`: do-not-disrupt, PDBs, nomination, not
   already being disrupted) and the method's filter still accepts it. An in-flight NodeClaim is still in flight with no
   reschedulable pod bound to it.

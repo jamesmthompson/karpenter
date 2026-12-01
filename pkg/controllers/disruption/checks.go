@@ -116,20 +116,17 @@ func runsBefore(predicate []Check, step Step) bool {
 	return lo.SomeBy(predicate, func(c Check) bool { return lo.Contains(c.Steps, step) })
 }
 
-// Sources: each of the move's sources is still a candidate (Reader.Source): an existing node is
+// Sources: each of the move's sources is still a candidate (Reader.Sources): an existing node is
 // still a candidate of the move's class (no do-not-disrupt pods, PDBs allow eviction, not nominated, not already being
 // disrupted) and filter still accepts it; an in-flight NodeClaim is still in flight with no pods bound to it.
 func (ch Checks) Sources(filter CandidateFilter) Check {
 	c := ch.check(CheckSources, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
-		for _, src := range m.Sources() {
-			cand, err := s.Source(ctx, src, m.Class())
-			if err != nil {
-				return err
-			}
-			// The filter may annotate the candidate (repair records its policy result), so it gets a copy: the
-			// snapshot's candidate is shared by every check that reads it.
-			cp := *cand
-			if !src.InFlight() && filter != nil && !filter(ctx, &cp) {
+		current, err := s.Sources(ctx, m.Sources(), m.Class())
+		if err != nil {
+			return err
+		}
+		for _, cand := range current {
+			if !cand.InFlight() && filter != nil && !filter(ctx, cand) {
 				return fail("node %s is no longer a candidate", cand.Name())
 			}
 		}
@@ -292,13 +289,9 @@ func balancedScore(ctx context.Context, s *Reader, m *Move, allPools bool) (bool
 	if err != nil {
 		return false, 0, err
 	}
-	sources := make([]*Candidate, 0, len(m.Sources()))
-	for _, src := range m.Sources() {
-		cur, err := s.Source(ctx, src, m.Class())
-		if err != nil {
-			return false, 0, err
-		}
-		sources = append(sources, cur)
+	sources, err := s.Sources(ctx, m.Sources(), m.Class())
+	if err != nil {
+		return false, 0, err
 	}
 	pools, err := s.nodePools(ctx)
 	if err != nil {

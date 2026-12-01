@@ -183,9 +183,26 @@ func (s *Reader) candidatesOf(ctx context.Context, nodes state.StateNodes, class
 	return out
 }
 
-// Source returns the current version of one of a move's sources, or a failure saying why it is no longer one. An
-// existing node must still be a candidate of class; an in-flight NodeClaim must still be in flight (InFlight).
-func (s *Reader) Source(ctx context.Context, src *Candidate, class string) (*Candidate, error) {
+// Sources returns the current version of each of a move's sources, in order, or a failure saying why the first that
+// is no longer one isn't. An existing node must still be a candidate of class; an in-flight NodeClaim must still be in
+// flight (InFlight). Like a listing, it reads the NodePools, PDBs and clock once for all the sources.
+func (s *Reader) Sources(ctx context.Context, srcs []*Candidate, class string) ([]*Candidate, error) {
+	in, err := s.candidateInputs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*Candidate, 0, len(srcs))
+	for _, src := range srcs {
+		cand, err := s.source(ctx, src, class, in)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, cand)
+	}
+	return out, nil
+}
+
+func (s *Reader) source(ctx context.Context, src *Candidate, class string, in candidateInputs) (*Candidate, error) {
 	sn, ok := s.node(NodeKey(src.StateNode))
 	if !ok {
 		if src.InFlight() {
@@ -194,11 +211,7 @@ func (s *Reader) Source(ctx context.Context, src *Candidate, class string) (*Can
 		return nil, fail("node %s no longer exists", NodeKey(src.StateNode))
 	}
 	if src.InFlight() {
-		pools, err := s.nodePools(ctx)
-		if err != nil {
-			return nil, err
-		}
-		cand, err := s.inFlight(ctx, sn, pools)
+		cand, err := s.inFlight(ctx, sn, in.pools)
 		if err != nil {
 			return nil, err
 		}
@@ -206,10 +219,6 @@ func (s *Reader) Source(ctx context.Context, src *Candidate, class string) (*Can
 			return nil, fail("NodeClaim %s is no longer in flight with no pods bound to it", src.NodeClaim.Name)
 		}
 		return cand, nil
-	}
-	in, err := s.candidateInputs(ctx)
-	if err != nil {
-		return nil, err
 	}
 	cand, err := s.candidate(ctx, sn, class, in)
 	if err != nil {
