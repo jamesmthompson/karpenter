@@ -248,6 +248,20 @@ func (s *Snapshot) allNodes() (state.StateNodes, error) {
 	return s.nodesOf(m.all), nil
 }
 
+// nodesToSimulate returns copies of the view's nodes that a simulation may write into: the shared view's nodes are
+// copied from cluster state at each read; a frozen view's are shared by every reader of the snapshot, so they are
+// copied again here.
+func (s *Snapshot) nodesToSimulate() (ownedNodes, error) {
+	nodes, err := s.allNodes()
+	if err != nil {
+		return nil, err
+	}
+	if s.v.frozen {
+		nodes = lo.Map(nodes, func(n *state.StateNode, _ int) *state.StateNode { return n.DeepCopy() })
+	}
+	return ownedNodes(nodes), nil
+}
+
 func (s *Snapshot) nodesOf(ids []string) state.StateNodes {
 	out := make(state.StateNodes, 0, len(ids))
 	for _, id := range ids {

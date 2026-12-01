@@ -65,14 +65,20 @@ func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *
 	if err != nil {
 		return scheduling.Results{}, fmt.Errorf("determining pending pods, %w", err)
 	}
-	return simulateScheduling(ctx, kubeClient, provisioner, clk, recorder, cluster.DeepCopyNodes(), pods, nil, schedulerOpts, simulationOpts, candidates...)
+	return simulateScheduling(ctx, kubeClient, provisioner, clk, recorder, ownedNodes(cluster.DeepCopyNodes()), pods, nil, schedulerOpts, simulationOpts, candidates...)
 }
+
+// ownedNodes are state nodes no one else holds: the scheduler writes into the nodes it is given
+// (scheduling.NewExistingNode), so a simulation takes only nodes of this type. They come from a fresh copy of cluster
+// state (Cluster.DeepCopyNodes) or from Snapshot.nodesToSimulate, which copies a frozen view's shared nodes.
+type ownedNodes state.StateNodes
 
 // simulateScheduling is SimulateScheduling against given nodes, pending pods and PDBs (read now if nil), so that a
 // check can simulate against its snapshot.
 func simulateScheduling(ctx context.Context, kubeClient client.Client, provisioner *provisioning.Provisioner, clk clock.Clock, recorder events.Recorder,
-	nodes state.StateNodes, pendingPods []*corev1.Pod, pdbs *pdb.Limits, schedulerOpts []scheduling.Options, simulationOpts SimulationOptions, candidates ...*Candidate,
+	owned ownedNodes, pendingPods []*corev1.Pod, pdbs *pdb.Limits, schedulerOpts []scheduling.Options, simulationOpts SimulationOptions, candidates ...*Candidate,
 ) (scheduling.Results, error) {
+	nodes := state.StateNodes(owned)
 	candidateNames := sets.New[string](lo.Map(candidates, func(t *Candidate, i int) string { return t.Name() })...)
 	deletingNodes := nodes.Deleting()
 	stateNodes := lo.Filter(nodes.Active(), func(n *state.StateNode, _ int) bool {
