@@ -158,7 +158,7 @@ type moveBuilder func(sources []*Candidate, launches []*Replacement, results psc
 func (c *consolidation) computeConsolidation(ctx context.Context, newMove moveBuilder, candidates ...*Candidate) (*Move, error) {
 	var err error
 	// Run scheduling simulation to compute consolidation option
-	results, err := SimulateScheduling(ctx, c.kubeClient, c.cluster, c.provisioner, c.clock, c.recorder, []pscheduling.Options{pscheduling.IsConsolidationSimulation}, SimulationOptions{}, candidates...)
+	results, err := c.planningReader().Simulate(ctx, nil, []pscheduling.Options{pscheduling.IsConsolidationSimulation}, SimulationOptions{}, candidates...)
 	if err != nil {
 		// if a candidate node is now deleting, just retry
 		if errors.Is(err, errCandidateDeleting) {

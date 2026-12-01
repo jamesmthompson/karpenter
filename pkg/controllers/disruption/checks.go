@@ -298,30 +298,22 @@ func balancedScore(ctx context.Context, s *Reader, m *Move, allPools bool) (bool
 		return false, 0, err
 	}
 	savings := SumPrice(sources) - lo.SumBy(m.Launches(), func(r *Replacement) float64 { return currentLaunchPrice(pools, r) })
-	scores := lo.PickBy(ScorePools(savings, sources, totals), func(pool string, _ ScoreResult) bool { _, ok := checked[pool]; return ok })
-	score := lowestScore(scores)
-	return lo.EveryBy(lo.Values(scores), func(r ScoreResult) bool { return r.Approved() }), score, nil
+	approved, scores := approveScores(savings, sources, totals, allPools)
+	return approved, lowestScore(scores), nil
 }
 
-// currentLaunchPrice is LaunchPrice of a launch with its instance types as its NodePool offers them now: the cheapest
-// launchable offering compatible with its requirements, among its instance types that the NodePool still has, or 0 if
-// there is none.
+// currentLaunchPrice is LaunchPrice of a launch with its instance types as its NodePool offers them now, leaving out
+// those it no longer offers.
 func currentLaunchPrice(pools *nodePools, r *Replacement) float64 {
 	offered := pools.instanceTypes[r.NodePoolName]
-	var offerings cloudprovider.Offerings
-	for _, it := range r.NodeClaim.InstanceTypeOptions {
-		if cur, ok := offered[it.Name]; ok {
-			offerings = append(offerings, cur.Offerings.Launchable().Compatible(r.NodeClaim.Requirements)...)
-		}
-	}
-	if len(offerings) == 0 {
-		return 0
-	}
-	return offerings.Cheapest().Price
+	return cheapestLaunch(lo.FilterMap(r.NodeClaim.InstanceTypeOptions, func(it *cloudprovider.InstanceType, _ int) (*cloudprovider.InstanceType, bool) {
+		cur, ok := offered[it.Name]
+		return cur, ok
+	}), r.NodeClaim.Requirements)
 }
 
 // Backoff: none of the move's NodePools is backed off from drift after repeated failed replacements. The back-off
-// state isn't cluster state, so it records no keys; the check reads it fresh every time.
+// state isn't cluster state; the check reads it every time.
 func (ch Checks) Backoff() Check {
 	return ch.check(CheckBackoff, beforeSteps1And2, func(ctx context.Context, _ *Reader, m *Move, _ Step) error {
 		for _, p := range poolShares(m.Sources()) {

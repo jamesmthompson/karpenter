@@ -82,16 +82,11 @@ func (ch Checks) destinations(ctx context.Context, s *Reader, m *Move) (sets.Set
 	if moving.Len() == 0 {
 		return sets.New[string](), nil
 	}
-	pending, err := s.PendingPods(ctx)
-	if err != nil {
-		return nil, err
-	}
 	pdbs, err := s.PDBs(ctx)
 	if err != nil {
 		return nil, err
 	}
-	results, err := simulateScheduling(ctx, ch.kubeClient, ch.provisioner, ch.clock, s.recorder, ownedNodes(s.nodes()), pending, pdbs,
-		[]pscheduling.Options{pscheduling.IsConsolidationSimulation}, SimulationOptions{}, sources...)
+	results, err := s.Simulate(ctx, pdbs, []pscheduling.Options{pscheduling.IsConsolidationSimulation}, SimulationOptions{}, sources...)
 	if err != nil {
 		return nil, failed(err)
 	}

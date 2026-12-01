@@ -133,22 +133,16 @@ func ScoreMove(savings float64, disruptionCost float64, totals NodePoolTotals, k
 	}
 }
 
-// EvaluateBalancedMove scores each Balanced pool independently with ScorePools. Approved only when every Balanced pool
-// approves. Non-Balanced pools are skipped.
+// EvaluateBalancedMove is approveScores for generation, in the Balanced NodePools, with the move's savings, logging
+// each NodePool's score. A move with no sources is not approved.
 func EvaluateBalancedMove(ctx context.Context, cmd *Move, nodePoolTotals map[string]NodePoolTotals) (bool, map[string]ScoreResult) {
 	if len(cmd.Sources()) == 0 {
 		return false, nil
 	}
-	savings := cmd.Savings()
 	pools := poolShares(cmd.Sources())
-	allApproved := true
-	perPool := map[string]ScoreResult{}
-	for poolName, result := range ScorePools(savings, cmd.Sources(), nodePoolTotals) {
+	allApproved, perPool := approveScores(cmd.Savings(), cmd.Sources(), nodePoolTotals, false)
+	for poolName, result := range perPool {
 		share := pools[poolName]
-		if !share.nodePool.Spec.Disruption.ConsolidationPolicy.IsBalanced() {
-			continue
-		}
-		perPool[poolName] = result
 		totals := nodePoolTotals[poolName]
 		log.FromContext(ctx).V(1).Info("consolidation score",
 			"nodepool", poolName,
@@ -164,9 +158,20 @@ func EvaluateBalancedMove(ctx context.Context, cmd *Move, nodePoolTotals map[str
 			"decision", cmd.Decision(),
 			"candidates", lo.FilterMap(cmd.Sources(), func(c *Candidate, _ int) (string, bool) { return c.Name(), c.NodePool.Name == poolName }),
 		)
-		allApproved = allApproved && result.Approved()
 	}
 	return allApproved, perPool
+}
+
+// approveScores is the one Balanced approval. It scores a move that saves savings by deleting sources in the NodePools
+// it is judged in, every NodePool it deletes from if allPools, otherwise the Balanced ones, against their totals, and
+// approves it if every one of them approves. A move judged in no NodePool is approved. Generation passes the savings it
+// computed; the balanced check passes savings from current prices.
+func approveScores(savings float64, sources []*Candidate, totals map[string]NodePoolTotals, allPools bool) (bool, map[string]ScoreResult) {
+	pools := poolShares(sources)
+	scores := lo.PickBy(ScorePools(savings, sources, totals), func(pool string, _ ScoreResult) bool {
+		return allPools || pools[pool].nodePool.Spec.Disruption.ConsolidationPolicy.IsBalanced()
+	})
+	return lo.EveryBy(lo.Values(scores), func(r ScoreResult) bool { return r.Approved() }), scores
 }
 
 type poolShare struct {

@@ -159,7 +159,7 @@ func reject(format string, a ...any) error {
 
 // evaluate simulates deleting sources, the in-flight NodeClaim first, and returns the joint move, or a rejection.
 func (j *Joint) evaluate(ctx context.Context, sources []*Candidate) (*Move, error) {
-	results, err := SimulateScheduling(ctx, j.kubeClient, j.cluster, j.provisioner, j.clock, j.recorder,
+	results, err := j.planningReader().Simulate(ctx, nil,
 		[]pscheduling.Options{pscheduling.IsConsolidationSimulation}, SimulationOptions{}, sources...)
 	if err != nil {
 		return nil, reject("simulation failed, %s", err)
@@ -212,10 +212,10 @@ func (j *Joint) evaluate(ctx context.Context, sources []*Candidate) (*Move, erro
 	}
 	// A joint move must pass the Balanced check in every NodePool it deletes from, whatever the NodePool's
 	// consolidation policy, as the paper's stage 3 does.
-	for pool, r := range ScorePools(m.Savings(), m.Sources(), totals) {
-		if !r.Approved() {
-			return nil, reject("NodePool %s scores %.3f, below the Balanced threshold %.3f", pool, r.Score(), r.Threshold())
-		}
+	if approved, scores := approveScores(m.Savings(), m.Sources(), totals, true); !approved {
+		pool, _ := lo.FindKeyBy(scores, func(_ string, r ScoreResult) bool { return !r.Approved() })
+		r := scores[pool]
+		return nil, reject("NodePool %s scores %.3f, below the Balanced threshold %.3f", pool, r.Score(), r.Threshold())
 	}
 	return m, nil
 }

@@ -54,16 +54,16 @@ type SimulationOptions struct {
 	IncludeBlockedCandidatePods bool
 }
 
-// SimulateScheduling determines whether candidate workloads can be rescheduled after disruption, against the cluster
-// as it is now.
-func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *state.Cluster, provisioner *provisioning.Provisioner, clk clock.Clock, recorder events.Recorder,
-	schedulerOpts []scheduling.Options, simulationOpts SimulationOptions, candidates ...*Candidate,
-) (scheduling.Results, error) {
-	pods, err := provisioner.GetPendingPods(ctx)
+// Simulate simulates rescheduling the candidates' pods, with the pending pods, onto the cluster as it is now without
+// the candidates: a fresh copy of every node, the pending pods, and the PDBs (pdbs, or read now if nil). It is the one
+// simulation entry point: planning simulates through a planning reader, which publishes the provisioner's events, and
+// the destinations check through a check's reader, which publishes none.
+func (s *Reader) Simulate(ctx context.Context, pdbs *pdb.Limits, schedulerOpts []scheduling.Options, simulationOpts SimulationOptions, candidates ...*Candidate) (scheduling.Results, error) {
+	pending, err := s.PendingPods(ctx)
 	if err != nil {
-		return scheduling.Results{}, fmt.Errorf("determining pending pods, %w", err)
+		return scheduling.Results{}, err
 	}
-	return simulateScheduling(ctx, kubeClient, provisioner, clk, recorder, ownedNodes(cluster.DeepCopyNodes()), pods, nil, schedulerOpts, simulationOpts, candidates...)
+	return simulateScheduling(ctx, s.ch.kubeClient, s.ch.provisioner, s.ch.clock, s.recorder, ownedNodes(s.nodes()), pending, pdbs, schedulerOpts, simulationOpts, candidates...)
 }
 
 // ownedNodes are state nodes no one else holds: the scheduler writes into the nodes it is given
@@ -71,8 +71,7 @@ func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *
 // state (Cluster.DeepCopyNodes, Reader.nodes).
 type ownedNodes state.StateNodes
 
-// simulateScheduling is SimulateScheduling against given nodes, pending pods and PDBs (read now if nil), so that a
-// check can simulate against what it read.
+// simulateScheduling is Simulate against given nodes, pending pods and PDBs (read now if nil).
 func simulateScheduling(ctx context.Context, kubeClient client.Client, provisioner *provisioning.Provisioner, clk clock.Clock, recorder events.Recorder,
 	owned ownedNodes, pendingPods []*corev1.Pod, pdbs *pdb.Limits, schedulerOpts []scheduling.Options, simulationOpts SimulationOptions, candidates ...*Candidate,
 ) (scheduling.Results, error) {
@@ -204,17 +203,13 @@ func simulateScheduling(ctx context.Context, kubeClient client.Client, provision
 // A false terminateFirst with pods still pending in the returned Results is the caller's Blocked signal, unchanged.
 func SimulateSchedulingWithReservedFallback(
 	ctx context.Context,
-	kubeClient client.Client,
-	cluster *state.Cluster,
-	provisioner *provisioning.Provisioner,
-	clk clock.Clock,
-	recorder events.Recorder,
+	r *Reader,
 	candidate *Candidate,
 	terminateFirstEnabled bool,
 	simulationOpts SimulationOptions,
 ) (results scheduling.Results, terminateFirst bool, err error) {
 	// Pass 1: replace-first feasibility.
-	results, err = SimulateScheduling(ctx, kubeClient, cluster, provisioner, clk, recorder, nil, simulationOpts, candidate)
+	results, err = r.Simulate(ctx, nil, nil, simulationOpts, candidate)
 	if err != nil || results.AllNonPendingPodsScheduled() {
 		return results, false, err
 	}
@@ -226,13 +221,13 @@ func SimulateSchedulingWithReservedFallback(
 	if !terminateFirstEnabled || candidate.capacityType != v1.CapacityTypeReserved || reservationID == "" {
 		return results, false, nil
 	}
-	if awaitsTransientCapacity(ctx, provisioner.CloudProvider(), candidate) {
+	if awaitsTransientCapacity(ctx, r.ch.provisioner.CloudProvider(), candidate) {
 		return results, false, nil
 	}
 
 	// Pass 2: terminate-first feasibility — credit the candidate's reservation slot back and require every pod to place
 	// under strict mode.
-	tfResults, err := SimulateScheduling(ctx, kubeClient, cluster, provisioner, clk, recorder,
+	tfResults, err := r.Simulate(ctx, nil,
 		[]scheduling.Options{scheduling.DisableReservedCapacityFallback, scheduling.CreditReservationCapacity(reservationID, 1)}, simulationOpts, candidate)
 	if err != nil {
 		return results, false, err

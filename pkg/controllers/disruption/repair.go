@@ -247,7 +247,7 @@ func (r *Repair) generate(ctx context.Context, disruptionBudgetMapping map[strin
 			return []*Move{r.newMove(candidate, replacementsFromNodeClaims(result.NewNodeClaims...), result, "")}, nil
 		}
 		// Repair pre-spins for all reschedulable workload, including pods whose eviction is currently blocked.
-		results, terminateFirst, err := SimulateSchedulingWithReservedFallback(ctx, r.kubeClient, r.cluster, r.provisioner, r.clock, r.recorder, candidate,
+		results, terminateFirst, err := SimulateSchedulingWithReservedFallback(ctx, r.planningReader(), candidate,
 			terminateFirstEnabled, SimulationOptions{IncludeBlockedCandidatePods: true})
 		if err != nil {
 			if errors.Is(err, errCandidateDeleting) {

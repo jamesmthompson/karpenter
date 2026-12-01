@@ -28,6 +28,8 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
+	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
 )
@@ -56,4 +58,12 @@ func NodePoolStats(cluster *state.Cluster, reason v1.DisruptionReason) (numNodes
 // method's Generate directly.
 func WithSpentGenerationBudget(ctx context.Context) context.Context {
 	return withGenerationBudget(ctx, &generationBudget{clock: clock.RealClock{}, deadline: time.Time{}})
+}
+
+// SimulateScheduling is Reader.Simulate through a planning reader built from the given clients, for the specs written
+// against upstream's signature.
+func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *state.Cluster, provisioner *provisioning.Provisioner, clk clock.Clock, recorder events.Recorder,
+	schedulerOpts []pscheduling.Options, simulationOpts SimulationOptions, candidates ...*Candidate) (pscheduling.Results, error) {
+	r := NewChecks(clk, cluster, kubeClient, provisioner, provisioner.CloudProvider(), recorder, nil, nil).planningReader()
+	return r.Simulate(ctx, nil, schedulerOpts, simulationOpts, candidates...)
 }

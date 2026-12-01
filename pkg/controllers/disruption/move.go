@@ -36,6 +36,7 @@ import (
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
+	"sigs.k8s.io/karpenter/pkg/scheduling"
 )
 
 // ActionKind is one of the changes a move makes to the cluster.
@@ -321,10 +322,15 @@ func (m *Move) Results() pscheduling.Results {
 
 // LaunchPrice is the hourly price a new NodeClaim is expected to launch at: its cheapest launchable offering compatible
 // with its requirements, across all its instance types. A NodeClaim with no such offering contributes 0. It is the one
-// price formula for new nodes: savings, the destinations check and joint moves all use it.
+// price formula for new nodes: savings, joint moves and the balanced check (with the instance types the NodePool
+// offers now) all use it.
 func LaunchPrice(nc *pscheduling.NodeClaim) float64 {
-	cheapest := lo.FlatMap(nc.InstanceTypeOptions, func(it *cloudprovider.InstanceType, _ int) []*cloudprovider.Offering {
-		return it.Offerings.Launchable().Compatible(nc.Requirements)
+	return cheapestLaunch(nc.InstanceTypeOptions, nc.Requirements)
+}
+
+func cheapestLaunch(its []*cloudprovider.InstanceType, reqs scheduling.Requirements) float64 {
+	cheapest := lo.FlatMap(its, func(it *cloudprovider.InstanceType, _ int) []*cloudprovider.Offering {
+		return it.Offerings.Launchable().Compatible(reqs)
 	})
 	if len(cheapest) == 0 {
 		return 0
