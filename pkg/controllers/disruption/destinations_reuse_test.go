@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
@@ -286,6 +287,29 @@ var _ = Describe("Checks against changes to the move's nodes", func() {
 		Expect(counters["check-runs/destinations"]).To(BeEquivalentTo(2), "%v", counters)
 		Expect(counters["check-runs/sources"]).To(BeEquivalentTo(2))
 		Expect(counters["check-runs/balanced"]).To(BeEquivalentTo(2))
+	})
+	It("scores the move with current prices: a source that became nearly free fails the balanced check", func() {
+		setup(v1.ConsolidationPolicyBalanced, test.PodOptions{})
+		// The move as the controller builds it, whose NodePool totals come from the cluster's cost tracking.
+		single := plannerMethod[*disruption.SingleNodeConsolidation]()
+		candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, single.ShouldDisrupt, single.Class(), queue)
+		Expect(err).ToNot(HaveOccurred())
+		moves, err := single.Generate(ctx, map[string]int{nodePool.Name: 10}, candidates...)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(moves).To(HaveLen(1))
+		move := moves[0]
+		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		prices := lo.Map(mostExpensiveInstance.Offerings, func(o *cloudprovider.Offering, _ int) float64 { return o.Price })
+		DeferCleanup(func() {
+			for i, o := range mostExpensiveInstance.Offerings {
+				o.Price = prices[i]
+			}
+		})
+		for _, o := range mostExpensiveInstance.Offerings {
+			o.Price = 0.000001
+		}
+		err = move.Check(ctx, nil, disruption.StepLaunch)
+		Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckBalanced), "%v", err)
 	})
 	It("stops the move when a destination loses capacity below what the move needs", func() {
 		setup(v1.ConsolidationPolicyWhenEmptyOrUnderutilized, test.PodOptions{})

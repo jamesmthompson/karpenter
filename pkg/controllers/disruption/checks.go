@@ -255,11 +255,12 @@ func (ch Checks) Pods() Check {
 	return c
 }
 
-// Balanced: the move's savings still pass the Balanced check against the snapshot's NodePool totals, in every NodePool
-// it deletes from if allPools, otherwise in those with the Balanced consolidation policy.
+// Balanced: the move's savings, computed from current prices, still pass the Balanced check against the NodePools'
+// current totals, in every NodePool it deletes from if allPools, otherwise in those with the Balanced consolidation
+// policy.
 func (ch Checks) Balanced(allPools bool) Check {
 	c := ch.check(CheckBalanced, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
-		approved, score, err := balancedScore(ctx, s, m, allPools, !s.dry)
+		approved, score, err := balancedScore(ctx, s, m, allPools)
 		if err != nil {
 			return err
 		}
@@ -272,10 +273,10 @@ func (ch Checks) Balanced(allPools bool) Check {
 }
 
 // balancedScore scores the move in the NodePools the balanced check checks (every NodePool it deletes from if
-// allPools, otherwise the Balanced ones) against the view's current totals, with its savings and its sources' current
-// disruption cost (a source that lost pods disrupts less), and reports whether every one approves and the lowest
-// score. A move with no checked NodePool is approved. record keeps the score on the move.
-func balancedScore(ctx context.Context, s *Snapshot, m *Move, allPools, record bool) (bool, float64, error) {
+// allPools, otherwise the Balanced ones) against their current totals, with its savings from current prices and its
+// sources' current disruption cost (a source that lost pods disrupts less), and reports whether every one approves and
+// the lowest score. A move with no checked NodePool is approved.
+func balancedScore(ctx context.Context, s *Snapshot, m *Move, allPools bool) (bool, float64, error) {
 	checked := lo.PickBy(poolShares(m.Sources()), func(_ string, p poolShare) bool {
 		return allPools || p.nodePool.Spec.Disruption.ConsolidationPolicy.IsBalanced()
 	})
@@ -286,18 +287,39 @@ func balancedScore(ctx context.Context, s *Snapshot, m *Move, allPools, record b
 	if err != nil {
 		return false, 0, err
 	}
-	sources := lo.Map(m.Sources(), func(src *Candidate, _ int) *Candidate {
-		if cur, err := s.Source(ctx, src, m.Class()); err == nil {
-			return cur
+	sources := make([]*Candidate, 0, len(m.Sources()))
+	for _, src := range m.Sources() {
+		cur, err := s.Source(ctx, src, m.Class())
+		if err != nil {
+			return false, 0, err
 		}
-		return src
-	})
-	scores := lo.PickBy(ScorePools(m.Savings(), sources, totals), func(pool string, _ ScoreResult) bool { _, ok := checked[pool]; return ok })
-	score := lowestScore(scores)
-	if record {
-		m.setCheckedScore(score)
+		sources = append(sources, cur)
 	}
+	pools, err := s.nodePools(ctx)
+	if err != nil {
+		return false, 0, err
+	}
+	savings := SumPrice(sources) - lo.SumBy(m.Launches(), func(r *Replacement) float64 { return currentLaunchPrice(pools, r) })
+	scores := lo.PickBy(ScorePools(savings, sources, totals), func(pool string, _ ScoreResult) bool { _, ok := checked[pool]; return ok })
+	score := lowestScore(scores)
 	return lo.EveryBy(lo.Values(scores), func(r ScoreResult) bool { return r.Approved() }), score, nil
+}
+
+// currentLaunchPrice is LaunchPrice of a launch with its instance types as its NodePool offers them now: the cheapest
+// launchable offering compatible with its requirements, among its instance types that the NodePool still has, or 0 if
+// there is none.
+func currentLaunchPrice(pools *nodePools, r *Replacement) float64 {
+	offered := pools.instanceTypes[r.NodePoolName]
+	var offerings cloudprovider.Offerings
+	for _, it := range r.NodeClaim.InstanceTypeOptions {
+		if cur, ok := offered[it.Name]; ok {
+			offerings = append(offerings, cur.Offerings.Launchable().Compatible(r.NodeClaim.Requirements)...)
+		}
+	}
+	if len(offerings) == 0 {
+		return 0
+	}
+	return offerings.Cheapest().Price
 }
 
 // Backoff: none of the move's NodePools is backed off from drift after repeated failed replacements. The back-off
