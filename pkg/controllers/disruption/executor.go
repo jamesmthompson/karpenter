@@ -111,7 +111,7 @@ func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...Outcom
 		f()
 	}
 	if lo.SomeBy(moves, scored) {
-		if totals, err := round.Snapshot(ctx).Totals(ctx); err == nil {
+		if totals, err := round.Reader(ctx).Totals(ctx, nil); err == nil {
 			score(moves, totals)
 		}
 	}
@@ -261,7 +261,7 @@ func (e *Executor) check(ctx context.Context, round *Round, m *Move) error {
 	if !runsBefore(m.Predicate, StepTaint) {
 		return nil
 	}
-	return m.Check(ctx, round.Snapshot(ctx), StepTaint)
+	return m.Check(ctx, round.Reader(ctx), StepTaint)
 }
 
 // claim is the optimistic claim a destinations check makes before steps 1 and 2: under the executor's lock, it refuses
@@ -340,7 +340,7 @@ func (e *Executor) admit(ctx context.Context, round *Round, m *Move) error {
 	for {
 		var budgets map[string]int
 		if len(need) > 0 {
-			b, err := round.Snapshot(ctx).Budgets(ctx, m.Reason())
+			b, err := round.Reader(ctx).Budgets(ctx, m.Reason())
 			if err != nil {
 				return err
 			}

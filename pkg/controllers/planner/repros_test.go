@@ -247,7 +247,7 @@ var _ = Describe("Churn", func() {
 		joint, ok := lo.Find(disruption.NewMethods(ctx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost),
 			func(m disruption.Method) bool { _, ok := m.(*disruption.Joint); return ok })
 		Expect(ok).To(BeTrue())
-		candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, joint.ShouldDisrupt, joint.Class(), queue)
+		candidates, err := disruption.NewChecks(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost).Reader().Candidates(ctx, joint.Class(), joint.ShouldDisrupt)
 		Expect(err).ToNot(HaveOccurred())
 		moves, err := joint.Generate(ctx, map[string]int{nodePool.Name: 10}, candidates...)
 		Expect(err).ToNot(HaveOccurred())

@@ -46,7 +46,7 @@ type NodePoolTotals struct {
 // computed from pod objects. For non-candidate nodes, we use the exact
 // disruption cost maintained incrementally on StateNode.
 //
-// The totals describe each pool as it runs now: the in-flight NodeClaims a joint move may cancel (Snapshot.InFlight)
+// The totals describe each pool as it runs now: the in-flight NodeClaims a joint move may cancel (Reader.InFlight)
 // run nothing yet, so they add neither cost nor disruption cost. A move that cancels one still counts its price in its
 // savings, the cost its provisioning move would otherwise add to the pool.
 func poolTotals(_ context.Context, allCandidates []*Candidate, allNodes []*state.StateNode, inFlight []*Candidate, clusterCost *cost.ClusterCost) map[string]NodePoolTotals {

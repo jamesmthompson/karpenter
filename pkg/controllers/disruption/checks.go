@@ -65,7 +65,7 @@ const (
 type Check struct {
 	Name  string
 	Steps []Step
-	Run   func(ctx context.Context, s *Snapshot, m *Move, step Step) error
+	Run   func(ctx context.Context, s *Reader, m *Move, step Step) error
 	// from is how a check reads the shared view when it runs outside an execution round (step 3, tests).
 	from *Checks
 }
@@ -101,7 +101,7 @@ func NewChecks(clk clock.Clock, cluster *state.Cluster, kubeClient client.Client
 }
 
 // check builds a check that takes its snapshot from ch when it runs outside an execution round.
-func (ch Checks) check(name string, steps []Step, run func(ctx context.Context, s *Snapshot, m *Move, step Step) error) Check {
+func (ch Checks) check(name string, steps []Step, run func(ctx context.Context, s *Reader, m *Move, step Step) error) Check {
 	return Check{Name: name, Steps: steps, Run: run, from: &ch}
 }
 
@@ -116,11 +116,11 @@ func runsBefore(predicate []Check, step Step) bool {
 	return lo.SomeBy(predicate, func(c Check) bool { return lo.Contains(c.Steps, step) })
 }
 
-// Sources: each of the move's sources is still a candidate in the snapshot (Snapshot.Source): an existing node is
+// Sources: each of the move's sources is still a candidate (Reader.Source): an existing node is
 // still a candidate of the move's class (no do-not-disrupt pods, PDBs allow eviction, not nominated, not already being
 // disrupted) and filter still accepts it; an in-flight NodeClaim is still in flight with no pods bound to it.
 func (ch Checks) Sources(filter CandidateFilter) Check {
-	c := ch.check(CheckSources, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
+	c := ch.check(CheckSources, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
 		for _, src := range m.Sources() {
 			cand, err := s.Source(ctx, src, m.Class())
 			if err != nil {
@@ -139,7 +139,7 @@ func (ch Checks) Sources(filter CandidateFilter) Check {
 }
 
 // Budget: the disruption budgets for the move's reason still cover its sources in each NodePool. As in
-// BuildDisruptionBudgetMapping, only initialized sources count against a budget; for the Unhealthy reason (repair),
+// Reader.Budgets, only initialized sources count against a budget; for the Unhealthy reason (repair),
 // NotReady nodes don't consume the budget either.
 //
 // The counts it reads are the ones cluster state keeps for each NodePool (state.Cluster.BudgetCount), not a recount:
@@ -147,7 +147,7 @@ func (ch Checks) Sources(filter CandidateFilter) Check {
 // if every change to cluster state recounts the nodes it touched; the spec "matches a recount after every kind of
 // cluster state change" in state/keys_test.go checks that, and shadow mode recounts at every read.
 func (ch Checks) Budget() Check {
-	c := ch.check(CheckBudget, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
+	c := ch.check(CheckBudget, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
 		budgets, err := s.Budgets(ctx, m.Reason())
 		if err != nil {
 			return err
@@ -181,7 +181,7 @@ func budgetNeed(sources []*Candidate) map[string]int {
 // creates each NodeClaim; and a static NodePool has room under its node limit for every static NodeClaim the move
 // launches. The queue reserves that room just before it creates them.
 func (ch Checks) Limits() Check {
-	c := ch.check(CheckLimits, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
+	c := ch.check(CheckLimits, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
 		for pool, launches := range lo.GroupBy(m.Launches(), func(r *Replacement) string { return r.NodePoolName }) {
 			np, err := s.NodePool(ctx, pool)
 			if err != nil {
@@ -215,7 +215,7 @@ func nodeLimit(np *v1.NodePool) int64 {
 
 // Pending: every pending pod the move binds is still pending.
 func (ch Checks) Pending() Check {
-	c := ch.check(CheckPending, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
+	c := ch.check(CheckPending, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
 		pods, err := s.PendingPods(ctx)
 		if err != nil {
 			return err
@@ -235,7 +235,7 @@ func (ch Checks) Pending() Check {
 // taint, and the queue evicts them with the rest. A pod the move didn't plan for that doesn't tolerate the taint bound
 // before the taint landed; it stops the move unless a destinations check before step 1 or 2 placed it.
 func (ch Checks) Pods() Check {
-	c := ch.check(CheckPods, []Step{StepDelete}, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
+	c := ch.check(CheckPods, []Step{StepDelete}, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
 		evicts := sets.New(lo.Map(m.Of(UnbindPod), func(a Action, _ int) types.UID { return a.Pod.UID })...)
 		for _, src := range m.Sources() {
 			sn, ok := s.node(NodeKey(src.StateNode))
@@ -264,7 +264,7 @@ func (ch Checks) Pods() Check {
 // current totals, in every NodePool it deletes from if allPools, otherwise in those with the Balanced consolidation
 // policy.
 func (ch Checks) Balanced(allPools bool) Check {
-	c := ch.check(CheckBalanced, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
+	c := ch.check(CheckBalanced, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
 		approved, score, err := balancedScore(ctx, s, m, allPools)
 		if err != nil {
 			return err
@@ -281,14 +281,14 @@ func (ch Checks) Balanced(allPools bool) Check {
 // allPools, otherwise the Balanced ones) against their current totals, with its savings from current prices and its
 // sources' current disruption cost (a source that lost pods disrupts less), and reports whether every one approves and
 // the lowest score. A move with no checked NodePool is approved.
-func balancedScore(ctx context.Context, s *Snapshot, m *Move, allPools bool) (bool, float64, error) {
+func balancedScore(ctx context.Context, s *Reader, m *Move, allPools bool) (bool, float64, error) {
 	checked := lo.PickBy(poolShares(m.Sources()), func(_ string, p poolShare) bool {
 		return allPools || p.nodePool.Spec.Disruption.ConsolidationPolicy.IsBalanced()
 	})
 	if len(checked) == 0 {
 		return true, 0, nil
 	}
-	totals, err := s.TotalsFor(ctx, sets.KeySet(checked))
+	totals, err := s.Totals(ctx, func(pool string) bool { _, ok := checked[pool]; return ok })
 	if err != nil {
 		return false, 0, err
 	}
@@ -330,7 +330,7 @@ func currentLaunchPrice(pools *nodePools, r *Replacement) float64 {
 // Backoff: none of the move's NodePools is backed off from drift after repeated failed replacements. The back-off
 // state isn't cluster state, so it records no keys; the check reads it fresh every time.
 func (ch Checks) Backoff() Check {
-	return ch.check(CheckBackoff, beforeSteps1And2, func(ctx context.Context, _ *Snapshot, m *Move, _ Step) error {
+	return ch.check(CheckBackoff, beforeSteps1And2, func(ctx context.Context, _ *Reader, m *Move, _ Step) error {
 		for _, p := range poolShares(m.Sources()) {
 			if driftBackoffEnabled(ctx, ch.backoff()) && ch.backoff().IsBackedOff(p.nodePool) {
 				return fail("NodePool %s is backed off from drift", p.nodePool.Name)
@@ -358,11 +358,8 @@ func readyNoLater(created, now time.Time, allowance time.Duration) bool {
 // ExpectedLaunchTime, the new node's as now plus the same, so in effect a NodeClaim created more than allowance ago is
 // not cancelled. It reads the clock, so its pass is never stored.
 func (ch Checks) ReadyNoLater(allowance time.Duration) Check {
-	return ch.check(CheckReadyNoLater, beforeSteps1And2, func(_ context.Context, s *Snapshot, m *Move, _ Step) error {
+	return ch.check(CheckReadyNoLater, beforeSteps1And2, func(_ context.Context, s *Reader, m *Move, _ Step) error {
 		now := ch.clock.Now()
-		if s != nil {
-			now = s.now()
-		}
 		for _, src := range m.Sources() {
 			if !src.InFlight() || src.NodeClaim == nil {
 				continue
@@ -379,7 +376,7 @@ func (ch Checks) ReadyNoLater(allowance time.Duration) Check {
 // Rebootable, before step 1: the source's NodeClaim, read from the API server because cluster state can lag, is not
 // already rebooting or deleting, so it can be handed to the reboot controller.
 func (ch Checks) Rebootable() Check {
-	return ch.check(CheckRebootable, []Step{StepTaint}, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
+	return ch.check(CheckRebootable, []Step{StepTaint}, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
 		for _, src := range m.Sources() {
 			nc, err := s.NodeClaim(ctx, src.NodeClaim.Name)
 			if err != nil {

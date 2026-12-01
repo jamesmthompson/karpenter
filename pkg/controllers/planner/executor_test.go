@@ -43,7 +43,7 @@ import (
 // checkFunc is a predicate of one check, before every step, that runs a function.
 func checkFunc(f func(context.Context, disruption.Step) error) []disruption.Check {
 	return []disruption.Check{{Name: "test", Steps: []disruption.Step{disruption.StepTaint, disruption.StepLaunch, disruption.StepDelete},
-		Run: func(ctx context.Context, _ *disruption.Snapshot, _ *disruption.Move, step disruption.Step) error {
+		Run: func(ctx context.Context, _ *disruption.Reader, _ *disruption.Move, step disruption.Step) error {
 			return f(ctx, step)
 		}}}
 }
@@ -247,7 +247,7 @@ var _ = Describe("Parallel emptiness", func() {
 	// together of them are in step 2 at the same time, or gives up after a few seconds. It returns whether they met.
 	emptinessMoves := func(together int) ([]*disruption.Move, *atomic.Bool) {
 		GinkgoHelper()
-		candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, emptiness.ShouldDisrupt, emptiness.Class(), queue)
+		candidates, err := disruption.NewChecks(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost).Reader().Candidates(ctx, emptiness.Class(), emptiness.ShouldDisrupt)
 		Expect(err).ToNot(HaveOccurred())
 		moves, err := emptiness.Generate(ctx, map[string]int{nodePool.Name: len(candidates)}, candidates...)
 		Expect(err).ToNot(HaveOccurred())
@@ -255,7 +255,7 @@ var _ = Describe("Parallel emptiness", func() {
 		met := &atomic.Bool{}
 		for _, m := range moves {
 			m.Predicate = append(m.Predicate, disruption.Check{Name: "together", Steps: []disruption.Step{disruption.StepLaunch},
-				Run: func(context.Context, *disruption.Snapshot, *disruption.Move, disruption.Step) error {
+				Run: func(context.Context, *disruption.Reader, *disruption.Move, disruption.Step) error {
 					arrived.Add(1)
 					for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 						if arrived.Load() >= int32(together) {

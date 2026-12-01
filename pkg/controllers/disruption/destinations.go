@@ -45,11 +45,11 @@ import (
 // since the simulation began, which re-runs the check once (Executor.claim). So two moves never count the same free
 // capacity, at step 1 or at step 2. Destinations checks run in parallel; only the claim is serialized.
 func (ch Checks) Destinations() Check {
-	return ch.check(CheckDestinations, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
+	return ch.check(CheckDestinations, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
 		for attempt := 0; ; attempt++ {
 			at := s.claimCount()
 			used, err := ch.destinations(ctx, s, m)
-			if err != nil || s.dry {
+			if err != nil {
 				return err
 			}
 			err = s.claim(m, used, at)
@@ -67,7 +67,7 @@ func (ch Checks) Destinations() Check {
 
 // destinations runs the simulation for the move's pods, judges it, records which of the sources' pods it placed
 // (Move.wasPlaced, for the pods check), and returns the existing nodes it placed the move's pods on.
-func (ch Checks) destinations(ctx context.Context, s *Snapshot, m *Move) (sets.Set[string], error) {
+func (ch Checks) destinations(ctx context.Context, s *Reader, m *Move) (sets.Set[string], error) {
 	sources := make([]*Candidate, 0, len(m.Sources()))
 	for _, src := range m.Sources() {
 		cand, err := s.Source(ctx, src, m.Class())
@@ -94,11 +94,7 @@ func (ch Checks) destinations(ctx context.Context, s *Snapshot, m *Move) (sets.S
 	if err != nil {
 		return nil, err
 	}
-	nodes, err := s.nodesToSimulate()
-	if err != nil {
-		return nil, err
-	}
-	results, err := simulateScheduling(ctx, ch.kubeClient, ch.provisioner, ch.clock, s.recorder, nodes, pending, pdbs,
+	results, err := simulateScheduling(ctx, ch.kubeClient, ch.provisioner, ch.clock, s.recorder, ownedNodes(s.nodes()), pending, pdbs,
 		[]pscheduling.Options{pscheduling.IsConsolidationSimulation}, SimulationOptions{}, sources...)
 	if err != nil {
 		return nil, failed(err)
@@ -107,9 +103,6 @@ func (ch Checks) destinations(ctx context.Context, s *Snapshot, m *Move) (sets.S
 	used, err := judgeDestinations(results, moving, planned)
 	if err != nil {
 		return nil, failed(err)
-	}
-	if s.dry {
-		return used, nil
 	}
 	placed := sets.New[types.UID]()
 	for _, pods := range append(lo.Map(results.ExistingNodes, func(en *pscheduling.ExistingNode, _ int) []*corev1.Pod { return en.Pods }),
@@ -120,7 +113,7 @@ func (ch Checks) destinations(ctx context.Context, s *Snapshot, m *Move) (sets.S
 			}
 		}
 	}
-	m.markPlaced(placed)
+	s.markPlaced(m, placed)
 	return used, nil
 }
 

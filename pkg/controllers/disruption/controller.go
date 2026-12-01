@@ -386,11 +386,8 @@ func (c *Controller) generateFrom(ctx context.Context, disruption Method, plan [
 		metrics.ReasonLabel:    strings.ToLower(string(disruption.Reason())),
 		ConsolidationTypeLabel: disruption.ConsolidationType(),
 	})()
-	// The method plans from a snapshot it takes now, as it starts: its candidates, and multi-node and single-node
-	// consolidation's NodePool totals and the joint generator's in-flight NodeClaims, all as the cluster is now.
-	s := Checks{clock: c.clock, cluster: c.cluster, kubeClient: c.kubeClient, cloudProvider: c.cloudProvider,
-		recorder: c.recorder, queue: c.queue, clusterCost: c.clusterCost}.planningSnapshot()
-	ctx = withMethodSnapshot(ctx, s)
+	// The method plans from the cluster as it is now, as it starts.
+	s := c.checks().planningReader()
 	candidates, err := s.Candidates(ctx, disruption.Class(), disruption.ShouldDisrupt)
 	if err != nil {
 		return nil, skipInputs{}, fmt.Errorf("determining candidates, %w", err)
@@ -403,7 +400,7 @@ func (c *Controller) generateFrom(ctx context.Context, disruption Method, plan [
 	if len(candidates) == 0 {
 		return nil, skipInputs{}, nil
 	}
-	disruptionBudgetMapping, err := BuildDisruptionBudgetMapping(ctx, c.cluster, c.clock, c.kubeClient, c.cloudProvider, c.recorder, disruption.Reason())
+	disruptionBudgetMapping, err := s.PlanningBudgets(ctx, disruption.Reason())
 	if err != nil {
 		return nil, skipInputs{}, fmt.Errorf("building disruption budgets, %w", err)
 	}
@@ -489,18 +486,9 @@ func outranksAll(move *Move, p Priority, bound float64) bool {
 	}
 }
 
-type methodSnapshotKey struct{}
-
-// withMethodSnapshot gives a method the planning snapshot it took as it started generating (methodSnapshot).
-func withMethodSnapshot(ctx context.Context, s *Snapshot) context.Context {
-	return context.WithValue(ctx, methodSnapshotKey{}, s)
-}
-
-// methodSnapshot is the planning snapshot the generating method took as it started, or nil for a method called
-// directly: then it takes its own.
-func methodSnapshot(ctx context.Context) *Snapshot {
-	s, _ := ctx.Value(methodSnapshotKey{}).(*Snapshot)
-	return s
+// checks returns the clients the controller plans with.
+func (c *Controller) checks() Checks {
+	return NewChecks(c.clock, c.cluster, c.kubeClient, c.provisioner, c.cloudProvider, c.recorder, c.queue, c.clusterCost)
 }
 
 // budgeted reports whether a method shares the pass's generation budget: emptiness, joint, multi-node and

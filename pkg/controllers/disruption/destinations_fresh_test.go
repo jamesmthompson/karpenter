@@ -71,7 +71,7 @@ var _ = Describe("Destinations after pods leave the destination nodes", func() {
 
 		// The checks' view reads every node, as an execution round's scoring does at the start of a pass.
 		checks := disruption.NewChecks(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost)
-		_, err := checks.Snapshot().Totals(ctx)
+		_, err := checks.Reader().Totals(ctx, nil)
 		Expect(err).ToNot(HaveOccurred())
 
 		// A scale-down removes the big pods from nodes[1] and nodes[2].

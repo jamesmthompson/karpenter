@@ -513,7 +513,7 @@ func (q *Queue) Start(ctx context.Context, m *Move, round *Round) error {
 
 	// Step 2 of a move: the sources are tainted. A failing predicate removes the taints and DisruptionReason
 	// conditions, as the queue does when a move fails.
-	if err := m.Check(ctx, round.Snapshot(ctx), StepLaunch); err != nil {
+	if err := m.Check(ctx, round.Reader(ctx), StepLaunch); err != nil {
 		return q.unmarkDisrupted(ctx, m, err)
 	}
 	if err := q.reserveStaticNodes(ctx, m); err != nil {

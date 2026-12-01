@@ -21,7 +21,31 @@ import (
 	"time"
 
 	"k8s.io/utils/clock"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	"sigs.k8s.io/karpenter/pkg/controllers/state"
+	"sigs.k8s.io/karpenter/pkg/events"
 )
+
+// GetCandidates is upstream's signature for Reader.Candidates with a planning reader, for the specs written against
+// it.
+func GetCandidates(ctx context.Context, cluster *state.Cluster, kubeClient client.Client, recorder events.Recorder, clk clock.Clock,
+	cloudProvider cloudprovider.CloudProvider, shouldDisrupt CandidateFilter, disruptionClass string, queue *Queue,
+) ([]*Candidate, error) {
+	return NewChecks(clk, cluster, kubeClient, nil, cloudProvider, recorder, queue, nil).planningReader().Candidates(ctx, disruptionClass, shouldDisrupt)
+}
+
+// BuildDisruptionBudgetMapping is upstream's signature for Reader.PlanningBudgets, for the specs written against it.
+func BuildDisruptionBudgetMapping(ctx context.Context, cluster *state.Cluster, clk clock.Clock, kubeClient client.Client, cloudProvider cloudprovider.CloudProvider, recorder events.Recorder, reason v1.DisruptionReason) (map[string]int, error) {
+	return NewChecks(clk, cluster, kubeClient, nil, cloudProvider, recorder, nil, nil).planningReader().PlanningBudgets(ctx, reason)
+}
+
+// NodePoolStats counts every node of cluster state towards its NodePool's disruption budgets (NodePoolStatsFromNodes).
+func NodePoolStats(cluster *state.Cluster, reason v1.DisruptionReason) (numNodes, disrupting map[string]int) {
+	return NodePoolStatsFromNodes(cluster.DeepCopyNodes(), reason)
+}
 
 // WithSpentGenerationBudget is ctx with a pass's generation budget that is already spent, for specs that call a
 // method's Generate directly.

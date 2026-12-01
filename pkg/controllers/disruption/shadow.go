@@ -52,3 +52,14 @@ func ShadowMismatches() ([]string, int64) {
 	shadowMismatches = nil
 	return out, shadowCompared.Swap(0)
 }
+
+// shadowBudgetRead recounts every NodePool's nodes at a budget read and records a mismatch with the kept counts.
+func shadowBudgetRead(s *Reader) {
+	if !shadowEnabled() {
+		return
+	}
+	shadowCompared.Add(1)
+	if err := s.ch.cluster.VerifyBudgetCounts(); err != nil {
+		shadowMismatch("budget counts: %v", err)
+	}
+}

@@ -36,12 +36,10 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
-	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
-	"sigs.k8s.io/karpenter/pkg/metrics"
 	operatorlogging "sigs.k8s.io/karpenter/pkg/operator/logging"
 	pkgscheduling "sigs.k8s.io/karpenter/pkg/scheduling"
 	nodepoolutils "sigs.k8s.io/karpenter/pkg/utils/nodepool"
@@ -70,11 +68,11 @@ func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *
 
 // ownedNodes are state nodes no one else holds: the scheduler writes into the nodes it is given
 // (scheduling.NewExistingNode), so a simulation takes only nodes of this type. They come from a fresh copy of cluster
-// state (Cluster.DeepCopyNodes) or from Snapshot.nodesToSimulate, which copies a frozen view's shared nodes.
+// state (Cluster.DeepCopyNodes, Reader.nodes).
 type ownedNodes state.StateNodes
 
 // simulateScheduling is SimulateScheduling against given nodes, pending pods and PDBs (read now if nil), so that a
-// check can simulate against its snapshot.
+// check can simulate against what it read.
 func simulateScheduling(ctx context.Context, kubeClient client.Client, provisioner *provisioning.Provisioner, clk clock.Clock, recorder events.Recorder,
 	owned ownedNodes, pendingPods []*corev1.Pod, pdbs *pdb.Limits, schedulerOpts []scheduling.Options, simulationOpts SimulationOptions, candidates ...*Candidate,
 ) (scheduling.Results, error) {
@@ -269,15 +267,6 @@ func (u *UninitializedNodeError) Error() string {
 	return fmt.Sprintf("would schedule against uninitialized %s", strings.Join(info, ", "))
 }
 
-// GetCandidates returns the nodes that are candidates of disruptionClass and that shouldDisrupt accepts, publishing
-// events for nodes that are not, as planning does.
-func GetCandidates(ctx context.Context, cluster *state.Cluster, kubeClient client.Client, recorder events.Recorder, clk clock.Clock,
-	cloudProvider cloudprovider.CloudProvider, shouldDisrupt CandidateFilter, disruptionClass string, queue *Queue,
-) ([]*Candidate, error) {
-	ch := Checks{clock: clk, cluster: cluster, kubeClient: kubeClient, cloudProvider: cloudProvider, recorder: recorder, queue: queue}
-	return ch.planningSnapshot().Candidates(ctx, disruptionClass, shouldDisrupt)
-}
-
 // fixedNowClock is a clock that has a fixed value for now.
 type fixedNowClock struct {
 	clock.Clock
@@ -321,12 +310,6 @@ func BuildNodePoolMap(ctx context.Context, kubeClient client.Client, cloudProvid
 	return nodePoolMap, nodePoolToInstanceTypesMap, nil
 }
 
-// The disrupting count is reason-dependent, so pass the same reason on to
-// MustGetAllowedDisruptions or NodePoolBudgetMap.
-func NodePoolStats(cluster *state.Cluster, reason v1.DisruptionReason) (numNodes, disrupting map[string]int) {
-	return NodePoolStatsFromNodes(cluster.DeepCopyNodes(), reason)
-}
-
 func NodePoolBudgetMap(ctx context.Context, clk clock.Clock, nodePools map[string]*v1.NodePool, numNodes, disrupting map[string]int, reason v1.DisruptionReason) map[string]int {
 	out := map[string]int{}
 	for name, np := range nodePools {
@@ -346,58 +329,23 @@ func NodePoolBudgetMap(ctx context.Context, clk clock.Clock, nodePools map[strin
 	return out
 }
 
-// NodePoolStats against a snapshot the caller already holds.
+// NodePoolStatsFromNodes counts the nodes of each NodePool towards its disruption budgets, and those already being
+// disrupted for reason, as cluster state keeps them (state.Cluster.BudgetCount). Pod deletion cost ranking uses it.
 func NodePoolStatsFromNodes(nodes []*state.StateNode, reason v1.DisruptionReason) (numNodes, disrupting map[string]int) {
 	numNodes = map[string]int{}
 	disrupting = map[string]int{}
 	for _, node := range nodes {
-		counts, disrupts := budgetFacts(node, reason)
-		if !counts {
+		f := node.BudgetFacts()
+		if !f.Counts {
 			continue
 		}
 		nodePool := node.Labels()[v1.NodePoolLabelKey]
 		numNodes[nodePool]++
-		if disrupts {
+		if f.DisruptingFor(reason) {
 			disrupting[nodePool]++
 		}
 	}
 	return numNodes, disrupting
-}
-
-// budgetFacts says whether a node counts towards its NodePool's total for disruption budgets, and whether it is
-// already being disrupted (NodePoolStatsFromNodes). Cluster state keeps the same facts summed per NodePool
-// (state.Cluster.BudgetCount).
-func budgetFacts(node *state.StateNode, reason v1.DisruptionReason) (counts, disrupts bool) {
-	f := node.BudgetFacts()
-	return f.Counts, f.DisruptingFor(reason)
-}
-
-// BuildDisruptionBudgetMapping returns the disruption budgets left for reason in each NodePool: the most its budgets
-// allow, less the nodes already being disrupted, counted as NodePoolStatsFromNodes counts them (cluster state keeps
-// these counts, state.Cluster.BudgetCount). It publishes them as metrics and NodePoolBlockedForDisruptionReason
-// events. Planning calls it; checks read Snapshot.Budgets, which publishes nothing.
-func BuildDisruptionBudgetMapping(ctx context.Context, cluster *state.Cluster, clk clock.Clock, kubeClient client.Client, cloudProvider cloudprovider.CloudProvider, recorder events.Recorder, reason v1.DisruptionReason) (map[string]int, error) {
-	nodePools, err := nodepoolutils.ListManaged(ctx, kubeClient, cloudProvider)
-	if err != nil {
-		return map[string]int{}, fmt.Errorf("listing node pools, %w", err)
-	}
-	out := map[string]int{}
-	for _, nodePool := range nodePools {
-		count := cluster.BudgetCount(nodePool.Name)
-		numNodes, disrupting := count.Nodes, count.DisruptingFor(reason)
-		allowedDisruptions := nodePool.MustGetAllowedDisruptions(clk, numNodes, reason)
-		NodePoolAllowedDisruptions.Set(float64(allowedDisruptions), map[string]string{
-			metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: strings.ToLower(string(reason)),
-		})
-		NodePoolNodesConsumingBudgets.Set(float64(disrupting), map[string]string{
-			metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: strings.ToLower(string(reason)),
-		})
-		if numNodes != 0 && allowedDisruptions == 0 {
-			recorder.Publish(disruptionevents.NodePoolBlockedForDisruptionReason(nodePool, reason))
-		}
-		out[nodePool.Name] = max(allowedDisruptions-disrupting, 0)
-	}
-	return out, nil
 }
 
 // templateCompatible reports whether the NodePool template could launch into the offering. An offering outside its

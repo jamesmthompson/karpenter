@@ -26,13 +26,13 @@ import (
 // Check evaluates the move's predicate before a step: the checks that run before that step, in order, each against the
 // cluster as it is now. s is the execution round's snapshot; if it is nil, the first check that runs takes one. The
 // first failing check stops the move with a *PredicateError naming it.
-func (m *Move) Check(ctx context.Context, s *Snapshot, step Step) error {
+func (m *Move) Check(ctx context.Context, s *Reader, step Step) error {
 	for _, c := range m.Predicate {
 		if !lo.Contains(c.Steps, step) {
 			continue
 		}
 		if s == nil && c.from != nil {
-			s = c.from.Snapshot()
+			s = c.from.Reader()
 		}
 		if err := m.runCheck(ctx, s, c, step); err != nil {
 			return err
@@ -42,7 +42,7 @@ func (m *Move) Check(ctx context.Context, s *Snapshot, step Step) error {
 }
 
 // runCheck runs one check.
-func (m *Move) runCheck(ctx context.Context, s *Snapshot, c Check, step Step) error {
+func (m *Move) runCheck(ctx context.Context, s *Reader, c Check, step Step) error {
 	countf("check-runs/%s", c.Name)
 	if err := c.Run(ctx, s, m, step); err != nil {
 		if f, ok := lo.ErrorsAs[*checkFailure](err); ok {
@@ -60,13 +60,13 @@ func (m *Move) runCheck(ctx context.Context, s *Snapshot, c Check, step Step) er
 // writing nothing, and records a mismatch if it passes there: nothing read from earlier may make a check fail that a
 // fresh check passes. A destinations failure that comes from the claim (another move holds the nodes) is not compared,
 // since a check run without claiming can't see it.
-func shadowFailure(ctx context.Context, s *Snapshot, m *Move, c Check, step Step, err error) {
+func shadowFailure(ctx context.Context, s *Reader, m *Move, c Check, step Step, err error) {
 	var refused *claimRefusedError
 	if errors.As(err, &refused) {
 		return
 	}
-	fresh := s.ch.frozenSnapshot(discardEvents{})
-	fresh.clock, fresh.executing, fresh.dry = s.clock, s.executing, true
+	fresh := s.ch.Reader()
+	fresh.executing, fresh.dry = s.executing, true
 	shadowCompared.Add(1)
 	if c.Run(ctx, fresh, m, step) == nil {
 		shadowMismatch("check %s of move %s before step %s failed (%v), a fresh check passes", c.Name, m.ID, step, err)
