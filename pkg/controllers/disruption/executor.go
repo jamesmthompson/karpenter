@@ -102,6 +102,20 @@ func (o Outcome) String() string {
 // this plan. Moves that share no node, pod or rechecked limits run in parallel, as far as their NodePools' disruption
 // budgets allow (admit).
 func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...Outcome) Outcome {
+	round := e.newRound()
+	ordered := e.order(ctx, round, moves)
+	var before []*Move
+	for _, o := range earlier {
+		before = append(before, o.Started...)
+		before = append(before, lo.Keys(o.Failed)...)
+	}
+	deps := dependencies(ordered, before)
+	waited := e.wait(ctx, lo.Max(lo.Map(ordered, func(m *Move, _ int) time.Duration { return m.Delay() })))
+	errs, deferred := e.runAll(ctx, round, ordered, deps, waited)
+	return e.outcome(ctx, ordered, errs, deferred)
+}
+
+func (e *Executor) newRound() *Round {
 	round := newRound(e.checks, e.executingNodes)
 	round.claim = e.claim
 	round.claimCount = e.claimCount
@@ -110,47 +124,61 @@ func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...Outcom
 		defer e.mu.Unlock()
 		f()
 	}
+	return round
+}
+
+// order scores the moves with the cost bit against the NodePools' totals now, puts them in ExecutionOrder, and
+// records each move's rank. Budget goes to moves in rank order: a move that will ask for budget awaits admission until
+// it is admitted or gives up, and lower-ranked moves leave room for it (admit).
+func (e *Executor) order(ctx context.Context, round *Round, moves []*Move) []*Move {
 	if lo.SomeBy(moves, scored) {
 		if totals, err := round.Reader(ctx).Totals(ctx, nil); err == nil {
 			score(moves, totals)
 		}
 	}
 	ordered := ExecutionOrder(moves)
-	// Budget goes to moves in rank order: a move that will ask for budget awaits admission until it is admitted or
-	// gives up, and lower-ranked moves leave room for it (admit).
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	for i, m := range ordered {
 		round.rank[m] = i
 		if rechecked(m) && len(budgetNeed(m.Sources())) > 0 {
 			round.awaiting[m] = true
 		}
 	}
-	e.mu.Unlock()
-	var before []*Move
-	for _, o := range earlier {
-		before = append(before, o.Started...)
-		before = append(before, lo.Keys(o.Failed)...)
-	}
-	// Which higher-ranked moves each move waits for, and which of those it conflicts with, from the footprints as
-	// planned. They are computed before anything runs, because running a move adds the destinations it claims to its
-	// footprint.
-	waitFor, conflictsWith := make([][]int, len(ordered)), make([][]int, len(ordered))
-	blocked := make([]bool, len(ordered))
+	return ordered
+}
+
+// moveDependencies are, for each move of a round in rank order, the higher-ranked moves it waits for (waitFor) and
+// those of them it conflicts with (conflictsWith), and whether it conflicts with a move of an earlier plan (blocked).
+type moveDependencies struct {
+	waitFor, conflictsWith [][]int
+	blocked                []bool
+}
+
+// dependencies computes the moves' dependencies from their footprints as planned. They are computed before anything
+// runs, because running a move adds the destinations it claims to its footprint.
+func dependencies(ordered, before []*Move) moveDependencies {
+	d := moveDependencies{waitFor: make([][]int, len(ordered)), conflictsWith: make([][]int, len(ordered)), blocked: make([]bool, len(ordered))}
 	footprints := lo.Map(ordered, func(m *Move, _ int) Footprint { return m.Footprint() })
 	beforeFootprints := lo.Map(before, func(m *Move, _ int) Footprint { return m.Footprint() })
 	for i, f := range footprints {
-		blocked[i] = lo.SomeBy(beforeFootprints, func(b Footprint) bool { return b.SharesNodesOrPods(f) })
+		d.blocked[i] = lo.SomeBy(beforeFootprints, func(b Footprint) bool { return b.SharesNodesOrPods(f) })
 		for j, prev := range footprints[:i] {
 			if prev.Overlaps(f) {
-				waitFor[i] = append(waitFor[i], j)
+				d.waitFor[i] = append(d.waitFor[i], j)
 			}
 			if prev.SharesNodesOrPods(f) {
-				conflictsWith[i] = append(conflictsWith[i], j)
+				d.conflictsWith[i] = append(d.conflictsWith[i], j)
 			}
 		}
 	}
-	waited := e.wait(ctx, lo.Max(lo.Map(ordered, func(m *Move, _ int) time.Duration { return m.Delay() })))
+	return d
+}
 
+// runAll runs every move of the round in its own goroutine. A move first waits for the higher-ranked moves it
+// overlaps; it is deferred if one it conflicts with started or failed, or if it conflicts with a move of an earlier
+// plan. A move with a delay then waits for waited. It returns each move's error and whether it was deferred.
+func (e *Executor) runAll(ctx context.Context, round *Round, ordered []*Move, deps moveDependencies, waited <-chan struct{}) ([]error, []bool) {
 	errs, deferred := make([]error, len(ordered)), make([]bool, len(ordered))
 	done := lo.Times(len(ordered), func(int) chan struct{} { return make(chan struct{}) })
 	var wg sync.WaitGroup
@@ -160,12 +188,12 @@ func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...Outcom
 			defer wg.Done()
 			defer close(done[i])
 			defer e.stopAwaiting(round, m)
-			for _, j := range waitFor[i] {
+			for _, j := range deps.waitFor[i] {
 				<-done[j]
 			}
 			// A higher-ranked conflicting move that wasn't deferred and wasn't stopped by its predicate started or
 			// failed.
-			if blocked[i] || lo.SomeBy(conflictsWith[i], func(j int) bool { return !deferred[j] && !IsPredicateError(errs[j]) }) {
+			if deps.blocked[i] || lo.SomeBy(deps.conflictsWith[i], func(j int) bool { return !deferred[j] && !IsPredicateError(errs[j]) }) {
 				deferred[i] = true
 				return
 			}
@@ -182,7 +210,11 @@ func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...Outcom
 		}()
 	}
 	wg.Wait()
+	return errs, deferred
+}
 
+// outcome sorts the round's moves by what became of them, and logs and reports the stopped ones.
+func (e *Executor) outcome(ctx context.Context, ordered []*Move, errs []error, deferred []bool) Outcome {
 	out := Outcome{Stopped: map[*Move]error{}, Failed: map[*Move]error{}}
 	for i, m := range ordered {
 		switch {

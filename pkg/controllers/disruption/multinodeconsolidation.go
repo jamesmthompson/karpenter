@@ -190,106 +190,123 @@ func (m *MultiNodeConsolidation) Generate(ctx context.Context, disruptionBudgetM
 	return []*Move{cmd}, nil
 }
 
-// firstNConsolidationOption looks at the first N NodeClaims to determine if they can all be consolidated at once.  The
-// NodeClaims are sorted by increasing disruption order which correlates to likelihood of being able to consolidate the node
+// firstNConsolidationOption looks at the first N NodeClaims to determine if they can all be consolidated at once. It
+// binary-searches for the largest prefix of the candidates, of at least 2 and at most max+1 nodes, that consolidates
+// and passes the Balanced score. A search the pass's generation budget stopped over the same candidates continues
+// within its bounds, and falls back to the largest prefix it had found if nothing larger consolidates.
 func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, candidates []*Candidate, max int, totals map[string]NodePoolTotals) (*Move, map[string]ScoreResult, error) {
 	// we always operate on at least two NodeClaims at once, for single NodeClaims standard consolidation will find all solutions
 	if len(candidates) < 2 {
 		return nil, nil, nil
 	}
-	min := 1
+	search := m.startSearch(ctx, candidates, max)
+	m.timedOut = false
+	simCtx, cancel := simulationContext(ctx)
+	defer cancel()
+	for search.min <= search.max {
+		if outOfTime(ctx) {
+			return m.stopSearch(ctx, search)
+		}
+		mid := (search.min + search.max) / 2
+		// The simulation stops when the budget runs out, on real time.
+		cmd, perPool, approved, err := m.tryPrefix(ctx, simCtx, candidates[0:mid+1], totals)
+		if errors.Is(err, context.DeadlineExceeded) {
+			return m.stopSearch(ctx, search)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		search.record(mid, cmd, perPool, approved)
+	}
+	// A resumed search that found nothing larger builds the largest prefix the stopped search had found.
+	if search.best == nil && search.savedMid > 0 {
+		cmd, perPool, approved, err := m.tryPrefix(ctx, simCtx, candidates[0:search.savedMid+1], totals)
+		if errors.Is(err, context.DeadlineExceeded) {
+			search.min, search.max = search.savedMid+1, search.savedMid
+			return m.stopSearch(ctx, search)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if approved {
+			search.best, search.bestPerPool = cmd, perPool
+		}
+	}
+	// If the search found no move and balanced scoring rejected at least one, emit the rejection once, for the last
+	// (smallest failing) prefix, rather than at every step.
+	if search.best == nil && search.rejectedPerPool != nil {
+		emitMultiNodeEvents(m.recorder, search.rejected, search.rejectedPerPool, false)
+	}
+	return search.best, search.bestPerPool, nil
+}
+
+// prefixSearch is the state of the binary search over prefixes of the candidates: the provider IDs of the candidates
+// it searches (the first max+1, in order), its bounds, the largest prefix found that consolidates (savedMid, or -1)
+// and its move, and the last move the Balanced score rejected.
+type prefixSearch struct {
+	ids                          []string
+	min, max, savedMid           int
+	best, rejected               *Move
+	bestPerPool, rejectedPerPool map[string]ScoreResult
+}
+
+// startSearch starts the search over candidates[:max+1], or resumes the one the generation budget stopped over the
+// same candidates.
+func (m *MultiNodeConsolidation) startSearch(ctx context.Context, candidates []*Candidate, max int) *prefixSearch {
 	if len(candidates) <= max {
 		max = len(candidates) - 1
 	}
-	ids := lo.Map(candidates[:max+1], func(c *Candidate, _ int) string { return NodeKey(c.StateNode) })
-	// A search the budget stopped over the same candidates continues within its bounds, and falls back to the largest
-	// prefix it had found if nothing larger consolidates.
-	savedMid := -1
-	if r := m.resume; r != nil && slices.Equal(r.ids, ids) {
-		min, max, savedMid = r.min, r.max, r.savedMid
-		log.FromContext(ctx).V(1).Info("resuming multi-node consolidation search where the generation budget stopped it", "min", min, "max", max)
+	search := &prefixSearch{ids: lo.Map(candidates[:max+1], func(c *Candidate, _ int) string { return NodeKey(c.StateNode) }),
+		min: 1, max: max, savedMid: -1}
+	if r := m.resume; r != nil && slices.Equal(r.ids, search.ids) {
+		search.min, search.max, search.savedMid = r.min, r.max, r.savedMid
+		log.FromContext(ctx).V(1).Info("resuming multi-node consolidation search where the generation budget stopped it", "min", search.min, "max", search.max)
 	}
 	m.resume = nil
+	return search
+}
 
-	var lastSavedMove *Move
-	var lastSavedPerPool map[string]ScoreResult
-	// Defer rejection events until search completes to avoid log2(N) * pools
-	// duplicate emissions.
-	var lastRejectedCmd *Move
-	var lastRejectedPerPool map[string]ScoreResult
-	m.timedOut = false
-	// stopped records where the pass's generation budget stopped the search, and returns the largest move found so far.
-	stopped := func(min, max int) (*Move, map[string]ScoreResult, error) {
-		m.timedOut = true
-		stop(ctx, m)
-		m.resume = &searchResume{ids: ids, min: min, max: max, savedMid: savedMid}
-		if lastSavedMove == nil {
-			log.FromContext(ctx).V(1).Info("failed to find a multi-node consolidation before the generation budget ran out", "last_batch_size", (min+max)/2)
-			return nil, nil, nil
-		}
-		log.FromContext(ctx).V(1).WithValues(lastSavedMove.LogValues()...).Info("stopping multi-node consolidation, the generation budget ran out, returning last valid command")
-		return lastSavedMove, lastSavedPerPool, nil
+// tryPrefix computes the move for a prefix of the candidates and scores it: it reports the move (nil if the prefix
+// doesn't consolidate), its per-NodePool scores, and whether it is approved.
+func (m *MultiNodeConsolidation) tryPrefix(ctx, simCtx context.Context, prefix []*Candidate, totals map[string]NodePoolTotals) (*Move, map[string]ScoreResult, bool, error) {
+	cmd, err := m.computeConsolidation(simCtx, m.newMove, prefix...)
+	// newMove already dropped a replacement that only makes sense as a delete (filterOutSameInstanceType).
+	if err != nil || cmd == nil {
+		return nil, nil, false, err
 	}
-	simCtx, cancel := simulationContext(ctx)
-	defer cancel()
-	for min <= max {
-		if outOfTime(ctx) {
-			return stopped(min, max)
-		}
-		mid := (min + max) / 2
-		candidatesToConsolidate := candidates[0 : mid+1]
+	// Balanced pools may reject; other policies pass through.
+	approved, perPool := approveBalanced(ctx, m.recorder, cmd, totals)
+	return cmd, perPool, approved, nil
+}
 
-		// The simulation stops when the budget runs out, on real time.
-		cmd, err := m.computeConsolidation(simCtx, m.newMove, candidatesToConsolidate...)
-		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				return stopped(min, max)
-			}
-			return nil, nil, err
-		}
-		// newMove already dropped a replacement that only makes sense as a delete (filterOutSameInstanceType).
-		validDecision := cmd != nil
-		// Score the move: Balanced pools may reject; other policies pass through.
-		if validDecision {
-			if approved, perPool := approveBalanced(ctx, m.recorder, cmd, totals); !approved {
-				validDecision = false
-				lastRejectedCmd = cmd
-				lastRejectedPerPool = perPool
-			} else if perPool != nil {
-				lastSavedPerPool = perPool
-			}
-		}
-		if validDecision {
-			// We can consolidate NodeClaims [0,mid]
-			lastSavedMove = cmd
-			savedMid = mid
-			min = mid + 1
-		} else {
-			max = mid - 1
-		}
+// record moves the search's bounds after trying the prefix [0, mid].
+func (s *prefixSearch) record(mid int, cmd *Move, perPool map[string]ScoreResult, approved bool) {
+	if cmd != nil && !approved {
+		s.rejected, s.rejectedPerPool = cmd, perPool
 	}
-	// A resumed search that found nothing larger builds the largest prefix the stopped search had found.
-	if lastSavedMove == nil && savedMid > 0 {
-		cmd, err := m.computeConsolidation(simCtx, m.newMove, candidates[0:savedMid+1]...)
-		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				return stopped(savedMid+1, savedMid)
-			}
-			return nil, nil, err
-		}
-		if cmd != nil {
-			if approved, perPool := approveBalanced(ctx, m.recorder, cmd, totals); approved {
-				lastSavedMove, lastSavedPerPool = cmd, perPool
-			}
-		}
+	if !approved {
+		s.max = mid - 1
+		return
 	}
-	// If binary search found no valid command and balanced scoring rejected at
-	// least one iteration, emit rejection metrics once using the final (smallest
-	// failing window) results rather than at every iteration.
-	if lastSavedMove == nil && lastRejectedPerPool != nil {
-		emitMultiNodeEvents(m.recorder, lastRejectedCmd, lastRejectedPerPool, false)
+	// We can consolidate NodeClaims [0,mid]
+	s.best, s.savedMid, s.min = cmd, mid, mid+1
+	if perPool != nil {
+		s.bestPerPool = perPool
 	}
-	return lastSavedMove, lastSavedPerPool, nil
+}
+
+// stopSearch records where the pass's generation budget stopped the search, and returns the largest move found so
+// far.
+func (m *MultiNodeConsolidation) stopSearch(ctx context.Context, search *prefixSearch) (*Move, map[string]ScoreResult, error) {
+	m.timedOut = true
+	stop(ctx, m)
+	m.resume = &searchResume{ids: search.ids, min: search.min, max: search.max, savedMid: search.savedMid}
+	if search.best == nil {
+		log.FromContext(ctx).V(1).Info("failed to find a multi-node consolidation before the generation budget ran out", "last_batch_size", (search.min+search.max)/2)
+		return nil, nil, nil
+	}
+	log.FromContext(ctx).V(1).WithValues(search.best.LogValues()...).Info("stopping multi-node consolidation, the generation budget ran out, returning last valid command")
+	return search.best, search.bestPerPool, nil
 }
 
 // filterOutSameInstanceType filters out instance types that are more expensive than the cheapest instance type that is being
