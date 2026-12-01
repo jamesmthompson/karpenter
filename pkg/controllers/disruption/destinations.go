@@ -40,16 +40,16 @@ import (
 // the move. As today's validation, it also fails if the pods now fit with no new node, and a single replacement's
 // instance types must still fit. It keeps nothing between steps: the simulation runs before each step.
 //
-// Before step 1, the existing nodes it placed the move's pods on are claimed into the move's footprint. The claim
-// refuses nodes another executing move uses, which stops the move, and nodes another move claimed since the
-// simulation began, which re-runs the check once (Executor.claim). Destinations checks run in parallel; only the
-// claim is serialized.
+// Before each step, the existing nodes that step's simulation placed the move's pods on are claimed into the move's
+// footprint. The claim refuses nodes another executing move uses, which stops the move, and nodes another move claimed
+// since the simulation began, which re-runs the check once (Executor.claim). So two moves never count the same free
+// capacity, at step 1 or at step 2. Destinations checks run in parallel; only the claim is serialized.
 func (ch Checks) Destinations() Check {
-	return ch.check(CheckDestinations, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, step Step) error {
+	return ch.check(CheckDestinations, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
 		for attempt := 0; ; attempt++ {
 			at := ch.cluster.Version()
 			used, err := ch.destinations(ctx, s, m)
-			if err != nil || s.dry || step != StepTaint {
+			if err != nil || s.dry {
 				return err
 			}
 			err = s.claim(m, used, at)
