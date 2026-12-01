@@ -73,7 +73,9 @@ func (ch Checks) Destinations() Check {
 		}
 		for attempt := 0; ; attempt++ {
 			at := ch.cluster.Version()
-			count("check-runs/" + CheckDestinations)
+			if !s.dry {
+				count("check-runs/" + CheckDestinations)
+			}
 			pass, err := ch.destinations(ctx, s, m, at)
 			if err != nil {
 				m.setDestinationsPass(nil)
@@ -92,7 +94,7 @@ func (ch Checks) Destinations() Check {
 				return err
 			}
 			if attempt > 0 {
-				return fail("another move claimed nodes the move's pods were placed on while it was checked: %v", since.nodes)
+				return failed(&claimRefusedError{fmt.Errorf("another move claimed nodes the move's pods were placed on while it was checked: %v", since.nodes)})
 			}
 			count("claim-reruns")
 		}
@@ -433,6 +435,13 @@ type claimedSinceError struct{ nodes []string }
 func (e *claimedSinceError) Error() string {
 	return fmt.Sprintf("nodes %v were claimed since the check began", e.nodes)
 }
+
+// claimRefusedError marks a destinations failure that comes from the claim, not from the cluster: another move holds
+// the nodes. A check run again without claiming (shadow mode) doesn't see it.
+type claimRefusedError struct{ err error }
+
+func (e *claimRefusedError) Error() string { return e.err.Error() }
+func (e *claimRefusedError) Unwrap() error { return e.err }
 
 // optimalityError marks a destinations failure that says a better move exists, not that this one is unsafe.
 type optimalityError struct{ err error }

@@ -275,10 +275,13 @@ now.
   changed since it last found nothing (a generation shortcut, bounded at 5 minutes), and the executor's claim uses the
   version to refuse nodes claimed since a simulation began.
 
-**Shadow mode** (test only, `disruption.EnableShadowMode`). Every destinations pass its conditions keep is also checked
-with a fresh simulation against the same snapshot, writing nothing, and a fresh failure is recorded
-(`disruption.ShadowMismatches`); so is every NodePool budget count cluster state keeps, against a recount. A fresh
-failure that says only that the pods now fit with no new node is not a mismatch. The disruption and planner suites run
+**Shadow mode** (test only, `disruption.EnableShadowMode`). Both directions are checked. Every destinations pass its
+conditions keep is also checked with a fresh simulation against the same snapshot, writing nothing, and a fresh
+failure is recorded (`disruption.ShadowMismatches`); a fresh failure that says only that the pods now fit with no new
+node is not a mismatch. Every check that fails is run again against a fresh, private snapshot of the cluster with the
+same clock, writing nothing, and a fresh pass is recorded: nothing read from earlier may make a check fail that a
+fresh check passes. A destinations failure that comes from the claim (another move holds the nodes) is not compared.
+Every NodePool budget count cluster state keeps is checked against a recount. The disruption and planner suites run
 with it on and fail a spec that recorded one; the destinations specs include a randomized one that applies random
 changes to a destination and to pending pods between a move's checks.
 

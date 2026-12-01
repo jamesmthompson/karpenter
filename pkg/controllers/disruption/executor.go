@@ -272,7 +272,7 @@ func (e *Executor) claim(m *Move, used sets.Set[string], at uint64) error {
 		}
 	}
 	if taken.Len() > 0 {
-		return fail("the move's pods were placed on nodes another executing move is using: %v", sets.List(taken))
+		return failed(&claimRefusedError{fmt.Errorf("the move's pods were placed on nodes another executing move is using: %v", sets.List(taken))})
 	}
 	if since := lo.Filter(sets.List(used), func(n string, _ int) bool { return e.claimedAt[n] > at }); len(since) > 0 {
 		return &claimedSinceError{nodes: since}
