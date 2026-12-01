@@ -7,8 +7,7 @@ through it. "Today" below means upstream Karpenter, which this replaces.
 This is a teaching implementation. Where clarity and the eventual goal (parallel planners, correct moves, never worse
 than today) conflicted with performance, it chose clarity and correctness. Every method reads one snapshot of the
 cluster, taken as the pass starts. A predicate's checks are evaluated before each step against the cluster as it is
-then; the one expensive check, the destinations simulation, keeps its pass while the conditions it returned still
-hold ("How a predicate is evaluated again").
+then, in full, keeping nothing from earlier runs ("How a predicate is evaluated again").
 
 ## From the paper to the code
 
@@ -185,12 +184,8 @@ Today's validation re-simulates scheduling for the whole cluster and throws a co
 all. A predicate rechecks only what its move depends on. Each generator builds its move's predicate from these named
 checks (checks.go). Every check reads the cluster through a `disruption.Snapshot`, which reads one view shared by every
 check (view.go): the nodes, each node's candidate for a class, budgets, NodePool totals, in-flight NodeClaims, pending
-pods, PDBs, each node's pods, NodePools and NodeClaims. The view reads every value as the cluster is at the read,
-except the NodePools' instance types, read once per execution round; nothing is kept because of what it read
-(see "How a predicate is evaluated again"). Every check of an execution round reads with the clock fixed at the
-round's start, and the plan's wait starts the round again, so waiting moves are first checked against the cluster, and
-the clock, as they are after the wait. Step 3 runs outside any round and reads the view with the clock as it is.
-Snapshots for checks publish no events, and the methods give their checks a filter that publishes none either. The
+pods, PDBs, each node's pods, NodePools and NodeClaims. The view keeps nothing: it reads every value, and the clock,
+as they are at the read (see "How a predicate is evaluated again"). Snapshots for checks publish no events, and the methods give their checks a filter that publishes none either. The
 destinations check simulates against the view's nodes, pending pods and PDBs; the scheduler it builds still reads its
 NodePools, instance types, daemonsets and topology itself, as every simulation does.
 
@@ -209,13 +204,12 @@ NodePools, instance types, daemonsets and topology itself, as every simulation d
   sources. DRA, PDBs and pending pods are handled there, in one place. But only the move's own pods are judged. They
   must all be placed, on initialized nodes or on no more new nodes than the move launches. New nodes that hold only
   other pods are ignored, so an unrelated pending pod that needs its own node no longer throws the move away. As today,
-  it fails if the pods now fit with no new node, and a single replacement's instance types must still fit. Its pass
-  returns the conditions the simulation relied on, which are evaluated again before step 2 (see "How a predicate is
-  evaluated again"), so whether the pods now fit with no new node is re-judged only when the simulation runs again.
+  it fails if the pods now fit with no new node, and a single replacement's instance types must still fit. The
+  simulation runs before step 1 and again before step 2; nothing from the first run is kept.
 - **pods** (3): before step 3 the sources are tainted and marked deleting, so only pods that don't tolerate the
   disruption taint (they bound before the taint landed) need a destination: one the move planned, or one a
   destinations check found. Pods that tolerate the taint are evicted, as today.
-- **balanced** (1, 2): the move's savings, with its sources' current disruption cost (a source that lost pods
+- **balanced** (1, 2): the move's savings, from its sources' and launches' current prices, with its sources' current disruption cost (a source that lost pods
   disrupts less), still pass the Balanced check against the current totals of the NodePools it checks: in
   Balanced NodePools for consolidation moves, in every NodePool for joint moves. The totals leave out in-flight
   NodeClaims.
@@ -225,7 +219,7 @@ NodePools, instance types, daemonsets and topology itself, as every simulation d
   within `JointReadyAllowance` (5s). The NodeClaim's readiness is estimated as its creation time plus an expected
   launch time, the new node's as now plus the same figure, so in effect a NodeClaim created more than the allowance
   ago is not cancelled: the pending pods waiting on it would otherwise wait out its launch and then the whole new one.
-  The joint generator doesn't search such NodeClaims either. It reads the clock, so its pass is never stored.
+  The joint generator doesn't search such NodeClaims either. It reads the clock as it is when it runs.
 - **not-rechecked** (`NotRechecked(why)`): runs before no step. A move must have at least one check, and `NewMove`
   panics without one, so a move that is deliberately not rechecked says so and why.
 
@@ -239,7 +233,7 @@ NodePools, instance types, daemonsets and topology itself, as every simulation d
 | repair | sources, budget; limits too when it launches a static replacement; rebootable for a reboot |
 | provisioning | not-rechecked, as today |
 
-Before step 1, the existing nodes the **destinations** check placed the move's pods on are added to the move's
+Before steps 1 and 2, the existing nodes the **destinations** check placed the move's pods on are added to the move's
 footprint (`Move.Claim`) by an optimistic claim (`Executor.claim`). Destinations checks run in parallel; only the claim
 is serialized, under the executor's lock. It refuses nodes another executing move uses, which stops the move, and
 nodes another move claimed since the check's simulation began, which runs the check again once (twice refused stops
@@ -250,53 +244,45 @@ uses an optimistic lock.
 
 ## How a predicate is evaluated again
 
-The design notes are `scoped_invalidation_design.md` in the planner analysis notes; this is the rule the code follows
-now.
+The rule: each check is judged correct from its own code, against the cluster as it is read when the check runs. A
+cache may only save work; it never changes an answer.
 
-- **Every check is evaluated before each of its steps, against the cluster as it is then.** Sources, budget, limits,
-  pending, balanced, backoff, ready-no-later and rebootable run in full each time: what they compare is cheap once
-  read, and the view reads it afresh (each source's candidate, from its node and pods and the PDBs; each NodePool's
-  budget count, which cluster state keeps; the totals of the move's own NodePools for balanced). No check keeps a pass
-  because nothing it read changed.
-- **Destinations returns the conditions it relied on.** Its simulation is the one expensive check, so a pass keeps,
-  next to it in destinations.go, what it relied on, as comparisons over the cluster as it is (`destinationsPass`):
-  each existing node it placed the move's pods on still exists, isn't marked for deletion, has the labels and taints
-  it had, and has free allocatable, in every resource, at least what the simulation placed there (the move's pods and
-  the pending pods and other deleting nodes' pods placed with them); each source's reschedulable pods are among the
-  pods the simulation placed; no pending pod that could be placed on those nodes appeared or changed; each NodePool
-  the move launches in has its generation, and each launch still has an instance type with an available offering.
-  Before step 2 these are evaluated again, always. While they hold the pass stands; when one fails, the simulation
-  runs again.
-- **What a comparison can't judge runs the simulation again.** Pods with host ports or volumes keep a pass only if no
-  pod was added to the destination nodes. Pods with ResourceClaims never keep one (ResourceSlices aren't cluster state).
-  Pods with topology spread or pod (anti-)affinity depend on pods anywhere in their namespaces; for them, and only to
-  skip a simulation, the pass also uses cluster state's change versions (`state.Cluster.ChangedSince` of the
-  namespaces' keys): a namespace that changed runs the simulation again. A change those versions miss can only cost a
-  simulation the other conditions would have asked for anyway, never keep a pass they break.
-- **Shadow mode** checks each pass the conditions kept with a fresh simulation (see below).
-- Planning reuses nothing across passes. Within a pass every method reads one private snapshot, taken as the pass
-  starts (the controller's pass snapshot): candidates, multi-node and single-node consolidation's NodePool totals, and
-  the joint generator's in-flight NodeClaims. Each node's candidate for a class is computed once per pass, and its
-  Blocked and Unconsolidatable events are published once per pass, not once per method.
-- Cluster state still records which keys each change touched (`state.Cluster.LastChanged`, `ChangedSince`; keys.go).
-  Besides the namespaces' versions above, multi-node consolidation uses them to skip a search whose candidates haven't
-  changed since it last found nothing (a generation shortcut, bounded at 5 minutes), and the executor's claim uses the
-  version to refuse nodes claimed since a simulation began.
+- **Every check runs in full before each of its steps.** Nothing a check returned earlier is kept and reused: not a
+  pass, not a simulation, not a value it read. The destinations check runs its simulation before step 1 and again
+  before step 2; the balanced check computes the move's savings from current prices each time.
+- **Checks read the cluster and the clock as they are.** A check's snapshot reads the shared view, which keeps nothing
+  and computes each value at each read: each source's candidate (from its node, its pods and the PDBs), NodePools and
+  their instance types, NodePool totals, pending pods, in-flight NodeClaims. The clock is read when a check reads it.
+- **One stored value is read: each NodePool's budget count.** Recounting a NodePool's nodes under cluster state's read
+  lock on every budget read cost too much at 5,000 nodes (see the comment in `Checks.Budget`). Cluster state instead
+  keeps each NodePool's count and recounts the nodes every change touches, under its lock (`state/budgets.go`). The
+  budget check reads that count with the NodePool and the clock as they are. A spec in `state/keys_test.go` makes each
+  kind of cluster state change in turn and compares the kept counts with a recount after each; shadow mode recounts on
+  every budget read.
+- **Parallel moves are kept apart by the executor, not by the checks.** The destinations check claims the existing
+  nodes it placed pods on (`Executor.claim`), and admission (`Executor.admit`) keeps moves that share a node or pod, or
+  need the same budget, from running at once. Each check judges only its own move against the cluster; that two
+  moves together stay within a budget, or don't count the same free capacity twice, is the executor's part.
+- **Planning reads one snapshot per pass.** Within a pass every method reads one private snapshot, taken as the pass
+  starts: candidates, NodePool totals and in-flight NodeClaims, with the clock fixed then, so every candidate of a
+  method gets the same disruption cost. This decides which moves exist, never whether one is safe: each move's checks
+  run against the cluster as it is before its steps. Across passes, generation keeps only where a stopped method
+  resumes and the multi-node skip below; neither reaches a check.
+- **One generation shortcut reads a change log.** Multi-node consolidation skips a search whose candidates (each node
+  with its pods, its queue membership and its NodePool) haven't changed since it last found nothing, for at most 5
+  minutes (`MultiNodeConsolidation.unchanged`). Cluster state records, for each node, NodePool and queue key, the
+  version at which it last changed (`state/keys.go`). This can only miss a move until the next search, never change
+  what a check decides.
 
-**Shadow mode** (test only, `disruption.EnableShadowMode`). Both directions are checked. Every destinations pass its
-conditions keep is also checked with a fresh simulation against the same snapshot, writing nothing, and a fresh
-failure is recorded (`disruption.ShadowMismatches`); a fresh failure that says only that the pods now fit with no new
-node is not a mismatch. Every check that fails is run again against a fresh, private snapshot of the cluster with the
-same clock, writing nothing, and a fresh pass is recorded: nothing read from earlier may make a check fail that a
-fresh check passes. A destinations failure that comes from the claim (another move holds the nodes) is not compared.
-Every NodePool budget count cluster state keeps is checked against a recount. The disruption and planner suites run
-with it on and fail a spec that recorded one; the destinations specs include a randomized one that applies random
-changes to a destination and to pending pods between a move's checks.
+**Shadow mode** (test only, `disruption.EnableShadowMode`; the disruption and planner suites turn it on and fail a
+spec that recorded a mismatch). Every check that fails is run again against a fresh, private snapshot of the cluster
+with the same clock, writing nothing, and a fresh pass is a mismatch. A destinations failure that comes from the claim
+(another move holds the nodes) is not compared. Every budget read also recounts every NodePool's nodes and compares the
+kept counts, which covers the passing direction for the one stored value. The destinations specs include a randomized
+one that applies random changes to a destination and to pending pods between a move's checks.
 
-**Counters** (`disruption.Counters`, for the benchmark and tests): `check-runs/<check>` (a check ran in full; for
-destinations, a simulation ran), `check-kept/destinations` (its conditions kept the pass),
-`destinations-rerun/<condition>` (which condition failed and ran the simulation again), `view-computes/<kind>`,
-`claim-reruns`, `multinode-skipped-unchanged`, `generation-skipped/<consolidation type>`, `generation-budget-hit`,
+**Counters** (`disruption.Counters`, for the benchmark and tests): `check-runs/<check>` (a check ran; for
+destinations, a simulation ran), `view-computes/<kind>` (a planning snapshot computed a value), `claim-reruns`, `multinode-skipped-unchanged`, `generation-skipped/<consolidation type>`, `generation-budget-hit`,
 `generation-stopped-in/<consolidation type>`, `generation-not-reached/<consolidation type>`.
 
 ## Planning writes nothing
@@ -416,10 +402,8 @@ fails on upstream main.
   simulation does, and the scheduling simulation reads its own. Parallel planners will need every stage to read one
   consistent view, and capacity reservations on destination nodes (so two moves can share one).
 - **Inputs without change signals.** Offerings' availability and instance types change in the cloud provider without
-  notice between pricing refreshes, so the NodePools' instance types are read once per round, and a
-  destinations pass between steps 1 and 2 sees an offering that became unavailable only if the round read it; the
-  launch then fails and the move rolls back, as today when that happens after step 2. ResourceSlices have no
-  informer, so DRA moves' destinations passes are never kept.
+  notice between pricing refreshes. The checks read them as the cloud provider reports them at each check; an
+  offering that becomes unavailable after the step-2 check makes the launch fail and the move roll back, as today.
 - **Gangs** need a transaction (launch all N or delete the ones that launched). Nothing here handles them.
 
 ## Options

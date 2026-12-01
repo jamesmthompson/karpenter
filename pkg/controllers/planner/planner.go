@@ -30,7 +30,10 @@ limitations under the License.
 // provisioner's batch loop and executes each batch's provisioning move at once, as today. The consolidation copy is
 // the disruption controller's pass, which runs every method's moves together, joint moves included: a joint move
 // cancels an in-flight NodeClaim a provisioning move created, together with underutilized nodes. Both copies share one
-// Executor, which keeps moves from different copies that touch the same nodes or pods from running at the same time.
+// Executor, but only rechecked moves go through its admission: it keeps consolidation moves that touch the same nodes
+// or pods, or need the same budget, from running at the same time. A provisioning move is not rechecked and runs at
+// once, without admission, as today's provisioning does (Executor.run); consolidation moves see what it did through
+// cluster state, which their checks read (the nominations and NodeClaims it made).
 //
 // See README.md in this directory for a map from the paper to the code.
 package planner
