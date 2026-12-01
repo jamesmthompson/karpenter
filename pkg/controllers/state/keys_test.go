@@ -216,7 +216,96 @@ var _ = Describe("Budget counts", func() {
 		cluster.Reset()
 		expectCount(nodePool.Name, state.BudgetCount{})
 	})
-	// The budget check reads the kept counts (Snapshot.Budgets) instead of recounting the NodePool's nodes, which costs
+	// Each change below updates only one of the two objects, and reconciles only its controller, so a change path that
+	// recounted the wrong node would not be hidden by the other object's reconcile.
+	It("matches a recount after changes to only the Node or only the NodeClaim", func() {
+		reconcileNode := func() {
+			GinkgoHelper()
+			ExpectApplied(ctx, env.Client, node)
+			ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
+		}
+		reconcileNodeClaim := func() {
+			GinkgoHelper()
+			ExpectApplied(ctx, env.Client, nodeClaim)
+			ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
+		}
+		expectCount(nodePool.Name, state.BudgetCount{Nodes: 1})
+
+		By("the Node alone becomes NotReady, then Ready")
+		node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+		reconcileNode()
+		expectCount(nodePool.Name, state.BudgetCount{Nodes: 1, DisruptingOrNotReady: 1})
+		node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+		reconcileNode()
+		expectCount(nodePool.Name, state.BudgetCount{Nodes: 1})
+
+		By("the NodeClaim alone becomes InstanceTerminating, then not")
+		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeInstanceTerminating)
+		reconcileNodeClaim()
+		expectCount(nodePool.Name, state.BudgetCount{})
+		Expect(nodeClaim.StatusConditions().Clear(v1.ConditionTypeInstanceTerminating)).To(Succeed())
+		reconcileNodeClaim()
+		expectCount(nodePool.Name, state.BudgetCount{Nodes: 1})
+
+		By("the NodeClaim gets a deletion timestamp, as expiration, interruption or a user's delete gives it")
+		ExpectDeletionTimestampSet(ctx, env.Client, nodeClaim)
+		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
+		expectCount(nodePool.Name, state.BudgetCount{Nodes: 1, Disrupting: 1, DisruptingOrNotReady: 1})
+
+		By("the NodeClaim is deleted while its Node remains")
+		ExpectFinalizersRemoved(ctx, env.Client, nodeClaim)
+		ExpectNotFound(ctx, env.Client, nodeClaim)
+		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim))
+		Expect(ExpectStateNodeExists(cluster, node).Managed()).To(BeFalse())
+		expectCount(nodePool.Name, state.BudgetCount{})
+	})
+	It("matches a recount when the NodePool label that counts changes at registration", func() {
+		// Until the Node is registered, its NodeClaim's labels count.
+		nodeClaim2, node2 := test.NodeClaimAndNode(v1.NodeClaim{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: "claim-pool",
+				corev1.LabelInstanceTypeStable: cloudProvider.InstanceTypes[0].Name}},
+			Status: v1.NodeClaimStatus{ProviderID: test.RandomProviderID()},
+		})
+		node2.Labels[v1.NodePoolLabelKey] = "node-pool"
+		node2.Labels[v1.NodeInitializedLabelKey] = "true"
+		delete(node2.Labels, v1.NodeRegisteredLabelKey)
+		node2.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+		ExpectApplied(ctx, env.Client, nodeClaim2, node2)
+		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim2))
+		ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node2))
+		expectCount("claim-pool", state.BudgetCount{Nodes: 1})
+		expectCount("node-pool", state.BudgetCount{})
+
+		node2.Labels[v1.NodeRegisteredLabelKey] = "true"
+		ExpectApplied(ctx, env.Client, node2)
+		ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node2))
+		expectCount("claim-pool", state.BudgetCount{})
+		expectCount("node-pool", state.BudgetCount{Nodes: 1})
+	})
+	It("matches a recount when a NodeClaim gets its provider ID after creation, and its Node was seen first", func() {
+		nodeClaim2, node2 := test.NodeClaimAndNode(v1.NodeClaim{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: nodePool.Name,
+				corev1.LabelInstanceTypeStable: cloudProvider.InstanceTypes[0].Name}},
+			Status: v1.NodeClaimStatus{ProviderID: test.RandomProviderID()},
+		})
+		providerID := nodeClaim2.Status.ProviderID
+		nodeClaim2.Status.ProviderID = ""
+		ExpectApplied(ctx, env.Client, nodeClaim2, node2)
+		initialized := []*corev1.Node{node2}
+		ExpectMakeNodesInitialized(ctx, env.Client, env.Clock, initialized...)
+		node2 = initialized[0]
+		// The Node, seen before any NodeClaim has its provider ID, is not managed and counts nothing.
+		ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node2))
+		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim2))
+		expectCount(nodePool.Name, state.BudgetCount{Nodes: 1})
+
+		nodeClaim2.Status.ProviderID = providerID
+		ExpectApplied(ctx, env.Client, nodeClaim2)
+		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nodeClaim2))
+		Expect(ExpectStateNodeExists(cluster, node2).Managed()).To(BeTrue())
+		expectCount(nodePool.Name, state.BudgetCount{Nodes: 2})
+	})
+	// The budget check reads the kept counts (Reader.Budgets) instead of recounting the NodePool's nodes, which costs
 	// too much at 5,000 nodes. The counts are right only if every change to cluster state recounts the nodes it touched;
 	// this spec makes each kind of change in turn and compares the kept counts with a recount after each one.
 	It("matches a recount after every kind of cluster state change", func() {
