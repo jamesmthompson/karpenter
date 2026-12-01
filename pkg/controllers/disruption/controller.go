@@ -242,11 +242,6 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 // lower-ranked moves they conflict with until their outcome is known.
 func (c *Controller) reconcileMoves(ctx context.Context) (reconciler.Result, error) {
 	start := c.clock.Now()
-	// Every method lists its candidates, and multi-node and single-node consolidation their totals, from one
-	// snapshot taken as the pass starts: each node's candidate for a class is computed, and its events published, once
-	// per pass.
-	ctx = withPassSnapshot(ctx, Checks{clock: c.clock, cluster: c.cluster, kubeClient: c.kubeClient, cloudProvider: c.cloudProvider,
-		recorder: c.recorder, queue: c.queue, clusterCost: c.clusterCost}.planningSnapshot())
 	var plan []*Move
 	var counts []string
 	var budget *generationBudget
@@ -307,7 +302,7 @@ func (c *Controller) reconcileMoves(ctx context.Context) (reconciler.Result, err
 		}
 	} else {
 		// The budgeted methods generate at once, each against the moves of the methods without a budget. Planning
-		// writes nothing, and the pass snapshot they share is safe for concurrent readers. Their moves join the plan
+		// writes nothing, and each method reads its own snapshot. Their moves join the plan
 		// in the methods' order, and a method's moves are dropped if generating one after the other would have
 		// skipped it for the moves before it (skipGeneration), so the plan is the one serial generation makes.
 		budgetedMethods := order[first:]
@@ -391,13 +386,12 @@ func (c *Controller) generateFrom(ctx context.Context, disruption Method, plan [
 		metrics.ReasonLabel:    strings.ToLower(string(disruption.Reason())),
 		ConsolidationTypeLabel: disruption.ConsolidationType(),
 	})()
-	var candidates []*Candidate
-	var err error
-	if s := passSnapshot(ctx); s != nil {
-		candidates, err = s.Candidates(ctx, disruption.Class(), disruption.ShouldDisrupt)
-	} else {
-		candidates, err = GetCandidates(ctx, c.cluster, c.kubeClient, c.recorder, c.clock, c.cloudProvider, disruption.ShouldDisrupt, disruption.Class(), c.queue)
-	}
+	// The method plans from a snapshot it takes now, as it starts: its candidates, and multi-node and single-node
+	// consolidation's NodePool totals and the joint generator's in-flight NodeClaims, all as the cluster is now.
+	s := Checks{clock: c.clock, cluster: c.cluster, kubeClient: c.kubeClient, cloudProvider: c.cloudProvider,
+		recorder: c.recorder, queue: c.queue, clusterCost: c.clusterCost}.planningSnapshot()
+	ctx = withMethodSnapshot(ctx, s)
+	candidates, err := s.Candidates(ctx, disruption.Class(), disruption.ShouldDisrupt)
 	if err != nil {
 		return nil, skipInputs{}, fmt.Errorf("determining candidates, %w", err)
 	}
@@ -495,17 +489,17 @@ func outranksAll(move *Move, p Priority, bound float64) bool {
 	}
 }
 
-type passSnapshotKey struct{}
+type methodSnapshotKey struct{}
 
-// withPassSnapshot gives the pass's methods its planning snapshot (passSnapshot).
-func withPassSnapshot(ctx context.Context, s *Snapshot) context.Context {
-	return context.WithValue(ctx, passSnapshotKey{}, s)
+// withMethodSnapshot gives a method the planning snapshot it took as it started generating (methodSnapshot).
+func withMethodSnapshot(ctx context.Context, s *Snapshot) context.Context {
+	return context.WithValue(ctx, methodSnapshotKey{}, s)
 }
 
-// passSnapshot is the planning snapshot of the pass a method generates in, or nil outside a pass (a method called
-// directly): then it takes its own.
-func passSnapshot(ctx context.Context) *Snapshot {
-	s, _ := ctx.Value(passSnapshotKey{}).(*Snapshot)
+// methodSnapshot is the planning snapshot the generating method took as it started, or nil for a method called
+// directly: then it takes its own.
+func methodSnapshot(ctx context.Context) *Snapshot {
+	s, _ := ctx.Value(methodSnapshotKey{}).(*Snapshot)
 	return s
 }
 

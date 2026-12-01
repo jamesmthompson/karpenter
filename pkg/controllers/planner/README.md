@@ -5,8 +5,8 @@ the provisioner acts on its simulations through the planner, and the disruption 
 through it. "Today" below means upstream Karpenter, which this replaces.
 
 This is a teaching implementation. Where clarity and the eventual goal (parallel planners, correct moves, never worse
-than today) conflicted with performance, it chose clarity and correctness. Every method reads one snapshot of the
-cluster, taken as the pass starts. A predicate's checks are evaluated before each step against the cluster as it is
+than today) conflicted with performance, it chose clarity and correctness. Every method plans from a snapshot of the
+cluster it takes as it starts generating. A predicate's checks are evaluated before each step against the cluster as it is
 then, in full, keeping nothing from earlier runs ("How a predicate is evaluated again").
 
 ## From the paper to the code
@@ -17,7 +17,7 @@ then, in full, keeping nothing from earlier runs ("How a predicate is evaluated 
 | move: an ordered list of actions, with its expected change in cost and disruption | `disruption.Move` (move.go), built with `NewMove(generator, checks, ...)`. The move keeps a reference to its `Generator` and asks it for its reason, class, labels, priority and delay. Its savings come from its actions (`Savings()`, sources' price minus new nodes' price, computed once). `Kind()` is derived from its actions and its priority's cost bit. The queue executes it from its actions alone (`Move.Results` turns the add-node and bind-pod actions into what the provisioner records) |
 | moves sharing "no node, pod or budget" | `disruption.Footprint` (`Sources`, `Destinations`, `Pods`, `Limits`), from `Move.Footprint`, which reads the move's actions. Budgets are counted rather than held (see "Which moves run") |
 | predicate, evaluated before each step | `Move.Predicate`, a list of named checks (`disruption.Check`, checks.go), each run before the steps it lists (`StepTaint`, `StepLaunch`, `StepDelete`), reading the shared view through a `disruption.Snapshot` (view.go) |
-| stage 1, candidate identification | `disruption.Snapshot` (`Candidates`, `InFlight`, `Totals`); the disruption controller's `GetCandidates` per method |
+| stage 1, candidate identification | `disruption.Snapshot` (`Candidates`, `InFlight`, `Totals`); each method's planning snapshot, taken as it starts generating (`Controller.generateFrom`) |
 | stage 2, move generation (black-box generators) | every `disruption.Method`'s `Generate`, the joint generator (`disruption.Joint`) among them; `ProvisioningCopy.Move`, which wraps the provisioner's simulation |
 | stage 3, move optimization | the Balanced check in each generator and predicate; `Executor.Execute` scores the moves against the round's snapshot and puts them in `disruption.ExecutionOrder` (order.go) |
 | stage 4, execution; parallel when footprints are disjoint | `disruption.Executor.Execute` |
@@ -69,7 +69,7 @@ stops at the first method that acts.
    (`ParallelGeneration`) the budgeted methods generate at once, after the methods without a budget, each against
    the moves of those methods only. Their moves join the plan in the methods' order, and a method's moves are dropped
    when generating one after the other would have skipped it for the moves before it, so the plan is the one serial
-   generation makes. Planning writes nothing, and the pass snapshot they share is safe for concurrent readers. With `ParallelGeneration` off they generate one after the
+   generation makes. Planning writes nothing, and each method reads its own snapshot. With `ParallelGeneration` off they generate one after the
    other in the order above.
 2. All the moves form one plan, which the executor ranks by `disruption.ExecutionOrder` (see "Which moves run") and
    walks in that order. Each move carries its generator's delay: 15s for emptiness and consolidation (today's
@@ -263,11 +263,13 @@ cache may only save work; it never changes an answer.
   nodes it placed pods on (`Executor.claim`), and admission (`Executor.admit`) keeps moves that share a node or pod, or
   need the same budget, from running at once. Each check judges only its own move against the cluster; that two
   moves together stay within a budget, or don't count the same free capacity twice, is the executor's part.
-- **Planning reads one snapshot per pass.** Within a pass every method reads one private snapshot, taken as the pass
-  starts: candidates, NodePool totals and in-flight NodeClaims, with the clock fixed then, so every candidate of a
-  method gets the same disruption cost. This decides which moves exist, never whether one is safe: each move's checks
-  run against the cluster as it is before its steps. Across passes, generation keeps only where a stopped method
-  resumes and the multi-node skip below; neither reaches a check.
+- **Each method plans from its own snapshot, taken as it starts.** A method lists its candidates, and multi-node and
+  single-node consolidation their NodePool totals and joint its in-flight NodeClaims, from a private snapshot it
+  takes when it starts generating, as today each method lists its candidates when it runs. In parallel generation
+  the budgeted methods start together, so they take their snapshots at about the same moment. The snapshot fixes the
+  clock when taken, so every candidate of a method gets the same disruption cost. It decides which moves exist,
+  never whether one is safe: each move's checks run against the cluster as it is before its steps. Across passes,
+  generation keeps only where a stopped method resumes and the multi-node skip below; neither reaches a check.
 - **One generation shortcut reads a change log.** Multi-node consolidation skips a search whose candidates (each node
   with its pods, its queue membership and its NodePool) haven't changed since it last found nothing, for at most 5
   minutes (`MultiNodeConsolidation.unchanged`). Cluster state records, for each node, NodePool and queue key, the
@@ -360,10 +362,6 @@ fails on upstream main.
   narrowed savings.
 - **Static reservations at execution.** The node count is reserved in step 2, not while planning.
 - **Reboots at execution.** The reboot is handed off when the move executes, not while repair plans it.
-- **One snapshot per pass.** Today each method lists its candidates when it runs, and each listing publishes its own
-  Blocked and Unconsolidatable events. Here every method of a pass reads one snapshot taken as the pass starts, so a
-  change that lands while an earlier method generates is seen in the next pass, and each node's events are published
-  once per pass and class.
 - **Skipped generation.** A cost method whose every move would need budget that higher-ranked moves of the pass already
   need doesn't generate (see "Which moves run"). Today a later method still runs when an earlier one's command fails
   validation in the same pass; here, when the higher-ranked moves need the whole budget, that fallback comes one
