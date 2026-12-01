@@ -94,7 +94,7 @@ func (ch Checks) destinations(ctx context.Context, s *Snapshot, m *Move) (sets.S
 	if err != nil {
 		return nil, err
 	}
-	nodes, err := s.allNodes()
+	nodes, err := s.nodesToSimulate()
 	if err != nil {
 		return nil, err
 	}
