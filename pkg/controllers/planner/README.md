@@ -6,9 +6,9 @@ through it. "Today" below means upstream Karpenter, which this replaces.
 
 This is a teaching implementation. Where clarity and the eventual goal (parallel planners, correct moves, never worse
 than today) conflicted with performance, it chose clarity and correctness. Every method reads one snapshot of the
-cluster, taken as the pass starts. A predicate's checks read a shared view of the cluster whose values are recomputed only when
-what they read changed, and a check's pass is reused at a later step while what it read is unchanged ("Scoped
-invalidation").
+cluster, taken as the pass starts. A predicate's checks are evaluated before each step against the cluster as it is
+then; the one expensive check, the destinations simulation, keeps its pass while the conditions it returned still
+hold ("How a predicate is evaluated again").
 
 ## From the paper to the code
 
@@ -30,7 +30,8 @@ invalidation").
 ## Where the code is
 
 - `pkg/controllers/disruption`: the move, its actions and the `Generator` interface (move.go), the named checks
-  (checks.go), the view they read (view.go), their stored passes (results.go), the priority bits and ordering
+  (checks.go; the destinations check and its conditions in destinations.go), the view they read (view.go), how a
+  predicate runs (results.go), the priority bits and ordering
   (order.go), the executor, the queue, the controller,
   and every disruption method, the joint generator (joint.go) included. Each method file declares its moves' facts
   (`Reason`, `Class`, `ConsolidationType`, `Priority`, `Delay`) and builds its moves with their checks.
@@ -176,8 +177,9 @@ Today's validation re-simulates scheduling for the whole cluster and throws a co
 all. A predicate rechecks only what its move depends on. Each generator builds its move's predicate from these named
 checks (checks.go). Every check reads the cluster through a `disruption.Snapshot`, which reads one view shared by every
 check (view.go): the nodes, each node's candidate for a class, budgets, NodePool totals, in-flight NodeClaims, pending
-pods, PDBs, each node's pods, NodePools and NodeClaims. Each value is kept with the keys it read and recomputed only when
-one of them changed ("Scoped invalidation"). Every check of an execution round reads with the clock fixed at the
+pods, PDBs, each node's pods, NodePools and NodeClaims. The view reads every value as the cluster is at the read,
+except the NodePools' instance types, read once per execution round; nothing is kept because of what it read
+(see "How a predicate is evaluated again"). Every check of an execution round reads with the clock fixed at the
 round's start, and the plan's wait starts the round again, so waiting moves are first checked against the cluster, and
 the clock, as they are after the wait. Step 3 runs outside any round and reads the view with the clock as it is.
 Snapshots for checks publish no events, and the methods give their checks a filter that publishes none either. The
@@ -200,13 +202,13 @@ NodePools, instance types, daemonsets and topology itself, as every simulation d
   must all be placed, on initialized nodes or on no more new nodes than the move launches. New nodes that hold only
   other pods are ignored, so an unrelated pending pod that needs its own node no longer throws the move away. As today,
   it fails if the pods now fit with no new node, and a single replacement's instance types must still fit. Its pass
-  depends only on what its result for the move's pods depends on (see "Scoped invalidation"), so whether the pods now
-  fit with no new node is re-judged only when the simulation runs again.
+  returns the conditions the simulation relied on, which are evaluated again before step 2 (see "How a predicate is
+  evaluated again"), so whether the pods now fit with no new node is re-judged only when the simulation runs again.
 - **pods** (3): before step 3 the sources are tainted and marked deleting, so only pods that don't tolerate the
   disruption taint (they bound before the taint landed) need a destination: one the move planned, or one a
   destinations check found. Pods that tolerate the taint are evicted, as today.
 - **balanced** (1, 2): the move's savings, with its sources' current disruption cost (a source that lost pods
-  disrupts less), still pass the Balanced check against the view's NodePool totals: in
+  disrupts less), still pass the Balanced check against the current totals of the NodePools it checks: in
   Balanced NodePools for consolidation moves, in every NodePool for joint moves. The totals leave out in-flight
   NodeClaims.
 - **backoff** (1, 2): the move's NodePool is not in drift back-off.
@@ -238,78 +240,53 @@ the claimed nodes are held back. A reboot move's **rebootable**
 check (before step 1) rereads the NodeClaim from the API server, because cluster state can lag; the queue's write then
 uses an optimistic lock.
 
-## Scoped invalidation
+## How a predicate is evaluated again
 
-The design is `scoped_invalidation_design.md` in the planner analysis notes. In short:
+The design notes are `scoped_invalidation_design.md` in the planner analysis notes; this is the rule the code follows
+now.
 
-- **Keyed changes.** Cluster state records, for every change, the keys it touched and the version at which each last
-  changed (`state.Cluster.LastChanged`, `ChangedSince`; keys.go). `Node(providerID)` is a state node with its pods
-  (pods are folded into their node's key), `Pool(name)` a NodePool's members and counts, `PendingPod(ns/name)` and
-  `Pending` the pending pods, `Namespace(ns)` stands for topology (any pod change in the namespace), `NodeSet` which
-  nodes exist. Inputs that are not cluster state record keys through `Cluster.Changed`: the NodePool informer
-  (`NodePoolSpec`), a PDB informer (`PDB(ns/name)`, and `PDB(ns/*)` when a PDB's spec or existence changes), the
-  disruption queue (`Queue`), pricing refreshes and node overlays (`InstanceTypes`, `Pricing`), DaemonSets. `Reset`
-  changes an epoch that makes everything stale. Where the NodePool or PDB informer doesn't run (tests, the benchmark),
-  the view lists them without copies at each check and records their changes itself.
-- **Pull.** A stored value or pass keeps the version read before its first read and its keys. It is valid while the
-  epoch is the same and no key changed after that version: a check on reuse, O(keys), with no index to maintain.
-- **The view** (view.go). One per cluster, shared by every check. A node copy per `Node` key (checks no longer copy
-  every node), a candidate per node and class, an in-flight candidate per node, each node's pods, PDBs, NodePools,
-  pending pods. Budgets are not stored: cluster state keeps each NodePool's budget count (its nodes that count towards
-  its size, and those disrupting or not ready, `state.Cluster.BudgetCount`), recounting a node whenever a change records
-  its key, under its own small lock. So reading a NodePool's budget costs O(1) and waits for no reader of cluster
-  state; shadow mode recounts every node and compares. Planning's `BuildDisruptionBudgetMapping` reads the same counts
-  instead of copying every node. Values that depend on the clock are valid only at the instant they were computed:
-  every check of an execution round reads at the round's start. The NodePools with their instance types, and the
-  pending pods (which include capacity buffers' virtual pods and depend on volumes, which record no keys), are read
-  again in every round.
-- **Stored passes** (results.go). `Check.Keys` says what a passing check read. Sources, destinations, budget and
-  balanced store their passes on the move; `Move.Check` reuses one at a later step while it is valid. Limits and
-  pending are cheap and always run; backoff and rebootable have no keys. When a key changed, a fingerprint of the
-  fields the check read decides: nodes and pending pods have one, and a move's own sources leave out the disruption
-  taint and condition its step 1 adds, so its own write doesn't make step 2 run its checks again. After a step's
-  checks pass, the keys each read are re-validated against the version read when the step began; a check whose keys
-  changed runs once more, and if they change again the step goes ahead.
-- **Destinations.** The whole-cluster simulation runs when it must, and its pass depends only on its result for the
-  move's pods: the existing nodes it placed them on, the sources, the pods' PDBs, the namespaces of pods with topology
-  spread or pod (anti-)affinity, the pending pods it binds, the launches' NodePools, instance types and prices. Passes
-  for pods with ResourceClaims are never reused: ResourceSlices record no keys. **Push** only for pending-pod
-  competition: the view indexes stored destinations passes by the nodes they placed pods on (the footprints'
-  Destinations), and a pending pod that appears or changes and could be placed on one of them (its taints, tolerations,
-  node selector and required node affinity, never capacity) invalidates those moves' passes. Competition between moves
-  stays the footprint rule.
-- **One-direction inequalities** (monotone.go). When a stored pass's keys changed and the fingerprints differ, the
-  check's inequality decides before anything runs again: the pass recorded the quantities it relied on, and a change
-  that can only keep them true keeps it. Each check's entry in `monotone` says which direction it tolerates and what
-  falls back:
-
-  | Check | Kept when | Falls back to the full check |
-  |---|---|---|
-  | sources | pods only leave a source (its pods now are a subset of those it had, each unchanged; the node otherwise unchanged) | any other change to a source; a consolidation source left with no reschedulable pod; queue, NodePool, PDB, instance-type changes |
-  | destinations | pods leave a source or a destination, or a destination's allocatable grows: each destination's free allocatable (every resource, pods included) still covers what the move planned to place there. Less than that invalidates the pass, and the simulation runs again | label, taint, condition, mark or nomination changes on a destination; a new pod there with topology spread, pod (anti-)affinity, host ports or volumes; any pod change in a namespace of the move's pods with topology spread or pod (anti-)affinity; DRA (never stored); NodePool, instance-type, price, PDB, pending-pod changes |
-  | budget | the NodePools' remaining allowed disruptions still cover the move | NodePool changes |
-  | balanced | the score, re-scored from the move's savings, its sources' current disruption cost and the current totals, is still at or above the threshold | NodePool, instance-type and price changes |
-  | pods, limits, pending, backoff, rebootable | never kept by an inequality: pods runs once, the others are cheap or always read afresh | |
-
-  The cheap comparison decides first (free resources against what the move needs, the budget left against what it
-  needs, the score against the threshold); only a change it can't judge runs the full check or simulation. In shadow
-  mode every pass an inequality keeps is also checked in full, and any disagreement fails the test.
+- **Every check is evaluated before each of its steps, against the cluster as it is then.** Sources, budget, limits,
+  pending, balanced, backoff, ready-no-later and rebootable run in full each time: what they compare is cheap once
+  read, and the view reads it afresh (each source's candidate, from its node and pods and the PDBs; each NodePool's
+  budget count, which cluster state keeps; the totals of the move's own NodePools for balanced). No check keeps a pass
+  because nothing it read changed.
+- **Destinations returns the conditions it relied on.** Its simulation is the one expensive check, so a pass keeps,
+  next to it in destinations.go, what it relied on, as comparisons over the cluster as it is (`destinationsPass`):
+  each existing node it placed the move's pods on still exists, isn't marked for deletion, has the labels and taints
+  it had, and has free allocatable, in every resource, at least what the simulation placed there (the move's pods and
+  the pending pods and other deleting nodes' pods placed with them); each source's reschedulable pods are among the
+  pods the simulation placed; no pending pod that could be placed on those nodes appeared or changed; each NodePool
+  the move launches in has its generation, and each launch still has an instance type with an available offering.
+  Before step 2 these are evaluated again, always. While they hold the pass stands; when one fails, the simulation
+  runs again.
+- **What a comparison can't judge runs the simulation again.** Pods with host ports or volumes keep a pass only if no
+  pod was added to the destination nodes. Pods with ResourceClaims never keep one (ResourceSlices aren't cluster state).
+  Pods with topology spread or pod (anti-)affinity depend on pods anywhere in their namespaces; for them, and only to
+  skip a simulation, the pass also uses cluster state's change versions (`state.Cluster.ChangedSince` of the
+  namespaces' keys): a namespace that changed runs the simulation again. A change those versions miss can only cost a
+  simulation the other conditions would have asked for anyway, never keep a pass they break.
+- **Shadow mode** checks each pass the conditions kept with a fresh simulation (see below).
 - Planning reuses nothing across passes. Within a pass every method reads one private snapshot, taken as the pass
   starts (the controller's pass snapshot): candidates, multi-node and single-node consolidation's NodePool totals, and
   the joint generator's in-flight NodeClaims. Each node's candidate for a class is computed once per pass, and its
   Blocked and Unconsolidatable events are published once per pass, not once per method.
+- Cluster state still records which keys each change touched (`state.Cluster.LastChanged`, `ChangedSince`; keys.go).
+  Besides the namespaces' versions above, multi-node consolidation uses them to skip a search whose candidates haven't
+  changed since it last found nothing (a generation shortcut, bounded at 5 minutes), and the executor's claim uses the
+  version to refuse nodes claimed since a simulation began.
 
-**Shadow mode** (test only, `disruption.EnableShadowMode`). Every value the view reuses and every pass a move reuses is
-also recomputed fresh, and a mismatch is recorded (`disruption.ShadowMismatches`). A destinations rerun that fails only
-because the pods now fit with no new node is not a mismatch. The disruption and planner suites run with it on and fail
-a spec that recorded one.
+**Shadow mode** (test only, `disruption.EnableShadowMode`). Every destinations pass its conditions keep is also checked
+with a fresh simulation against the same snapshot, writing nothing, and a fresh failure is recorded
+(`disruption.ShadowMismatches`); so is every NodePool budget count cluster state keeps, against a recount. A fresh
+failure that says only that the pods now fit with no new node is not a mismatch. The disruption and planner suites run
+with it on and fail a spec that recorded one; the destinations specs include a randomized one that applies random
+changes to a destination and to pending pods between a move's checks.
 
-**Counters** (`disruption.Counters`, for the benchmark and tests): `check-runs/<check>`, `check-reused/<check>`,
-`view-recomputes/<kind>`, `invalidations/<key kind>`, `fingerprint-matches/<kind>`, `step-reruns/<check>`,
+**Counters** (`disruption.Counters`, for the benchmark and tests): `check-runs/<check>` (a check ran in full; for
+destinations, a simulation ran), `check-kept/destinations` (its conditions kept the pass),
+`destinations-rerun/<condition>` (which condition failed and ran the simulation again), `view-computes/<kind>`,
 `claim-reruns`, `multinode-skipped-unchanged`, `generation-skipped/<consolidation type>`, `generation-budget-hit`,
-`generation-stopped-in/<consolidation type>`, `generation-not-reached/<consolidation type>`, and for the inequalities
-`inequality-comparisons/<check>` (passes an inequality judged), `inequality-cheap-comparisons/<check>`,
-`kept-by-inequality/<check>`, `broken-by-inequality/<check>` and `fallbacks-to-full/<check>`.
+`generation-stopped-in/<consolidation type>`, `generation-not-reached/<consolidation type>`.
 
 ## Planning writes nothing
 
@@ -423,15 +400,15 @@ fails on upstream main.
 - **The savings cap narrows launch flexibility.** Every new node in a joint move drops instance types that could
   launch above their share of the savings. That keeps the move cheaper than its sources, whatever launches, at some
   cost in flexibility.
-- **The checks' view is not a snapshot.** Each value in it is as current as its keys say, read at slightly different
-  times; a step's checks are re-validated together once. Generators still read live cluster state, as today's
+- **The checks' view is not a snapshot.** Each check reads the cluster as it is when it runs, so a step's checks read
+  it at slightly different times. Generators still read live cluster state, as today's
   simulation does, and the scheduling simulation reads its own. Parallel planners will need every stage to read one
   consistent view, and capacity reservations on destination nodes (so two moves can share one).
 - **Inputs without change signals.** Offerings' availability and instance types change in the cloud provider without
-  notice between pricing refreshes, so values that read them are read again in every round, and a destinations pass
-  between steps 1 and 2 doesn't see an offering that became unavailable; the launch then fails and the move rolls back,
-  as today when that happens after step 2. ResourceSlices have no informer, so DRA moves' destinations passes are never
-  reused.
+  notice between pricing refreshes, so the NodePools' instance types are read once per round, and a
+  destinations pass between steps 1 and 2 sees an offering that became unavailable only if the round read it; the
+  launch then fails and the move rolls back, as today when that happens after step 2. ResourceSlices have no
+  informer, so DRA moves' destinations passes are never kept.
 - **Gangs** need a transaction (launch all N or delete the ones that launched). Nothing here handles them.
 
 ## Options

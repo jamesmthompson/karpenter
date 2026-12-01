@@ -27,7 +27,6 @@ import (
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
@@ -38,34 +37,17 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
+	nodepoolutils "sigs.k8s.io/karpenter/pkg/utils/nodepool"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
 	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
 )
 
-// entry is one value the view computed, with what it read: the cluster state version read before its first read, the
-// keys (and whole kinds of keys) it read, and, for a value that depends on the clock, the instant it was computed at.
-// It is valid while the epoch is the same, none of its keys changed after at, and, if it depends on the clock, the
-// reader reads at the same instant. Entries are never modified once stored.
+// entry is one value a view computed. A frozen view keeps every value it computes; the shared view keeps only the values
+// it reads once per round, valid for readers at the instant they were computed (until).
 type entry struct {
-	epoch uint64
-	at    uint64
-	keys  []state.Key
-	kinds []state.KeyKind
-	// until is the last instant a clock-dependent value is valid at. Every check of an execution round reads with
-	// the clock fixed at the round's start, so a clock-dependent value is valid for the rest of the round: until is
-	// the instant it was computed at. Zero means the value doesn't depend on the clock.
 	until time.Time
 	value any
 	err   error
-}
-
-// read is what computing a value or running a check read: keys, whole kinds of keys, and whether it depends on the
-// clock. noStore marks a check pass that depends on something no key covers, so it must not be reused.
-type read struct {
-	keys    []state.Key
-	kinds   []state.KeyKind
-	clock   bool
-	noStore bool
 }
 
 type viewKey struct {
@@ -73,9 +55,10 @@ type viewKey struct {
 	a, b string
 }
 
-// view is the values checks read, each stored with what it read and recomputed only when that changed. One view per
-// cluster is shared by every check (sharedView); planning and shadow recomputation use private, frozen views, which
-// compute each value once and never revalidate it, as a snapshot does.
+// view is how checks and planning read the cluster. One view per cluster is shared by every check (sharedView): it
+// reads every value afresh, except the NodePools' instance types, which it reads once per execution round (perRound). Planning and shadow recomputation use private, frozen views, which compute each
+// value once, as a snapshot does. No value is kept for longer because of what it read: a check reads the cluster as
+// it is.
 type view struct {
 	cluster *state.Cluster
 	frozen  bool
@@ -86,8 +69,6 @@ type view struct {
 	entries map[viewKey]*entry
 	// computing are the values being computed now: a reader of one waits for it instead of computing it again.
 	computing map[viewKey]chan struct{}
-
-	competition competition
 
 	// syncMu guards what sync last saw of inputs whose informers aren't running.
 	syncMu    sync.Mutex
@@ -112,9 +93,7 @@ func sharedView(cluster *state.Cluster) *view {
 }
 
 func newView(cluster *state.Cluster, frozen bool) *view {
-	v := &view{cluster: cluster, frozen: frozen, entries: map[viewKey]*entry{}}
-	v.competition.cursor = cluster.Version()
-	return v
+	return &view{cluster: cluster, frozen: frozen, entries: map[viewKey]*entry{}}
 }
 
 // frozenView is a private view of the cluster's nodes as they are now, copied at once, like a snapshot.
@@ -124,47 +103,22 @@ func frozenView(cluster *state.Cluster) *view {
 	return v
 }
 
-func (v *view) valid(e *entry, now time.Time) (state.Key, bool) {
-	if v.frozen {
-		return state.Key{}, true
-	}
-	if e.epoch != v.cluster.Epoch() {
-		return state.Key{Kind: state.KindNodeSet, Name: "epoch"}, false
-	}
-	if !e.until.IsZero() && !e.until.Equal(now) {
-		return state.Key{Name: "clock"}, false
-	}
-	if k, changed := v.cluster.ChangedSince(e.at, e.keys...); changed {
-		return k, false
-	}
-	for _, kind := range e.kinds {
-		if v.cluster.KindLastChanged(kind) > e.at {
-			return state.Key{Kind: kind}, false
-		}
-	}
-	return state.Key{}, true
-}
+// perRound are the kinds of values the shared view reads once per execution round: the NodePools' instance types,
+// which the cloud provider can be slow to list. Every other value it reads afresh at each read.
+var perRound = sets.New("nodepools")
 
-// get returns the value stored under k if it is still valid for a reader at now, or computes and stores it. equal
-// compares a reused value with a fresh one in shadow mode.
-func (v *view) get(k viewKey, now time.Time, compute func() (any, read, error), equal func(a, b any) bool) (any, error) {
+// get returns the value under k for a reader at now: a frozen view's value as it first computed it; the shared
+// view's value of a per-round kind if it was computed at now; otherwise the value as compute reads it now.
+func (v *view) get(k viewKey, now time.Time, compute func() (any, error)) (any, error) {
+	if !v.frozen && !perRound.Has(k.kind) {
+		return compute()
+	}
 	for {
 		v.mu.RLock()
 		e, ok := v.entries[k]
 		v.mu.RUnlock()
-		if ok {
-			stale, valid := v.valid(e, now)
-			if valid {
-				if shadowEnabled() && !v.frozen {
-					v.shadow(k, e, now, compute, equal)
-				}
-				return e.value, e.err
-			}
-			if stale.Name == "clock" {
-				count("invalidations/clock")
-			} else {
-				countf("invalidations/%s", stale.Kind)
-			}
+		if ok && (v.frozen || e.until.Equal(now)) {
+			return e.value, e.err
 		}
 		// One reader computes; the others wait for it and look again.
 		v.mu.Lock()
@@ -180,32 +134,14 @@ func (v *view) get(k viewKey, now time.Time, compute func() (any, read, error), 
 		v.computing[k] = done
 		v.mu.Unlock()
 
-		countf("view-recomputes/%s", k.kind)
-		ne := &entry{epoch: v.cluster.Epoch(), at: v.cluster.Version()}
-		val, r, err := compute()
-		ne.value, ne.err, ne.keys, ne.kinds = val, err, r.keys, r.kinds
-		if r.clock {
-			ne.until = now
-		}
+		countf("view-computes/%s", k.kind)
+		val, err := compute()
 		v.mu.Lock()
-		v.entries[k] = ne
+		v.entries[k] = &entry{until: now, value: val, err: err}
 		delete(v.computing, k)
 		v.mu.Unlock()
 		close(done)
 		return val, err
-	}
-}
-
-// shadow recomputes a reused value and records a mismatch. A value whose inputs changed while it was recomputed is
-// not compared.
-func (v *view) shadow(k viewKey, e *entry, now time.Time, compute func() (any, read, error), equal func(a, b any) bool) {
-	val, _, err := compute()
-	if _, valid := v.valid(e, now); !valid {
-		return
-	}
-	shadowCompared.Add(1)
-	if (err == nil) != (e.err == nil) || (err == nil && equal != nil && !equal(e.value, val)) {
-		shadowMismatch("view %s %s/%s: reused value differs from a fresh one (reused err %v, fresh err %v)", k.kind, k.a, k.b, e.err, err)
 	}
 }
 
@@ -273,7 +209,7 @@ func (s *Snapshot) now() time.Time { return s.clock.Now() }
 
 // members returns the provider IDs of the view's nodes, by NodePool, sorted.
 func (s *Snapshot) members() (*members, error) {
-	val, err := s.v.get(viewKey{kind: "members"}, s.now(), func() (any, read, error) {
+	val, err := s.v.get(viewKey{kind: "members"}, s.now(), func() (any, error) {
 		var byID map[string]string
 		if s.v.frozen {
 			byID = lo.MapValues(s.v.nodes, func(n *state.StateNode, _ string) string { return n.Labels()[v1.NodePoolLabelKey] })
@@ -289,9 +225,7 @@ func (s *Snapshot) members() (*members, error) {
 		for _, ids := range m.byPool {
 			sort.Strings(ids)
 		}
-		return m, read{keys: []state.Key{state.NodeSetKey}}, nil
-	}, func(a, b any) bool {
-		return equality.Semantic.DeepEqual(a.(*members).all, b.(*members).all)
+		return m, nil
 	})
 	if err != nil {
 		return nil, err
@@ -310,20 +244,8 @@ func (s *Snapshot) node(key string) (*state.StateNode, bool) {
 		n, ok := s.v.nodes[key]
 		return n, ok
 	}
-	val, _ := s.v.get(viewKey{kind: "node", a: key}, s.now(), func() (any, read, error) {
-		return s.v.cluster.DeepCopyNode(key), read{keys: []state.Key{state.NodeKey(key)}}, nil
-	}, func(a, b any) bool { return nodesEqual(a.(*state.StateNode), b.(*state.StateNode)) })
-	n := val.(*state.StateNode)
+	n := s.v.cluster.DeepCopyNode(key)
 	return n, n != nil
-}
-
-func nodesEqual(a, b *state.StateNode) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return equality.Semantic.DeepEqual(a.Node, b.Node) && equality.Semantic.DeepEqual(a.NodeClaim, b.NodeClaim) &&
-		a.MarkedForDeletion() == b.MarkedForDeletion() && a.Nominated(clock.RealClock{}) == b.Nominated(clock.RealClock{}) &&
-		equality.Semantic.DeepEqual(a.PodRequests(), b.PodRequests())
 }
 
 // allNodes returns the view's copy of every node.
@@ -350,19 +272,25 @@ func (s *Snapshot) poolUsage(pool string) (corev1.ResourceList, int64) {
 	return s.ch.cluster.NodePoolResourcesFor(pool), s.ch.cluster.NodePoolState.UsedNodeCount(pool)
 }
 
-// nodePools returns the managed NodePools and their instance types. The value depends on the clock, because instance
-// types and offerings change without notice: it is read again in every execution round.
+// nodePools returns the managed NodePools and their instance types. The shared view reads the NodePools at each read,
+// and their instance types, which the cloud provider can be slow to list, once per execution round (perRound).
 func (s *Snapshot) nodePools(ctx context.Context) (*nodePools, error) {
-	val, err := s.v.get(viewKey{kind: "nodepools"}, s.now(), func() (any, read, error) {
+	val, err := s.v.get(viewKey{kind: "nodepools"}, s.now(), func() (any, error) {
 		byName, its, err := BuildNodePoolMap(ctx, s.ch.kubeClient, s.ch.cloudProvider)
-		return &nodePools{byName: byName, instanceTypes: its}, read{kinds: []state.KeyKind{state.KindNodePoolSpec}, clock: true}, err
-	}, func(a, b any) bool {
-		return equality.Semantic.DeepEqual(a.(*nodePools).byName, b.(*nodePools).byName)
+		return &nodePools{byName: byName, instanceTypes: its}, err
 	})
 	if err != nil {
 		return nil, err
 	}
-	return val.(*nodePools), nil
+	pools := val.(*nodePools)
+	if s.v.frozen {
+		return pools, nil
+	}
+	list, err := nodepoolutils.ListManaged(ctx, s.ch.kubeClient, s.ch.cloudProvider)
+	if err != nil {
+		return nil, fmt.Errorf("listing node pools, %w", err)
+	}
+	return &nodePools{byName: lo.KeyBy(list, func(np *v1.NodePool) string { return np.Name }), instanceTypes: pools.instanceTypes}, nil
 }
 
 // NodePool returns the snapshot's managed NodePool named name, or nil if there is none.
@@ -376,76 +304,47 @@ func (s *Snapshot) NodePool(ctx context.Context, name string) (*v1.NodePool, err
 
 // PDBs returns the PodDisruptionBudgets' limits.
 func (s *Snapshot) PDBs(ctx context.Context) (*pdb.Limits, error) {
-	val, err := s.v.get(viewKey{kind: "pdbs"}, s.now(), func() (any, read, error) {
+	val, err := s.v.get(viewKey{kind: "pdbs"}, s.now(), func() (any, error) {
 		limits, err := pdb.NewLimits(ctx, s.ch.kubeClient)
 		if err != nil {
-			return nil, read{}, fmt.Errorf("tracking PodDisruptionBudgets, %w", err)
+			return nil, fmt.Errorf("tracking PodDisruptionBudgets, %w", err)
 		}
-		return &limits, read{kinds: []state.KeyKind{state.KindPDB}}, nil
-	}, func(a, b any) bool { return len(*a.(*pdb.Limits)) == len(*b.(*pdb.Limits)) })
+		return &limits, nil
+	})
 	if err != nil {
 		return nil, err
 	}
 	return val.(*pdb.Limits), nil
 }
 
-// candidate returns the node's candidate of class, or the error saying why it isn't one. It depends on the node (its
-// pods included), its queue membership, its NodePool, the PDBs in its pods' namespaces and those selecting them, and
-// the clock.
+// candidate returns the node's candidate of class, or the error saying why it isn't one, reading the NodePools and the
+// PDBs once for it.
 func (s *Snapshot) candidate(ctx context.Context, id, class string) (*Candidate, error) {
-	val, err := s.v.get(viewKey{kind: "candidate", a: id, b: class}, s.now(), func() (any, read, error) {
+	pools, err := s.nodePools(ctx)
+	if err != nil {
+		return nil, err
+	}
+	pdbs, err := s.PDBs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.candidateWith(ctx, id, class, pools, pdbs)
+}
+
+// candidateWith is candidate with the NodePools and PDBs it reads given, so that listing many candidates reads them
+// once.
+func (s *Snapshot) candidateWith(ctx context.Context, id, class string, pools *nodePools, pdbs *pdb.Limits) (*Candidate, error) {
+	val, err := s.v.get(viewKey{kind: "candidate", a: id, b: class}, s.now(), func() (any, error) {
 		sn, ok := s.node(id)
 		if !ok {
-			return nil, read{keys: []state.Key{state.NodeKey(id)}}, fmt.Errorf("node %s no longer exists", id)
+			return nil, fmt.Errorf("node %s no longer exists", id)
 		}
-		r := read{keys: []state.Key{state.NodeKey(id), state.QueueKey(id), state.NodePoolSpecKey(sn.Labels()[v1.NodePoolLabelKey])}, clock: true}
-		pools, err := s.nodePools(ctx)
-		if err != nil {
-			return nil, r, err
-		}
-		pdbs, err := s.PDBs(ctx)
-		if err != nil {
-			return nil, r, err
-		}
-		if sn.Node != nil {
-			pods, err := s.NodePods(ctx, sn)
-			if err != nil {
-				return nil, r, err
-			}
-			r.keys = append(r.keys, pdbKeys(*pdbs, pods)...)
-		}
-		cand, err := NewCandidate(ctx, s.ch.kubeClient, s.recorder, s.clock, sn, *pdbs, pools.byName, pools.instanceTypes, s.ch.queue, class)
-		return cand, r, err
-	}, func(a, b any) bool { return candidatesEqual(a.(*Candidate), b.(*Candidate)) })
+		return NewCandidate(ctx, s.ch.kubeClient, s.recorder, s.clock, sn, *pdbs, pools.byName, pools.instanceTypes, s.ch.queue, class)
+	})
 	if val == nil {
 		return nil, err
 	}
 	return val.(*Candidate), err
-}
-
-// pdbKeys are the PDB keys a result that read pods depends on: each PDB selecting one of them, and the PDBs of their
-// namespaces as a whole, for PDBs that start selecting them.
-func pdbKeys(pdbs pdb.Limits, pods []*corev1.Pod) []state.Key {
-	keys := lo.Map(lo.Uniq(lo.Map(pods, func(p *corev1.Pod, _ int) string { return p.Namespace })), func(ns string, _ int) state.Key {
-		return state.PDBInNamespaceKey(ns)
-	})
-	for _, k := range pdbs.Matching(pods) {
-		keys = append(keys, state.PDBKey(k))
-	}
-	return keys
-}
-
-func candidatesEqual(a, b *Candidate) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	uids := func(c *Candidate) []types.UID {
-		return lo.Map(c.reschedulablePods, func(p *corev1.Pod, _ int) types.UID { return p.UID })
-	}
-	return a.Name() == b.Name() && a.NodePool.Name == b.NodePool.Name && a.Price == b.Price &&
-		a.DisruptionCost == b.DisruptionCost && a.RescheduleDisruptionCost == b.RescheduleDisruptionCost &&
-		a.hasPodBlockers == b.hasPodBlockers && lo.FromPtr(a.instanceType).Name == lo.FromPtr(b.instanceType).Name &&
-		sets.New(uids(a)...).Equal(sets.New(uids(b)...))
 }
 
 // Candidates returns every node that is a candidate of class and that filter accepts.
@@ -458,20 +357,27 @@ func (s *Snapshot) Candidates(ctx context.Context, class string, filter Candidat
 }
 
 func (s *Snapshot) allCandidates(ctx context.Context, class string) ([]*Candidate, error) {
-	// Reading the NodePools or PDBs can fail the whole listing; a node that isn't a candidate is skipped.
-	if _, err := s.nodePools(ctx); err != nil {
-		return nil, err
-	}
-	if _, err := s.PDBs(ctx); err != nil {
-		return nil, err
-	}
 	m, err := s.members()
 	if err != nil {
 		return nil, err
 	}
+	return s.candidatesOf(ctx, m.all, class)
+}
+
+// candidatesOf returns the candidates of class among the nodes with provider IDs ids. Reading the NodePools or PDBs can
+// fail the whole listing; a node that isn't a candidate is skipped.
+func (s *Snapshot) candidatesOf(ctx context.Context, ids []string, class string) ([]*Candidate, error) {
+	pools, err := s.nodePools(ctx)
+	if err != nil {
+		return nil, err
+	}
+	pdbs, err := s.PDBs(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var out []*Candidate
-	for _, id := range m.all {
-		if c, err := s.candidate(ctx, id, class); err == nil {
+	for _, id := range ids {
+		if c, err := s.candidateWith(ctx, id, class, pools, pdbs); err == nil {
 			out = append(out, c)
 		}
 	}
@@ -571,20 +477,35 @@ func (s *Snapshot) Totals(ctx context.Context) (map[string]NodePoolTotals, error
 	return poolTotals(ctx, candidates, nodes, inFlight, s.ch.clusterCost), nil
 }
 
+// TotalsFor is Totals for the NodePools named, from their own nodes only. A NodePool's totals are sums over its nodes,
+// so they are the same as Totals gives for it.
+func (s *Snapshot) TotalsFor(ctx context.Context, pools sets.Set[string]) (map[string]NodePoolTotals, error) {
+	m, err := s.members()
+	if err != nil {
+		return nil, err
+	}
+	ids := lo.FlatMap(sets.List(pools), func(p string, _ int) []string { return m.byPool[p] })
+	candidates, err := s.candidatesOf(ctx, ids, GracefulDisruptionClass)
+	if err != nil {
+		return nil, err
+	}
+	inFlight, err := s.inFlightOf(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	return lo.PickBy(poolTotals(ctx, candidates, s.nodesOf(ids), inFlight, s.ch.clusterCost), func(p string, _ NodePoolTotals) bool {
+		return pools.Has(p)
+	}), nil
+}
+
 // NodePods returns the pods bound to one of the view's nodes.
 func (s *Snapshot) NodePods(ctx context.Context, sn *state.StateNode) ([]*corev1.Pod, error) {
-	id := NodeKey(sn)
-	val, err := s.v.get(viewKey{kind: "nodepods", a: id}, s.now(), func() (any, read, error) {
+	val, err := s.v.get(viewKey{kind: "nodepods", a: NodeKey(sn)}, s.now(), func() (any, error) {
 		pods, err := sn.Pods(ctx, s.ch.kubeClient)
 		if err != nil {
-			return nil, read{}, fmt.Errorf("listing pods on %s, %w", sn.Name(), err)
+			return nil, fmt.Errorf("listing pods on %s, %w", sn.Name(), err)
 		}
-		return pods, read{keys: []state.Key{state.NodeKey(id)}}, nil
-	}, func(a, b any) bool {
-		uids := func(pods []*corev1.Pod) sets.Set[types.UID] {
-			return sets.New(lo.Map(pods, func(p *corev1.Pod, _ int) types.UID { return p.UID })...)
-		}
-		return uids(a.([]*corev1.Pod)).Equal(uids(b.([]*corev1.Pod)))
+		return pods, nil
 	})
 	if err != nil {
 		return nil, err
@@ -594,36 +515,30 @@ func (s *Snapshot) NodePods(ctx context.Context, sn *state.StateNode) ([]*corev1
 
 // inFlight returns the node's in-flight candidate, or nil if it isn't one (InFlight).
 func (s *Snapshot) inFlight(ctx context.Context, id string) (*Candidate, error) {
-	val, err := s.v.get(viewKey{kind: "inflight", a: id}, s.now(), func() (any, read, error) {
+	val, err := s.v.get(viewKey{kind: "inflight", a: id}, s.now(), func() (any, error) {
 		sn, ok := s.node(id)
-		r := read{keys: []state.Key{state.NodeKey(id)}, clock: true}
 		if !ok || !sn.Managed() || sn.Initialized() || sn.Deleted() || sn.MarkedForDeletion() {
-			return (*Candidate)(nil), r, nil
+			return (*Candidate)(nil), nil
 		}
-		pool := sn.Labels()[v1.NodePoolLabelKey]
-		r.keys = append(r.keys, state.LaunchingKey(sn.NodeClaim.Name), state.NodePoolSpecKey(pool))
 		if s.ch.queue.IsLaunching(sn.NodeClaim.Name) {
-			return (*Candidate)(nil), r, nil
+			return (*Candidate)(nil), nil
 		}
 		pools, err := s.nodePools(ctx)
 		if err != nil {
-			return nil, r, err
+			return nil, err
 		}
-		np := pools.byName[pool]
+		np := pools.byName[sn.Labels()[v1.NodePoolLabelKey]]
 		if np == nil || np.Spec.Replicas != nil || np.Spec.Disruption.ConsolidateAfter.Duration == nil {
-			return (*Candidate)(nil), r, nil
+			return (*Candidate)(nil), nil
 		}
 		pods, err := s.NodePods(ctx, sn)
 		if err != nil {
-			return nil, r, err
+			return nil, err
 		}
 		if lo.SomeBy(pods, podutils.IsReschedulable) {
-			return (*Candidate)(nil), r, nil
+			return (*Candidate)(nil), nil
 		}
-		return NewInFlightCandidate(ctx, sn, np, pools.instanceTypes[np.Name]), r, nil
-	}, func(a, b any) bool {
-		ca, cb := a.(*Candidate), b.(*Candidate)
-		return (ca == nil) == (cb == nil) && (ca == nil || ca.Price == cb.Price)
+		return NewInFlightCandidate(ctx, sn, np, pools.instanceTypes[np.Name]), nil
 	})
 	if err != nil {
 		return nil, err
@@ -639,8 +554,13 @@ func (s *Snapshot) InFlight(ctx context.Context) ([]*Candidate, error) {
 	if err != nil {
 		return nil, err
 	}
+	return s.inFlightOf(ctx, m.all)
+}
+
+// inFlightOf returns the in-flight NodeClaims among the nodes with provider IDs ids (InFlight).
+func (s *Snapshot) inFlightOf(ctx context.Context, ids []string) ([]*Candidate, error) {
 	var out []*Candidate
-	for _, id := range m.all {
+	for _, id := range ids {
 		c, err := s.inFlight(ctx, id)
 		if err != nil {
 			return nil, err
@@ -652,21 +572,14 @@ func (s *Snapshot) InFlight(ctx context.Context) ([]*Candidate, error) {
 	return out, nil
 }
 
-// PendingPods returns the pods waiting for a node, as the provisioner lists them for its simulations. The list also
-// holds capacity buffers' virtual pods and depends on volumes, which record no keys, so it is read again in every
-// execution round as well as when a pending pod changes.
+// PendingPods returns the pods waiting for a node, as the provisioner lists them for its simulations.
 func (s *Snapshot) PendingPods(ctx context.Context) ([]*corev1.Pod, error) {
-	val, err := s.v.get(viewKey{kind: "pending"}, s.now(), func() (any, read, error) {
+	val, err := s.v.get(viewKey{kind: "pending"}, s.now(), func() (any, error) {
 		pods, err := s.ch.provisioner.GetPendingPods(ctx)
 		if err != nil {
-			return nil, read{}, fmt.Errorf("determining pending pods, %w", err)
+			return nil, fmt.Errorf("determining pending pods, %w", err)
 		}
-		return lo.Ternary(pods == nil, []*corev1.Pod{}, pods), read{keys: []state.Key{state.PendingKey}, clock: true}, nil
-	}, func(a, b any) bool {
-		uids := func(pods []*corev1.Pod) sets.Set[types.UID] {
-			return sets.New(lo.Map(pods, func(p *corev1.Pod, _ int) types.UID { return p.UID })...)
-		}
-		return uids(a.([]*corev1.Pod)).Equal(uids(b.([]*corev1.Pod)))
+		return lo.Ternary(pods == nil, []*corev1.Pod{}, pods), nil
 	})
 	if err != nil {
 		return nil, err
@@ -796,134 +709,6 @@ func (r *Round) restart() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.now = r.checks.clock.Now()
-}
-
-// readOf is what the stored value under k read, if there is one.
-func (s *Snapshot) readOf(k viewKey) read {
-	s.v.mu.RLock()
-	defer s.v.mu.RUnlock()
-	e, ok := s.v.entries[k]
-	if !ok {
-		return read{}
-	}
-	return read{keys: e.keys, kinds: e.kinds, clock: !e.until.IsZero()}
-}
-
-// competition is the push side of invalidation: the existing nodes stored destinations passes placed their moves' pods
-// on (the footprints' Destinations), each with the moves and the version their pass was read at. A pending pod that
-// appears or changes and could compete for one of those nodes invalidates those moves' passes. cursor is the last
-// version of the pending-pod change log already pushed.
-type competition struct {
-	mu     sync.Mutex
-	cursor uint64
-	byNode map[string]map[*Move]uint64
-}
-
-// watchDestinations indexes a move's stored destinations pass, read at version at, by the nodes it placed pods on.
-// Changes between at and the cursor were pushed before the move was indexed, so they are tested against it now.
-func (v *view) watchDestinations(ctx context.Context, s *Snapshot, m *Move, nodes sets.Set[string], at uint64) {
-	c := &v.competition
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	v.unwatchLocked(m)
-	if nodes.Len() == 0 {
-		return
-	}
-	changes, complete := v.cluster.PendingChangesSince(at)
-	if !complete {
-		m.invalidate(CheckDestinations)
-		return
-	}
-	for _, p := range s.pendingPods(ctx, lo.Filter(changes, func(ch state.PendingChange, _ int) bool { return ch.Version <= c.cursor })) {
-		if lo.SomeBy(nodes.UnsortedList(), func(n string) bool { sn, _ := s.node(n); return competes(p, sn) }) {
-			m.invalidate(CheckDestinations)
-			return
-		}
-	}
-	if c.byNode == nil {
-		c.byNode = map[string]map[*Move]uint64{}
-	}
-	for n := range nodes {
-		if c.byNode[n] == nil {
-			c.byNode[n] = map[*Move]uint64{}
-		}
-		c.byNode[n][m] = at
-	}
-}
-
-// unwatch drops a move from the index, once its checks before steps 1 and 2 are done.
-func (v *view) unwatch(m *Move) {
-	v.competition.mu.Lock()
-	defer v.competition.mu.Unlock()
-	v.unwatchLocked(m)
-}
-
-func (v *view) unwatchLocked(m *Move) {
-	for n, moves := range v.competition.byNode {
-		delete(moves, m)
-		if len(moves) == 0 {
-			delete(v.competition.byNode, n)
-		}
-	}
-}
-
-// pushPendingChanges pushes the pending-pod changes since the cursor through the index: a pod that is still pending
-// and could compete for an indexed node (competes) invalidates the passes of that node's moves read before the change.
-// If the change log no longer reaches back to the cursor, every indexed pass is invalidated.
-func (v *view) pushPendingChanges(ctx context.Context, s *Snapshot) {
-	c := &v.competition
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	changes, complete := v.cluster.PendingChangesSince(c.cursor)
-	if len(changes) > 0 {
-		c.cursor = changes[len(changes)-1].Version
-	}
-	if !complete {
-		for _, moves := range c.byNode {
-			for m := range moves {
-				m.invalidate(CheckDestinations)
-			}
-		}
-		c.byNode = nil
-		return
-	}
-	if len(c.byNode) == 0 {
-		return
-	}
-	latest := map[types.NamespacedName]uint64{}
-	for _, ch := range changes {
-		latest[ch.Pod] = ch.Version
-	}
-	for _, p := range s.pendingPods(ctx, changes) {
-		version := latest[client.ObjectKeyFromObject(p)]
-		for n, moves := range c.byNode {
-			sn, _ := s.node(n)
-			if !competes(p, sn) {
-				continue
-			}
-			for m, at := range moves {
-				if version > at {
-					count("invalidations/competing-pending-pod-pushed")
-					m.invalidate(CheckDestinations)
-					delete(moves, m)
-				}
-			}
-		}
-	}
-}
-
-// pendingPods returns the pods named by changes that exist and are still unbound. A pod that was deleted or bound
-// can only free room on the indexed nodes, or changed a node's key if it bound to one.
-func (s *Snapshot) pendingPods(ctx context.Context, changes []state.PendingChange) []*corev1.Pod {
-	var out []*corev1.Pod
-	for _, nn := range lo.Uniq(lo.Map(changes, func(ch state.PendingChange, _ int) types.NamespacedName { return ch.Pod })) {
-		p := &corev1.Pod{}
-		if err := s.ch.kubeClient.Get(ctx, nn, p); err != nil || p.Spec.NodeName != "" {
-			continue
-		}
-		out = append(out, p)
-	}
-	return out
 }
 
 // claim claims the existing nodes a destinations check placed a move's pods on into its footprint. An execution
