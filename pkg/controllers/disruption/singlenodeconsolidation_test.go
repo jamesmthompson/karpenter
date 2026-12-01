@@ -95,7 +95,6 @@ var _ = Describe("SingleNodeConsolidation", func() {
 	})
 
 	AfterEach(func() {
-		disruption.SingleNodeConsolidationTimeoutDuration = 3 * time.Minute
 		env.Clock.SetTime(time.Now())
 		ExpectCleanedUp(ctx, env.Client)
 	})
@@ -190,8 +189,7 @@ var _ = Describe("SingleNodeConsolidation", func() {
 			Expect(consolidation.PreviouslyUnseenNodePools.Has(nodePool2.Name)).To(BeFalse())
 		})
 
-		It("should mark nodepools as timed out when timeout occurs", func() {
-			disruption.SingleNodeConsolidationTimeoutDuration = -5 * time.Second
+		It("should mark nodepools as unseen when the generation budget runs out", func() {
 			// Create many candidates to trigger timeout
 			candidates, err := createCandidates(1.0, 10)
 			Expect(err).To(BeNil())
@@ -203,10 +201,10 @@ var _ = Describe("SingleNodeConsolidation", func() {
 				nodePool3.Name: 30,
 			}
 
-			_, _ = consolidation.Generate(ctx, budgetMapping, candidates...)
+			_, _ = consolidation.Generate(disruption.WithSpentGenerationBudget(ctx), budgetMapping, candidates...)
 
-			// Verify all nodepools are marked as timed out
-			// since we timed out before processing any candidates
+			// Verify all nodepools are marked as unseen
+			// since the budget ran out before processing any candidates
 			Expect(consolidation.PreviouslyUnseenNodePools.Has(nodePool1.Name)).To(BeTrue())
 			Expect(consolidation.PreviouslyUnseenNodePools.Has(nodePool2.Name)).To(BeTrue())
 			Expect(consolidation.PreviouslyUnseenNodePools.Has(nodePool3.Name)).To(BeTrue())

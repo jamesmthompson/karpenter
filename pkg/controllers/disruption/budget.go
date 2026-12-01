@@ -58,7 +58,8 @@ func outOfTime(ctx context.Context) bool {
 	return b != nil && !b.clock.Now().Before(b.deadline)
 }
 
-// stop records that the budget stopped method partway.
+// stop records that the budget stopped method partway, in the generation outcome and in ConsolidationTimeoutsTotal:
+// the pass's budget is the only limit on how long a method generates.
 func stop(ctx context.Context, method Generator) {
 	b := budgetOf(ctx)
 	if b == nil {
@@ -68,6 +69,7 @@ func stop(ctx context.Context, method Generator) {
 	defer b.mu.Unlock()
 	b.stoppedIn = append(b.stoppedIn, method.ConsolidationType())
 	countf("generation-stopped-in/%s", method.ConsolidationType())
+	ConsolidationTimeoutsTotal.Inc(map[string]string{ConsolidationTypeLabel: method.ConsolidationType()})
 }
 
 // simulationContext is ctx with the budget's deadline when the budget runs on real time, so that a simulation in

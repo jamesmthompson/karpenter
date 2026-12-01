@@ -56,7 +56,8 @@ stops at the first method that acts.
    joint, multi-node and single-node consolidation, in `NewMethods` order. The order decides nothing about which move
    wins; it decides which method generates first, which matters for skipped generation (see "Which moves run") and
    for the generation budget. Emptiness, joint, multi-node and single-node consolidation share one time budget per
-   pass (`ConsolidationTimeBudget`, 30s, on the real clock; provisioning is not under it). Emptiness, the cheapest,
+   pass (`ConsolidationTimeBudget`, 30s, on the real clock; provisioning is not under it). It is the only limit on
+   how long generation takes: no method has a timeout of its own. Emptiness, the cheapest,
    goes first. Each method checks the budget between units of work (a single-node candidate, a step of the multi-node
    binary search, a joint source set), and on the real clock a simulation in progress stops at the deadline too. A
    method the budget stops keeps the moves it found and resumes where it stopped in the next pass: single-node at the
@@ -74,7 +75,7 @@ stops at the first method that acts.
    (`Snapshot.InFlight`: launched by a provisioning move, not initialized, no reschedulable pod bound to it, not the
    replacement of a move in the queue, created no more than `JointReadyAllowance` ago: see ready-no-later) together
    with underutilized nodes that consolidation accepts. For each in-flight NodeClaim it tries the nodes one at a time and then the first 2, 4, 8, ..., up to `MaxJointSources`
-   sources in all, within `JointTimeBudget`. It keeps a move only if every new node takes some of the deleted nodes'
+   sources in all, within the pass's generation budget. It keeps a move only if every new node takes some of the deleted nodes'
    pods and the new nodes take at least one pending pod; otherwise it is plain consolidation or plain provisioning.
    Its savings are the same formula as consolidation's: the sources' price minus the new nodes' price. The in-flight
    NodeClaim's price is what its provisioning move spent (its instance's price, or before launch the cheapest
@@ -441,7 +442,6 @@ if a value doesn't parse. Unset or empty variables keep the default.
 
 | Option | Default | Environment variable | What it does |
 |---|---|---|---|
-| `JointTimeBudget` | `2s` | `PLANNER_JOINT_TIME_BUDGET` | How long the joint generator searches in each consolidation pass (a Go duration, e.g. `500ms`). |
 | `MaxJointSources` | `8` | `PLANNER_MAX_JOINT_SOURCES` | The most nodes a joint move deletes, its in-flight NodeClaim included (at least 2). |
 | `JointReadyAllowance` | `5s` | `PLANNER_JOINT_READY_ALLOWANCE` | How much later than an in-flight NodeClaim a joint move's new node may be ready (a Go duration). Both are estimated with the same expected launch time, so this is in effect how old an in-flight NodeClaim a joint move may cancel: older ones are left to launch, and their pending pods don't wait for a second launch. |
 | `ConsolidationTimeBudget` | `30s` | `PLANNER_CONSOLIDATION_TIME_BUDGET` | How long emptiness, joint, multi-node and single-node consolidation may generate in each consolidation pass, together, on the real clock (a Go duration; `0` means no bound). A method the budget stops keeps what it found and resumes where it stopped in the next pass. |

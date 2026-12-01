@@ -31,8 +31,6 @@ import (
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 )
 
-var SingleNodeConsolidationTimeoutDuration = 3 * time.Minute
-
 // SingleNodeConsolidation evaluates one node at a time for consolidation.
 type SingleNodeConsolidation struct {
 	consolidation
@@ -71,21 +69,11 @@ func (s *SingleNodeConsolidation) Generate(ctx context.Context, disruptionBudget
 	simCtx, cancel := simulationContext(ctx)
 	defer cancel()
 
-	// Set a timeout
-	timeout := s.clock.Now().Add(SingleNodeConsolidationTimeoutDuration)
 	constrainedByBudgets := false
 
 	unseenNodePools := sets.New(lo.Map(candidates, func(c *Candidate, _ int) string { return c.NodePool.Name })...)
 
 	for i, candidate := range candidates {
-		if s.clock.Now().After(timeout) {
-			ConsolidationTimeoutsTotal.Inc(map[string]string{ConsolidationTypeLabel: s.ConsolidationType()})
-			log.FromContext(ctx).V(1).Info("abandoning single-node consolidation due to timeout", "candidates_evaluated", i)
-
-			s.PreviouslyUnseenNodePools = unseenNodePools
-
-			return nil, nil
-		}
 		// The pass's generation budget ran out: the next pass starts at this candidate.
 		if outOfTime(ctx) {
 			stop(ctx, s)

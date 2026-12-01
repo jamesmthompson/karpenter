@@ -222,7 +222,6 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 	stopped := func(min, max int) (*Move, map[string]ScoreResult, error) {
 		m.timedOut = true
 		stop(ctx, m)
-		ConsolidationTimeoutsTotal.Inc(map[string]string{ConsolidationTypeLabel: m.ConsolidationType()})
 		m.resume = &searchResume{ids: ids, min: min, max: max, savedMid: savedMid}
 		if lastSavedMove == nil {
 			log.FromContext(ctx).V(1).Info("failed to find a multi-node consolidation before the generation budget ran out", "last_batch_size", (min+max)/2)
