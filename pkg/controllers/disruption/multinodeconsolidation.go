@@ -31,21 +31,11 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
-	"sigs.k8s.io/karpenter/pkg/controllers/state"
 )
-
-// unchangedFor is how long multi-node consolidation skips a search whose candidates haven't changed since it last found
-// nothing. Like ConsolidationState, it searches again at least this often, for changes it can't see (instance type
-// availability, room on nodes that aren't candidates).
-const unchangedFor = 5 * time.Minute
 
 type MultiNodeConsolidation struct {
 	consolidation
 	delay time.Duration
-	// lastEmpty is what the last search that found nothing searched, or nil. A search the pass's generation budget
-	// stopped found nothing only for lack of time, so it isn't recorded (timedOut).
-	lastEmpty *emptySearch
-	timedOut  bool
 	// resume is where the last search the budget stopped was, or nil: the next search over the same candidates
 	// continues from there.
 	resume *searchResume
@@ -59,44 +49,8 @@ type searchResume struct {
 	savedMid int
 }
 
-// emptySearch is a search that found nothing: its candidates' provider IDs, sorted, the keys a change to them records, the cluster
-// state version and epoch read before it, and when it ran.
-type emptySearch struct {
-	ids   []string
-	keys  []state.Key
-	at    uint64
-	epoch uint64
-	when  time.Time
-}
-
 func NewMultiNodeConsolidation(c consolidation, opts ...option.Function[MethodOptions]) *MultiNodeConsolidation {
 	return &MultiNodeConsolidation{consolidation: c, delay: moveDelay(opts...)}
-}
-
-// unchanged reports whether candidates are the ones the last search that found nothing searched, and none of them, its
-// queue membership or its NodePool changed since.
-func (m *MultiNodeConsolidation) unchanged(candidates []*Candidate) bool {
-	e := m.lastEmpty
-	if e == nil || e.epoch != m.cluster.Epoch() || m.clock.Since(e.when) >= unchangedFor {
-		return false
-	}
-	// The order of the candidates comes from what they are, so the same candidates, unchanged, sort the same.
-	ids := lo.Map(candidates, func(c *Candidate, _ int) string { return NodeKey(c.StateNode) })
-	slices.Sort(ids)
-	if !slices.Equal(ids, e.ids) {
-		return false
-	}
-	_, changed := m.cluster.ChangedSince(e.at, e.keys...)
-	return !changed
-}
-
-func (m *MultiNodeConsolidation) searchKeys(candidates []*Candidate) []state.Key {
-	var keys []state.Key
-	for _, c := range candidates {
-		id := NodeKey(c.StateNode)
-		keys = append(keys, state.NodeKey(id), state.QueueKey(id), state.NodePoolSpecKey(c.NodePool.Name))
-	}
-	return keys
 }
 
 // newMove builds a multi-node consolidation move. It is rechecked for its sources, budget, limits, destinations, pods
@@ -149,17 +103,6 @@ func (m *MultiNodeConsolidation) Generate(ctx context.Context, disruptionBudgetM
 	// This could be further configurable in the future.
 	maxParallel := lo.Clamp(len(disruptableCandidates), 0, maxMultiNodeSources)
 
-	// The search is skipped when its candidates haven't changed since it last found nothing.
-	if m.unchanged(disruptableCandidates) {
-		count("multinode-skipped-unchanged")
-		return nil, nil
-	}
-	ids := lo.Map(disruptableCandidates, func(c *Candidate, _ int) string { return NodeKey(c.StateNode) })
-	slices.Sort(ids)
-	search := &emptySearch{ids: ids,
-		keys: m.searchKeys(disruptableCandidates), at: m.cluster.Version(), epoch: m.cluster.Epoch(), when: m.clock.Now()}
-	m.lastEmpty = nil
-
 	totals, err := m.totals(ctx)
 	if err != nil {
 		return nil, err
@@ -175,9 +118,6 @@ func (m *MultiNodeConsolidation) Generate(ctx context.Context, disruptionBudgetM
 		// the next time we try to disrupt.
 		if !constrainedByBudgets {
 			m.markConsolidated()
-		}
-		if !m.timedOut {
-			m.lastEmpty = search
 		}
 		return nil, nil
 	}
@@ -200,7 +140,6 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 		return nil, nil, nil
 	}
 	search := m.startSearch(ctx, candidates, max)
-	m.timedOut = false
 	simCtx, cancel := simulationContext(ctx)
 	defer cancel()
 	for search.min <= search.max {
@@ -298,7 +237,6 @@ func (s *prefixSearch) record(mid int, cmd *Move, perPool map[string]ScoreResult
 // stopSearch records where the pass's generation budget stopped the search, and returns the largest move found so
 // far.
 func (m *MultiNodeConsolidation) stopSearch(ctx context.Context, search *prefixSearch) (*Move, map[string]ScoreResult, error) {
-	m.timedOut = true
 	stop(ctx, m)
 	m.resume = &searchResume{ids: search.ids, min: search.min, max: search.max, savedMid: search.savedMid}
 	if search.best == nil {

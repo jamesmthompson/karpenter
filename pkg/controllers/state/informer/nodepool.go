@@ -64,8 +64,6 @@ func (c *NodePoolController) Name() string {
 func (c *NodePoolController) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	ctx = injection.WithControllerName(ctx, c.Name()) //nolint:ineffassign,staticcheck
 
-	// Multi-node consolidation searches again when a candidate's NodePool changed (MultiNodeConsolidation.unchanged).
-	c.cluster.Changed(state.NodePoolSpecKey(req.Name))
 	np := &v1.NodePool{}
 	if err := c.kubeClient.Get(ctx, req.NamespacedName, np); err != nil {
 		if errors.IsNotFound(err) {

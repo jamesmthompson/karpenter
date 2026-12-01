@@ -248,9 +248,9 @@ cache may only save work; it never changes an answer.
   their instance types, NodePool totals, pending pods, in-flight NodeClaims. The clock is read when a check reads it.
 - **One stored value is read: each NodePool's budget count.** Recounting a NodePool's nodes under cluster state's read
   lock on every budget read cost too much at 5,000 nodes (see the comment in `Checks.Budget`). Cluster state instead
-  keeps each NodePool's count and recounts the nodes every change touches, under its lock (`state/budgets.go`). The
-  budget check reads that count with the NodePool and the clock as they are. A spec in `state/keys_test.go` makes each
-  kind of cluster state change in turn and compares the kept counts with a recount after each; shadow mode recounts on
+  keeps each NodePool's count and recounts the nodes every change to a node's budget facts touches, under its lock
+  (`state/budgets.go`). The budget check reads that count with the NodePool and the clock as they are. Specs in
+  `state/budgets_test.go` make each kind of cluster state change in turn and compares the kept counts with a recount after each; shadow mode recounts on
   every budget read.
 - **Parallel moves are kept apart by the executor, not by the checks.** The destinations check claims the existing
   nodes it placed pods on (`Executor.claim`), and admission (`Executor.admit`) keeps moves that share a node or pod, or
@@ -264,12 +264,10 @@ cache may only save work; it never changes an answer.
   it, and each filters it. Consolidation methods compute totals only for the Balanced NodePools, the only ones their
   Balanced score reads; a joint move only for the NodePools it deletes from. Planning decides which moves exist, never
   whether one is safe: each move's checks run against the cluster as it is before its steps. Across passes,
-  generation keeps only where a stopped method resumes and the multi-node skip below; neither reaches a check.
-- **One generation shortcut reads a change log.** Multi-node consolidation skips a search whose candidates (each node
-  with its pods, its queue membership and its NodePool) haven't changed since it last found nothing, for at most 5
-  minutes (`MultiNodeConsolidation.unchanged`). Cluster state records, for each node, NodePool and queue key, the
-  version at which it last changed (`state/keys.go`). This can only miss a move until the next search, never change
-  what a check decides.
+  generation keeps only where a stopped method resumes, and, as upstream, the cluster-wide consolidated state
+  (`Cluster.ConsolidationState`, reset by `MarkUnconsolidated` on any change that may allow consolidation and after
+  5 minutes): single-node and multi-node consolidation skip generating while nothing changed since they last found
+  nothing. Neither reaches a check.
 
 **Shadow mode** (built only with `-tags test_instrument`, instrument.go; with the tag the disruption and planner suites turn it on and fail a spec that recorded a mismatch). Every check that fails is run again with a fresh reader, writing nothing, and a fresh pass is a mismatch. A destinations failure that comes from the claim
 (another move holds the nodes) is not compared. Every budget read also recounts every NodePool's nodes and compares the
@@ -277,7 +275,7 @@ kept counts, which covers the passing direction for the one stored value. The de
 one that applies random changes to a destination and to pending pods between a move's checks.
 
 **Counters** (`disruption.Counters`, built only with `-tags test_instrument` or `test_performance`, for the benchmark and tests): `check-runs/<check>` (a check ran; for
-destinations, a simulation ran), `claim-reruns`, `multinode-skipped-unchanged`, `generation-skipped/<consolidation type>`, `generation-budget-hit`,
+destinations, a simulation ran), `claim-reruns`, `generation-skipped/<consolidation type>`, `generation-budget-hit`,
 `generation-stopped-in/<consolidation type>`, `generation-not-reached/<consolidation type>`.
 
 ## Planning writes nothing

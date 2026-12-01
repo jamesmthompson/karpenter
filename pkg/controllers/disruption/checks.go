@@ -142,7 +142,7 @@ func (ch Checks) Sources(filter CandidateFilter) Check {
 // The counts it reads are the ones cluster state keeps for each NodePool (state.Cluster.BudgetCount), not a recount:
 // recounting under cluster state's read lock at every read made a 5,000-node pass 70-97% slower. They are right only
 // if every change to cluster state recounts the nodes it touched; the spec "matches a recount after every kind of
-// cluster state change" in state/keys_test.go checks that, and shadow mode recounts at every read.
+// cluster state change" in state/budgets_test.go checks that, and shadow mode recounts at every read.
 func (ch Checks) Budget() Check {
 	c := ch.check(CheckBudget, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
 		budgets, err := s.Budgets(ctx, m.Reason())

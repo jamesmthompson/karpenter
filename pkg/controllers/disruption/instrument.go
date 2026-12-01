@@ -32,7 +32,7 @@ import (
 // Counters: how often each check ran, and what generation did. They are process-wide.
 //
 //   - check-runs/<check>: a check ran.
-//   - claim-reruns, multinode-skipped-unchanged, generation-*: see the README's "Counters".
+//   - claim-reruns, generation-*: see the README's "Counters".
 var counters sync.Map // string -> *atomic.Int64
 
 func count(name string) {

@@ -567,7 +567,6 @@ func (q *Queue) Start(ctx context.Context, m *Move, round *Round) error {
 	for _, c := range waiting {
 		q.ProviderIDToMove[c.ProviderID()] = m
 	}
-	q.cluster.Changed(queueKeys(m)...)
 	// IMPORTANT
 	// We are adding the first nodeclaim in the list of sources into the reconciliation queue
 	// This invariant SHOULD NOT be relied on anywhere else besides within this file.
@@ -651,12 +650,6 @@ func (q *Queue) completeMove(m *Move) {
 	for _, c := range sources {
 		delete(q.ProviderIDToMove, c.ProviderID())
 	}
-	q.cluster.Changed(queueKeys(m)...)
-}
-
-// queueKeys are the keys a move entering or leaving the queue changes: its waiting sources' membership (HasAny).
-func queueKeys(m *Move) []state.Key {
-	return lo.Map(m.waiting(), func(c *Candidate, _ int) state.Key { return state.QueueKey(c.ProviderID()) })
 }
 
 func (q *Queue) IsEmpty() bool {

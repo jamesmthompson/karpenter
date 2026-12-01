@@ -116,8 +116,8 @@ func (b *BudgetCount) add(f BudgetFacts, sign int) {
 	}
 }
 
-// budgetCounts keeps each NodePool's BudgetCount current: every change that records a node's key recounts that node
-// (Cluster.changed). Writers hold the cluster's lock and mu; readers take only mu, so reading a NodePool's count waits
+// budgetCounts keeps each NodePool's BudgetCount current: every change that can alter a node's BudgetFacts recounts
+// that node (Cluster.recount). Writers hold the cluster's lock and mu; readers take only mu, so reading a NodePool's count waits
 // for no other reader of cluster state and copies nothing.
 type budgetCounts struct {
 	mu     sync.Mutex
@@ -141,11 +141,12 @@ func (b *budgetCounts) reset() {
 	b.byPool, b.byNode = map[string]BudgetCount{}, map[string]nodeBudget{}
 }
 
-// recountBudgets recounts the nodes keys name. c.mu must be held for writing.
-func (c *Cluster) recountBudgets(keys []Key) {
+// recount recounts the budget counts of the nodes with providerIDs ("" names none), after a change that can alter
+// their BudgetFacts. c.mu must be held for writing.
+func (c *Cluster) recount(providerIDs ...string) {
 	var b *budgetCounts
-	for _, k := range keys {
-		if k.Kind != KindNode {
+	for _, id := range providerIDs {
+		if id == "" {
 			continue
 		}
 		if b == nil {
@@ -154,19 +155,19 @@ func (c *Cluster) recountBudgets(keys []Key) {
 			defer b.mu.Unlock()
 		}
 		var now nodeBudget
-		if n, ok := c.nodes[k.Name]; ok {
+		if n, ok := c.nodes[id]; ok {
 			now = nodeBudget{pool: n.Labels()[v1.NodePoolLabelKey], facts: n.BudgetFacts()}
 		}
-		then := b.byNode[k.Name]
+		then := b.byNode[id]
 		if now == then {
 			continue
 		}
 		b.move(then, -1)
 		b.move(now, 1)
 		if now.facts.Counts {
-			b.byNode[k.Name] = now
+			b.byNode[id] = now
 		} else {
-			delete(b.byNode, k.Name)
+			delete(b.byNode, id)
 		}
 	}
 }
