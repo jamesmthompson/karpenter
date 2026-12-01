@@ -61,6 +61,9 @@ type Options struct {
 	JointTimeBudget time.Duration
 	// MaxJointSources is the largest number of nodes a joint move deletes, its in-flight NodeClaim included.
 	MaxJointSources int
+	// JointReadyAllowance is how much later than an in-flight NodeClaim a joint move's new node may be ready: in
+	// effect, how old an in-flight NodeClaim a joint move may cancel (the ready-no-later check).
+	JointReadyAllowance time.Duration
 	// ConsolidationTimeBudget bounds how long consolidation generation (emptiness, joint, multi-node and single-node
 	// consolidation) takes in each consolidation pass, on the real clock. 0 means no bound.
 	ConsolidationTimeBudget time.Duration
@@ -70,6 +73,7 @@ func DefaultOptions() Options {
 	return Options{
 		JointTimeBudget:         2 * time.Second,
 		MaxJointSources:         8,
+		JointReadyAllowance:     disruption.DefaultJointReadyAllowance,
 		ConsolidationTimeBudget: disruption.DefaultGenerationBudget,
 	}
 }
@@ -79,6 +83,7 @@ const (
 	EnvJointTimeBudget     = "PLANNER_JOINT_TIME_BUDGET"
 	EnvMaxJointSources     = "PLANNER_MAX_JOINT_SOURCES"
 	EnvConsolidationBudget = "PLANNER_CONSOLIDATION_TIME_BUDGET"
+	EnvJointReadyAllowance = "PLANNER_JOINT_READY_ALLOWANCE"
 )
 
 // OptionsFromEnv returns base with any option set in the environment replaced. Unset or empty variables keep base's
@@ -111,6 +116,14 @@ func optionsFrom(base Options, lookup func(string) (string, bool)) (Options, err
 			o.ConsolidationTimeBudget = d
 		}
 	}
+	if v, ok := get(EnvJointReadyAllowance); ok {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 0 {
+			errs = append(errs, fmt.Errorf("%s=%q: not a non-negative duration", EnvJointReadyAllowance, v))
+		} else {
+			o.JointReadyAllowance = d
+		}
+	}
 	if v, ok := get(EnvMaxJointSources); ok {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 2 {
@@ -130,6 +143,7 @@ func (o Options) LogValues() []any {
 	return []any{
 		"joint-time-budget", o.JointTimeBudget.String(),
 		"max-joint-sources", o.MaxJointSources,
+		"joint-ready-allowance", o.JointReadyAllowance.String(),
 		"consolidation-time-budget", o.ConsolidationTimeBudget.String(),
 	}
 }
@@ -184,7 +198,7 @@ func (p *Planner) Install(ctx context.Context, methods ...disruption.Method) []o
 	p.provisioner.SetPlanner(p.provisioning)
 	if len(methods) == 0 {
 		methods = disruption.NewMethods(ctx, p.clock, p.cluster, p.kubeClient, p.provisioner, p.cloudProvider, p.recorder, p.queue, p.clusterCost,
-			disruption.WithJointSearch(p.opts.JointTimeBudget, p.opts.MaxJointSources))
+			disruption.WithJointSearch(p.opts.JointTimeBudget, p.opts.MaxJointSources), disruption.WithJointReadyAllowance(p.opts.JointReadyAllowance))
 	}
 	return []option.Function[disruption.ControllerOptions]{disruption.WithExecutor(p.executor), disruption.WithMethods(methods...),
 		disruption.WithGenerationBudget(p.opts.ConsolidationTimeBudget, clock.RealClock{})}

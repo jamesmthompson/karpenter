@@ -221,6 +221,44 @@ var _ = Describe("Churn", func() {
 		Expect(lo.Map(ExpectNodeClaims(ctx, env.Client), func(nc *v1.NodeClaim, _ int) string { return nc.Name })).To(ConsistOf(cmd.Launches()[0].Name))
 	})
 
+	It("doesn't cancel an in-flight N created longer ago than the ready-no-later allowance, and still cancels a fresh one", func() {
+		planProvisioning()
+		ncN, _ := lo.Find(ExpectNodeClaims(ctx, env.Client), func(nc *v1.NodeClaim) bool { return nc.Name != ncA.Name })
+		ncN, _ = ExpectNodeClaimDeployedAndStateUpdated(ctx, env.Client, cluster, cloudProvider, ncN)
+
+		// N is older than the allowance: a node launched now would be ready after N, so P would wait longer.
+		env.Clock.Step(disruption.DefaultJointReadyAllowance + time.Second)
+		runDisruption()
+		Expect(lo.Filter(queue.GetMoves(), func(m *disruption.Move, _ int) bool { return m.Kind() == disruption.JointMove })).To(BeEmpty())
+		ExpectExists(ctx, env.Client, ncN)
+
+		// Within the allowance, N is still cancelled.
+		env.Clock.SetTime(ncN.CreationTimestamp.Add(disruption.DefaultJointReadyAllowance - time.Second))
+		runDisruption()
+		joint := lo.Filter(queue.GetMoves(), func(m *disruption.Move, _ int) bool { return m.Kind() == disruption.JointMove })
+		Expect(joint).To(HaveLen(1))
+		Expect(lo.Map(joint[0].Sources(), func(c *disruption.Candidate, _ int) string { return c.NodeClaim.Name })).To(ContainElement(ncN.Name))
+	})
+
+	It("stops a joint move at step 1 if N ages past the ready-no-later allowance after the move was generated", func() {
+		planProvisioning()
+		ncN, _ := lo.Find(ExpectNodeClaims(ctx, env.Client), func(nc *v1.NodeClaim) bool { return nc.Name != ncA.Name })
+		ExpectNodeClaimDeployedAndStateUpdated(ctx, env.Client, cluster, cloudProvider, ncN)
+		joint, ok := lo.Find(disruption.NewMethods(ctx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost),
+			func(m disruption.Method) bool { _, ok := m.(*disruption.Joint); return ok })
+		Expect(ok).To(BeTrue())
+		candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, joint.ShouldDisrupt, joint.Class(), queue)
+		Expect(err).ToNot(HaveOccurred())
+		moves, err := joint.Generate(ctx, map[string]int{nodePool.Name: 10}, candidates...)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(moves).ToNot(BeEmpty())
+		Expect(lo.ContainsBy(moves[0].Predicate, func(c disruption.Check) bool { return c.Name == disruption.CheckReadyNoLater })).To(BeTrue())
+
+		env.Clock.Step(disruption.DefaultJointReadyAllowance + time.Second)
+		err = moves[0].Check(ctx, nil, disruption.StepTaint)
+		Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckReadyNoLater), "%v", err)
+	})
+
 	It("leaves N alone once a pod binds to it, and the case becomes ordinary consolidation", func() {
 		planProvisioning()
 		ncN, _ := lo.Find(ExpectNodeClaims(ctx, env.Client), func(nc *v1.NodeClaim) bool { return nc.Name != ncA.Name })

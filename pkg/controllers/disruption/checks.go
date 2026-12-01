@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
@@ -57,6 +58,7 @@ const (
 	CheckBalanced     = "balanced"
 	CheckBackoff      = "backoff"
 	CheckRebootable   = "rebootable"
+	CheckReadyNoLater = "ready-no-later"
 	CheckNone         = "not-rechecked"
 )
 
@@ -587,6 +589,42 @@ func (ch Checks) Backoff() Check {
 		for _, p := range poolShares(m.Sources()) {
 			if driftBackoffEnabled(ctx, ch.backoff()) && ch.backoff().IsBackedOff(p.nodePool) {
 				return fail("NodePool %s is backed off from drift", p.nodePool.Name)
+			}
+		}
+		return nil
+	})
+}
+
+// ExpectedLaunchTime is how long a new node is expected to take from creation to ready. The ready-no-later check uses
+// the same figure for an in-flight NodeClaim and for the node a joint move would launch in its place, so it cancels
+// out; it is named so that the comparison reads as the readiness estimate it is.
+const ExpectedLaunchTime = 60 * time.Second
+
+// readyNoLater reports whether a node launched at now would be ready no later than an in-flight NodeClaim created at
+// created, within allowance: now + ExpectedLaunchTime <= created + ExpectedLaunchTime + allowance, that is, the
+// NodeClaim is at most allowance old.
+func readyNoLater(created, now time.Time, allowance time.Duration) bool {
+	return !now.Add(ExpectedLaunchTime).After(created.Add(ExpectedLaunchTime).Add(allowance))
+}
+
+// ReadyNoLater, before steps 1 and 2: each in-flight NodeClaim the move cancels would not be ready before the node the
+// move launches in its place, within allowance. The pending pods waiting on the NodeClaim then wait no longer for the
+// joint move's node than they would have for the NodeClaim. Its readiness is estimated as its creation time plus
+// ExpectedLaunchTime, the new node's as now plus the same, so in effect a NodeClaim created more than allowance ago is
+// not cancelled. It reads the clock, so its pass is never stored.
+func (ch Checks) ReadyNoLater(allowance time.Duration) Check {
+	return ch.check(CheckReadyNoLater, beforeSteps1And2, func(_ context.Context, s *Snapshot, m *Move, _ Step) error {
+		now := ch.clock.Now()
+		if s != nil {
+			now = s.now()
+		}
+		for _, src := range m.Sources() {
+			if !src.InFlight() || src.NodeClaim == nil {
+				continue
+			}
+			if created := src.NodeClaim.CreationTimestamp.Time; !readyNoLater(created, now, allowance) {
+				return fail("NodeClaim %s was created %s ago: a node launched now would be ready after it, beyond the %s allowed",
+					src.NodeClaim.Name, now.Sub(created).Round(time.Second), allowance)
 			}
 		}
 		return nil

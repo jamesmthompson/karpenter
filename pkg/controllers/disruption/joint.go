@@ -52,11 +52,15 @@ type Joint struct {
 	// resumeAt is the in-flight NodeClaim the pass's generation budget stopped the search at, or "".
 	resumeAt   string
 	maxSources int
+	// readyAllowance is how much later than an in-flight NodeClaim the joint move's new node may be ready
+	// (ReadyNoLater).
+	readyAllowance time.Duration
 }
 
 func NewJoint(c consolidation, opts ...option.Function[MethodOptions]) *Joint {
 	o := option.Resolve(opts...)
-	return &Joint{consolidation: c, timeBudget: lo.FromPtrOr(o.jointTimeBudget, 2*time.Second), maxSources: lo.FromPtrOr(o.maxJointSources, 8)}
+	return &Joint{consolidation: c, timeBudget: lo.FromPtrOr(o.jointTimeBudget, 2*time.Second), maxSources: lo.FromPtrOr(o.maxJointSources, 8),
+		readyAllowance: lo.FromPtrOr(o.jointReadyAllowance, DefaultJointReadyAllowance)}
 }
 
 // ShouldDisrupt accepts the nodes consolidation accepts: underutilized, consolidatable, in a NodePool that allows it.
@@ -78,8 +82,8 @@ func (j *Joint) Delay() time.Duration { return 0 }
 // newMove builds a joint move. It is rechecked for its sources (the in-flight NodeClaim is still in flight with no pods
 // bound), budget, limits, pending pods (still pending), destinations, pods and Balanced score, in every NodePool.
 func (j *Joint) newMove(sources []*Candidate, launches []*Replacement, results pscheduling.Results) *Move {
-	return NewMove(j, []Check{j.Sources(j.recheckFilter), j.Budget(), j.Limits(), j.Pending(), j.Destinations(), j.Pods(), j.Balanced(true)},
-		sources, launches, results)
+	return NewMove(j, []Check{j.Sources(j.recheckFilter), j.Budget(), j.Limits(), j.Pending(), j.ReadyNoLater(j.readyAllowance),
+		j.Destinations(), j.Pods(), j.Balanced(true)}, sources, launches, results)
 }
 
 // Generate tries, for each in-flight NodeClaim, the candidates one at a time and then the first 2, 4, 8, ... together,
@@ -94,6 +98,11 @@ func (j *Joint) Generate(ctx context.Context, budgets map[string]int, candidates
 	if err != nil {
 		return nil, err
 	}
+	// An in-flight NodeClaim the ready-no-later check would refuse to cancel is not searched.
+	now := j.clock.Now()
+	inFlight = lo.Filter(inFlight, func(c *Candidate, _ int) bool {
+		return readyNoLater(c.NodeClaim.CreationTimestamp.Time, now, j.readyAllowance)
+	})
 	if len(inFlight) == 0 || len(candidates) == 0 {
 		return nil, nil
 	}
