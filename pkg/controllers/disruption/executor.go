@@ -103,12 +103,6 @@ func (o Outcome) String() string {
 func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...Outcome) Outcome {
 	round := newRound(e.checks, e.executingNodes)
 	round.claim = e.claim
-	// The moves' checks before steps 1 and 2 are done when the round ends; their destinations need no more pushing.
-	defer func() {
-		for _, m := range moves {
-			sharedView(e.checks.cluster).unwatch(m)
-		}
-	}()
 	if lo.SomeBy(moves, scored) {
 		if totals, err := round.Snapshot(ctx).Totals(ctx); err == nil {
 			score(moves, totals)

@@ -18,7 +18,6 @@ package disruption
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -26,7 +25,6 @@ import (
 
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
@@ -36,13 +34,11 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
-	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/state/cost"
 	"sigs.k8s.io/karpenter/pkg/state/nodepoolbackoff"
-	"sigs.k8s.io/karpenter/pkg/utils/pdb"
 	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
@@ -63,20 +59,13 @@ const (
 )
 
 // Check is one named part of a move's predicate. It rechecks one thing the move depends on, before the steps it lists,
-// reading the snapshot it is given. Run returns a failure made with fail or failed when the move should stop; any
-// other error is an error checking.
-//
-// Keys says what a passing Run read: the keys and whole kinds of keys of cluster state, and whether it depends on the
-// clock. Move.Check re-validates them at the end of the step. A check that stores keeps its pass, and Move.Check
-// reuses it at a later step while none of those keys changed (or a changed key's fingerprint is the same) and the
-// clock is the same. A check without Keys reads nothing in cluster state (backoff) or must always read afresh
-// (rebootable), and always runs.
+// against the cluster as the snapshot it is given reads it now. Run returns a failure made with fail or failed when the
+// move should stop; any other error is an error checking. Every check runs in full before each of its steps, except
+// destinations, which keeps its simulation's pass while the conditions it returned still hold (destinationsPass).
 type Check struct {
 	Name  string
 	Steps []Step
 	Run   func(ctx context.Context, s *Snapshot, m *Move, step Step) error
-	Keys  func(ctx context.Context, s *Snapshot, m *Move) read
-	store bool
 	// from is how a check reads the shared view when it runs outside an execution round (step 3, tests).
 	from *Checks
 }
@@ -146,8 +135,6 @@ func (ch Checks) Sources(filter CandidateFilter) Check {
 		}
 		return nil
 	})
-	c.Keys = func(_ context.Context, s *Snapshot, m *Move) read { return sourceKeys(s, m) }
-	c.store = true
 	return c
 }
 
@@ -165,14 +152,6 @@ func (ch Checks) Budget() Check {
 		}
 		return nil
 	})
-	c.Keys = func(_ context.Context, _ *Snapshot, m *Move) read {
-		r := read{clock: true, keys: []state.Key{state.NodeSetKey}}
-		for pool := range budgetNeed(m.Sources()) {
-			r.keys = append(r.keys, state.PoolKey(pool), state.NodePoolSpecKey(pool))
-		}
-		return r
-	}
-	c.store = true
 	return c
 }
 
@@ -220,13 +199,6 @@ func (ch Checks) Limits() Check {
 		}
 		return nil
 	})
-	c.Keys = func(_ context.Context, _ *Snapshot, m *Move) read {
-		var r read
-		for _, l := range m.Launches() {
-			r.keys = append(r.keys, state.PoolKey(l.NodePoolName), state.NodePoolSpecKey(l.NodePoolName))
-		}
-		return r
-	}
 	return c
 }
 
@@ -251,247 +223,7 @@ func (ch Checks) Pending() Check {
 		}
 		return nil
 	})
-	c.Keys = func(_ context.Context, _ *Snapshot, m *Move) read {
-		r := read{clock: true}
-		for _, a := range m.Of(BindPod) {
-			if a.Pending {
-				r.keys = append(r.keys, state.PendingPodKey(client.ObjectKeyFromObject(a.Pod)))
-			}
-		}
-		return r
-	}
 	return c
-}
-
-// Destinations: the move's pods still have somewhere to go. It runs the scheduling simulation every method plans
-// with, against the view's nodes, pending pods and PDBs, for the move's current sources: their pods compete for
-// capacity with pending pods and with pods on other deleting nodes, and topology spread, affinity, PDBs and DRA are
-// handled as everywhere else. But it judges only the move's own pods (the sources' pods and the pending pods it
-// binds). They must all be placed, on initialized nodes or on no more new nodes than the move launches. New nodes that
-// hold only other pods are another move's business, so an unrelated pending pod that needs its own node doesn't stop
-// the move. As today's validation, it also fails if the pods now fit with no new node, and a single replacement's
-// instance types must still fit.
-//
-// The simulation reads the whole cluster, but its result for the move's pods depends on less (destinationReads): the
-// existing nodes it placed them on, the sources, the pods' PDBs and, for pods with topology spread or pod (anti-)
-// affinity, their namespaces, the pending pods the move binds, and the launches' NodePools and instance types. A pass
-// is reused while none of those changed and no pending pod that could compete for the same nodes appeared or
-// changed (view.pushPendingChanges). Whether the pods now fit with no new node is re-judged only when the simulation
-// re-runs.
-//
-// Before step 1, the existing nodes it placed the move's pods on are claimed into the move's footprint. The claim
-// refuses nodes another executing move uses, which stops the move, and nodes another move claimed since the
-// simulation began, which re-runs the check once (Executor.claim). Destinations checks run in parallel; only the
-// claim is serialized.
-func (ch Checks) Destinations() Check {
-	c := ch.check(CheckDestinations, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, step Step) error {
-		for attempt := 0; ; attempt++ {
-			at := ch.cluster.Version()
-			used, err := ch.destinations(ctx, s, m)
-			if err != nil || step != StepTaint || s.dry {
-				return err
-			}
-			err = s.claim(m, used, at)
-			var since *claimedSinceError
-			if !errors.As(err, &since) {
-				return err
-			}
-			if attempt > 0 {
-				return fail("another move claimed nodes the move's pods were placed on while it was checked: %v", since.nodes)
-			}
-			count("claim-reruns")
-		}
-	})
-	c.Keys = func(_ context.Context, _ *Snapshot, m *Move) read { return m.destinationKeys() }
-	c.store = true
-	return c
-}
-
-// destinations runs the simulation for the move's pods, judges it, records what its result depends on, and returns
-// the existing nodes it placed them on.
-func (ch Checks) destinations(ctx context.Context, s *Snapshot, m *Move) (sets.Set[string], error) {
-	sources := make([]*Candidate, 0, len(m.Sources()))
-	for _, src := range m.Sources() {
-		cand, err := s.Source(ctx, src, m.Class())
-		if err != nil {
-			return nil, err
-		}
-		sources = append(sources, cand)
-	}
-	sourcePods := sets.New[types.UID]()
-	for _, c := range sources {
-		for _, p := range c.ReschedulablePods() {
-			sourcePods.Insert(p.UID)
-		}
-	}
-	moving := sourcePods.Union(m.PendingPods())
-	if moving.Len() == 0 {
-		if !s.dry {
-			m.setDestinations(destinationReads(m, sources, nil, nil, nil), nil, nil)
-		}
-		return sets.New[string](), nil
-	}
-	pending, err := s.PendingPods(ctx)
-	if err != nil {
-		return nil, err
-	}
-	pdbs, err := s.PDBs(ctx)
-	if err != nil {
-		return nil, err
-	}
-	nodes, err := s.allNodes()
-	if err != nil {
-		return nil, err
-	}
-	results, err := simulateScheduling(ctx, ch.kubeClient, ch.provisioner, ch.clock, s.recorder, nodes, pending, pdbs,
-		[]pscheduling.Options{pscheduling.IsConsolidationSimulation}, SimulationOptions{}, sources...)
-	if err != nil {
-		return nil, failed(err)
-	}
-	planned := lo.Map(m.Launches(), func(r *Replacement, _ int) *pscheduling.NodeClaim { return r.NodeClaim })
-	used, err := judgeDestinations(results, moving, planned)
-	if err != nil {
-		return nil, failed(err)
-	}
-	if s.dry {
-		return used, nil
-	}
-	binds := lo.Filter(pending, func(p *corev1.Pod, _ int) bool { return m.PendingPods().Has(p.UID) })
-	needs := map[string]corev1.ResourceList{}
-	for _, en := range results.ExistingNodes {
-		if id := NodeKey(en.StateNode); used.Has(id) {
-			pods := lo.Filter(en.Pods, func(p *corev1.Pod, _ int) bool { return moving.Has(p.UID) })
-			need := resources.RequestsForPods(pods...)
-			need[corev1.ResourcePods] = *resource.NewQuantity(int64(len(pods)), resource.DecimalSI)
-			needs[id] = need
-		}
-	}
-	m.setDestinations(destinationReads(m, sources, binds, *pdbs, used), used, needs)
-	placed := sets.New[types.UID]()
-	for _, pods := range append(lo.Map(results.ExistingNodes, func(en *pscheduling.ExistingNode, _ int) []*corev1.Pod { return en.Pods }),
-		lo.Map(results.NewNodeClaims, func(nc *pscheduling.NodeClaim, _ int) []*corev1.Pod { return nc.Pods })...) {
-		for _, p := range pods {
-			if sourcePods.Has(p.UID) {
-				placed.Insert(p.UID)
-			}
-		}
-	}
-	m.markPlaced(placed)
-	return used, nil
-}
-
-// destinationReads is what a destinations result for the move's pods depends on: a node holding them (its sources and
-// the existing nodes it placed them on), the pods themselves (the pending pods it binds), their PDBs, the namespaces of
-// those with topology spread or pod (anti-)affinity, whose counts other pods there change, and the launches' NodePools
-// and instance types and prices. A result for pods that use ResourceClaims is not reused: ResourceSlices record no
-// keys.
-func destinationReads(m *Move, sources []*Candidate, binds []*corev1.Pod, pdbs pdb.Limits, used sets.Set[string]) read {
-	r := read{clock: true}
-	pods := append(lo.FlatMap(sources, func(c *Candidate, _ int) []*corev1.Pod { return c.ReschedulablePods() }), binds...)
-	for _, src := range m.Sources() {
-		id := NodeKey(src.StateNode)
-		r.keys = append(r.keys, state.NodeKey(id), state.QueueKey(id))
-	}
-	for _, d := range sets.List(used) {
-		r.keys = append(r.keys, state.NodeKey(d))
-	}
-	for _, p := range binds {
-		r.keys = append(r.keys, state.PendingPodKey(client.ObjectKeyFromObject(p)))
-	}
-	r.keys = append(r.keys, pdbKeys(pdbs, pods)...)
-	for _, ns := range lo.Uniq(lo.FilterMap(pods, func(p *corev1.Pod, _ int) (string, bool) { return p.Namespace, hasTopology(p) })) {
-		r.keys = append(r.keys, state.NamespaceKey(ns))
-	}
-	for _, pool := range lo.Uniq(lo.Map(m.Launches(), func(l *Replacement, _ int) string { return l.NodePoolName })) {
-		r.keys = append(r.keys, state.NodePoolSpecKey(pool))
-	}
-	if len(m.Launches()) > 0 {
-		r.keys = append(r.keys, state.InstanceTypesKey, state.PricingKey)
-	}
-	r.noStore = lo.SomeBy(pods, func(p *corev1.Pod) bool { return len(p.Spec.ResourceClaims) > 0 })
-	return r
-}
-
-// hasTopology reports whether where a pod may go depends on other pods: topology spread or pod (anti-)affinity.
-func hasTopology(p *corev1.Pod) bool {
-	a := p.Spec.Affinity
-	return len(p.Spec.TopologySpreadConstraints) > 0 || (a != nil && (a.PodAffinity != nil || a.PodAntiAffinity != nil))
-}
-
-// competes reports whether a pending pod could be placed on a node ahead of a move's pods. The test is conservative: it
-// looks at taints and tolerations, the node selector and required node affinity, never capacity, so an unclear case
-// competes.
-func competes(p *corev1.Pod, n *state.StateNode) bool {
-	if n == nil {
-		return false
-	}
-	if scheduling.Taints(n.Taints()).ToleratesPod(p) != nil {
-		return false
-	}
-	if a := p.Spec.Affinity; a != nil && a.NodeAffinity != nil && a.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution != nil &&
-		len(a.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms) > 1 {
-		return true
-	}
-	return scheduling.NewLabelRequirements(n.Labels()).Compatible(scheduling.NewStrictPodRequirements(p), scheduling.AllowUndefinedWellKnownLabels) == nil
-}
-
-// claimedSinceError says another move claimed some of the nodes after the check that would claim them began.
-type claimedSinceError struct{ nodes []string }
-
-func (e *claimedSinceError) Error() string {
-	return fmt.Sprintf("nodes %v were claimed since the check began", e.nodes)
-}
-
-// sourceKeys are what the sources check read: for an existing source, what its candidate read (the node with its pods,
-// its queue membership, its NodePool, its pods' PDBs) and the clock; for an in-flight NodeClaim, the node, whether a
-// queued move launches it, and its NodePool.
-func sourceKeys(s *Snapshot, m *Move) read {
-	r := read{clock: true}
-	for _, src := range m.Sources() {
-		id := NodeKey(src.StateNode)
-		kind := lo.Ternary(src.InFlight(), "inflight", "candidate")
-		sub := s.readOf(viewKey{kind: kind, a: id, b: lo.Ternary(src.InFlight(), "", m.Class())})
-		r.keys = append(r.keys, sub.keys...)
-		r.kinds = append(r.kinds, sub.kinds...)
-		r.keys = append(r.keys, state.NodeKey(id), state.QueueKey(id))
-	}
-	return r
-}
-
-// judgeDestinations applies the destinations rules to a simulation and returns the existing nodes it placed the
-// move's pods on.
-func judgeDestinations(results pscheduling.Results, moving sets.Set[types.UID], planned []*pscheduling.NodeClaim) (sets.Set[string], error) {
-	for po, err := range results.PodErrors {
-		if moving.Has(po.UID) {
-			return nil, fmt.Errorf("pod %s no longer fits, %w", klog.KObj(po), err)
-		}
-	}
-	holdsMovePod := func(pods []*corev1.Pod) bool {
-		return lo.SomeBy(pods, func(po *corev1.Pod) bool { return moving.Has(po.UID) })
-	}
-	used := sets.New[string]()
-	for _, en := range results.ExistingNodes {
-		if holdsMovePod(en.Pods) {
-			used.Insert(NodeKey(en.StateNode))
-		}
-	}
-	got := lo.Filter(results.NewNodeClaims, func(nc *pscheduling.NodeClaim, _ int) bool { return holdsMovePod(nc.Pods) })
-	switch {
-	case len(got) > len(planned):
-		return nil, fmt.Errorf("the pods need %d new nodes, the move launches %d", len(got), len(planned))
-	case len(got) == 0 && len(planned) > 0:
-		// As today's validation: the pods now fit without a new node, so there is a cheaper move.
-		return nil, &optimalityError{err: fmt.Errorf("the pods fit on existing nodes, the move launches %d", len(planned))}
-	case len(got) == 1 && len(planned) == 1:
-		// As today's validation: the instance types the move launches must still be among those that fit.
-		names := sets.New(lo.Map(got[0].InstanceTypeOptions, func(it *cloudprovider.InstanceType, _ int) string { return it.Name })...)
-		if !lo.EveryBy(planned[0].InstanceTypeOptions, func(it *cloudprovider.InstanceType) bool { return names.Has(it.Name) }) {
-			return nil, fmt.Errorf("the move's instance types no longer fit its pods")
-		}
-	case len(got) > 0 && LaunchCost(got) > LaunchCost(planned)+1e-9:
-		return nil, fmt.Errorf("the pods need new nodes costing %.4f/h, the move launches %.4f/h", LaunchCost(got), LaunchCost(planned))
-	}
-	return used, nil
 }
 
 // Pods, before step 3: the sources are tainted, so the only pods that can have arrived since step 2 tolerate the
@@ -520,9 +252,6 @@ func (ch Checks) Pods() Check {
 		}
 		return nil
 	})
-	c.Keys = func(_ context.Context, _ *Snapshot, m *Move) read {
-		return read{keys: lo.Map(m.Sources(), func(c *Candidate, _ int) state.Key { return state.NodeKey(NodeKey(c.StateNode)) })}
-	}
 	return c
 }
 
@@ -530,7 +259,6 @@ func (ch Checks) Pods() Check {
 // it deletes from if allPools, otherwise in those with the Balanced consolidation policy.
 func (ch Checks) Balanced(allPools bool) Check {
 	c := ch.check(CheckBalanced, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
-		m.setBalancedAllPools(allPools)
 		approved, score, err := balancedScore(ctx, s, m, allPools, !s.dry)
 		if err != nil {
 			return err
@@ -540,16 +268,6 @@ func (ch Checks) Balanced(allPools bool) Check {
 		}
 		return nil
 	})
-	c.Keys = func(_ context.Context, _ *Snapshot, m *Move) read {
-		// The totals of a NodePool sum over its nodes' candidates, which also depend on PDBs and queue membership.
-		r := read{clock: true, keys: []state.Key{state.NodeSetKey},
-			kinds: []state.KeyKind{state.KindPDB, state.KindQueue, state.KindPricing, state.KindInstanceTypes}}
-		for pool := range poolShares(m.Sources()) {
-			r.keys = append(r.keys, state.PoolKey(pool), state.NodePoolSpecKey(pool))
-		}
-		return r
-	}
-	c.store = true
 	return c
 }
 
@@ -564,7 +282,7 @@ func balancedScore(ctx context.Context, s *Snapshot, m *Move, allPools, record b
 	if len(checked) == 0 {
 		return true, 0, nil
 	}
-	totals, err := s.Totals(ctx)
+	totals, err := s.TotalsFor(ctx, sets.KeySet(checked))
 	if err != nil {
 		return false, 0, err
 	}

@@ -164,16 +164,10 @@ type Move struct {
 	// placed are source pods the move didn't plan for that a destinations check before step 1 or 2 found a place for.
 	// Before step 3 they are evicted with the rest.
 	placed sets.Set[types.UID]
-	// results are the passes of the move's checks that store them, by check name (Move.Check).
-	results map[string]*checkResult
-	// destKeys is what the move's last destinations check read, and destNodes the existing nodes it placed pods on.
-	destKeys  read
-	destNodes sets.Set[string]
-	destNeeds map[string]corev1.ResourceList
-	// checkedScore is the lowest Balanced score the move's balanced check last found, or its inequality re-scored.
+	// destinations is the conditions the move's last passing destinations check relied on, or nil.
+	destinations *destinationsPass
+	// checkedScore is the lowest Balanced score the move's balanced check last found.
 	checkedScore *float64
-	// balancedAllPools is whether the move's balanced check checks every NodePool it deletes from.
-	balancedAllPools bool
 }
 
 // Reason is the disruption reason the move's deletions are budgeted against (its generator's).

@@ -17,13 +17,17 @@ limitations under the License.
 package disruption_test
 
 import (
+	"fmt"
+	"math/rand"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
@@ -31,8 +35,8 @@ import (
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
 
-// The destinations check's pass depends only on what its result for the move's pods depends on (option D): it is
-// reused at step 2 unless a node holding the pods changed or a pending pod that could compete for those nodes appeared.
+// A destinations pass returns the conditions its simulation relied on; before step 2 they are evaluated again against
+// the cluster as it is, and the simulation runs again only if one of them fails.
 var _ = Describe("Destinations reuse", func() {
 	var move *disruption.Move
 	var dest *corev1.Node
@@ -79,12 +83,12 @@ var _ = Describe("Destinations reuse", func() {
 		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(1))
 	})
 
-	It("reuses the pass when an unrelated pending pod appears", func() {
+	It("keeps the pass when an unrelated pending pod appears", func() {
 		pod := test.UnschedulablePod(test.PodOptions{NodeSelector: map[string]string{corev1.LabelTopologyZone: "no-such-zone"}})
 		ExpectApplied(ctx, env.Client, pod)
 		ExpectPodsStateUpdated(pod)
 		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
-		Expect(disruption.Counters()["check-reused/destinations"]).To(BeEquivalentTo(1))
+		Expect(disruption.Counters()["check-kept/destinations"]).To(BeEquivalentTo(1))
 		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(1))
 	})
 	It("runs the simulation again when a pending pod that could compete for the destination appears", func() {
@@ -92,16 +96,71 @@ var _ = Describe("Destinations reuse", func() {
 		ExpectApplied(ctx, env.Client, pod)
 		ExpectPodsStateUpdated(pod)
 		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		Expect(disruption.Counters()["destinations-rerun/pending-pod"]).To(BeEquivalentTo(1))
 		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(2))
 	})
-	It("keeps the pass when a pod binds to the destination and leaves the room the move needs (step 8)", func() {
+	It("keeps the pass when a pod binds to the destination and leaves the room the move needs", func() {
 		pod := test.Pod()
 		ExpectApplied(ctx, env.Client, pod)
 		ExpectManualBinding(ctx, env.Client, pod, dest)
 		ExpectPodsStateUpdated(pod)
 		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(1))
-		Expect(disruption.Counters()["kept-by-inequality/destinations"]).To(BeEquivalentTo(1))
+		Expect(disruption.Counters()["check-kept/destinations"]).To(BeEquivalentTo(1))
+	})
+	It("keeps a pass only while a fresh simulation agrees, through random changes to the destination and pending pods", func() {
+		// Shadow mode runs the simulation for every pass the conditions keep; a disagreement fails the spec.
+		r := rand.New(rand.NewSource(GinkgoRandomSeed()))
+		var bound []*corev1.Pod
+		for i := 0; i < 30; i++ {
+			switch r.Intn(6) {
+			case 0, 1:
+				cpu := lo.Ternary(r.Intn(3) == 0, "20", "100m")
+				pod := test.Pod(test.PodOptions{ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu)}}})
+				ExpectApplied(ctx, env.Client, pod)
+				ExpectManualBinding(ctx, env.Client, pod, dest)
+				ExpectPodsStateUpdated(pod)
+				bound = append(bound, pod)
+			case 2:
+				if len(bound) > 0 {
+					k := r.Intn(len(bound))
+					ExpectDeleted(ctx, env.Client, bound[k])
+					ExpectPodsStateUpdated(bound[k])
+					bound = append(bound[:k], bound[k+1:]...)
+				}
+			case 3:
+				opts := test.PodOptions{}
+				if r.Intn(2) == 0 {
+					opts.NodeSelector = map[string]string{corev1.LabelTopologyZone: "no-such-zone"}
+				}
+				pod := test.UnschedulablePod(opts)
+				ExpectApplied(ctx, env.Client, pod)
+				ExpectPodsStateUpdated(pod)
+			case 4:
+				dest = ExpectExists(ctx, env.Client, dest)
+				dest.Labels[fmt.Sprintf("example.com/label-%d", r.Intn(3))] = fmt.Sprint(i)
+				ExpectApplied(ctx, env.Client, dest)
+				ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(dest))
+			case 5:
+				dest = ExpectExists(ctx, env.Client, dest)
+				dest.Spec.Taints = lo.Ternary(len(dest.Spec.Taints) > 0, nil,
+					[]corev1.Taint{{Key: "example.com/dedicated", Value: "x", Effect: corev1.TaintEffectNoSchedule}})
+				ExpectApplied(ctx, env.Client, dest)
+				ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(dest))
+			}
+			_ = move.Check(ctx, nil, disruption.StepLaunch)
+		}
+		AddReportEntry("destinations conditions", fmt.Sprintf("kept %d, simulated %d", disruption.Counters()["check-kept/destinations"],
+			disruption.Counters()["check-runs/destinations"]))
+	})
+	It("runs the simulation again when the destination's taints change", func() {
+		dest = ExpectExists(ctx, env.Client, dest)
+		dest.Spec.Taints = append(dest.Spec.Taints, corev1.Taint{Key: "example.com/dedicated", Value: "x", Effect: corev1.TaintEffectNoSchedule})
+		ExpectApplied(ctx, env.Client, dest)
+		ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(dest))
+		err := move.Check(ctx, nil, disruption.StepLaunch)
+		Expect(disruption.Counters()["destinations-rerun/destination-changed"]).To(BeEquivalentTo(1))
+		Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckDestinations), "%v", err)
 	})
 })
 
@@ -167,8 +226,8 @@ func otherNode(nodes []*corev1.Node, source string) *corev1.Node {
 	return nil
 }
 
-// Step 8: a stored pass whose keys changed is kept if the check's inequality says the changes can only keep it true.
-var _ = Describe("Inequalities", func() {
+// The destinations pass's conditions are comparisons over the move's own nodes; the other checks run in full.
+var _ = Describe("Destinations conditions", func() {
 	var nodePool *v1.NodePool
 	var nodes []*corev1.Node
 	var sourcePods []*corev1.Pod
@@ -232,9 +291,9 @@ var _ = Describe("Inequalities", func() {
 		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 		counters := disruption.Counters()
 		Expect(counters["check-runs/destinations"]).To(BeEquivalentTo(1), "%v", counters)
-		Expect(counters["kept-by-inequality/destinations"]).To(BeEquivalentTo(1))
-		Expect(counters["kept-by-inequality/sources"]).To(BeEquivalentTo(1))
-		Expect(counters["kept-by-inequality/balanced"]).To(BeEquivalentTo(1))
+		Expect(counters["check-kept/destinations"]).To(BeEquivalentTo(1))
+		Expect(counters["check-runs/sources"]).To(BeEquivalentTo(2), "sources runs in full before each step")
+		Expect(counters["check-runs/balanced"]).To(BeEquivalentTo(2), "balanced runs in full before each step")
 		after, _ := move.CheckedScore()
 		Expect(after).To(BeNumerically(">", before))
 	})
@@ -246,7 +305,7 @@ var _ = Describe("Inequalities", func() {
 		ExpectPodsStateUpdated(big)
 		err := move.Check(ctx, nil, disruption.StepLaunch)
 		Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckDestinations), "%v", err)
-		Expect(disruption.Counters()["broken-by-inequality/destinations"]).To(BeEquivalentTo(1))
+		Expect(disruption.Counters()["destinations-rerun/destination-capacity"]).To(BeEquivalentTo(1))
 		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(2))
 	})
 	It("falls back to the simulation when a pod changes in the namespace of the move's topology-spread pods", func() {
@@ -259,7 +318,7 @@ var _ = Describe("Inequalities", func() {
 		ExpectManualBinding(ctx, env.Client, other, nodes[1])
 		ExpectPodsStateUpdated(other)
 		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
-		Expect(disruption.Counters()["fallbacks-to-full/destinations"]).To(BeEquivalentTo(1))
+		Expect(disruption.Counters()["destinations-rerun/topology"]).To(BeEquivalentTo(1))
 		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(2))
 	})
 })
