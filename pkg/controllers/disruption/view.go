@@ -42,10 +42,8 @@ import (
 	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
 )
 
-// entry is one value a view computed. A frozen view keeps every value it computes; the shared view keeps only the values
-// it reads once per round, valid for readers at the instant they were computed (until).
+// entry is one value a frozen view computed. The shared view keeps no values.
 type entry struct {
-	until time.Time
 	value any
 	err   error
 }
@@ -103,21 +101,17 @@ func frozenView(cluster *state.Cluster) *view {
 	return v
 }
 
-// perRound are the kinds of values the shared view reads once per execution round: the NodePools' instance types,
-// which the cloud provider can be slow to list. Every other value it reads afresh at each read.
-var perRound = sets.New("nodepools")
-
-// get returns the value under k for a reader at now: a frozen view's value as it first computed it; the shared
-// view's value of a per-round kind if it was computed at now; otherwise the value as compute reads it now.
-func (v *view) get(k viewKey, now time.Time, compute func() (any, error)) (any, error) {
-	if !v.frozen && !perRound.Has(k.kind) {
+// get returns the value under k: a frozen view's value as it first computed it, the shared view's value as compute
+// reads it now.
+func (v *view) get(k viewKey, compute func() (any, error)) (any, error) {
+	if !v.frozen {
 		return compute()
 	}
 	for {
 		v.mu.RLock()
 		e, ok := v.entries[k]
 		v.mu.RUnlock()
-		if ok && (v.frozen || e.until.Equal(now)) {
+		if ok {
 			return e.value, e.err
 		}
 		// One reader computes; the others wait for it and look again.
@@ -137,7 +131,7 @@ func (v *view) get(k viewKey, now time.Time, compute func() (any, error)) (any, 
 		countf("view-computes/%s", k.kind)
 		val, err := compute()
 		v.mu.Lock()
-		v.entries[k] = &entry{until: now, value: val, err: err}
+		v.entries[k] = &entry{value: val, err: err}
 		delete(v.computing, k)
 		v.mu.Unlock()
 		close(done)
@@ -178,14 +172,11 @@ type nodePools struct {
 	instanceTypes map[string]map[string]*cloudprovider.InstanceType
 }
 
-// Snapshot returns a snapshot for checks, reading the shared view with the clock fixed now. It publishes no events:
-// rechecking a move is not planning it.
-func (ch Checks) Snapshot() *Snapshot { return ch.snapshotAt(ch.clock.Now()) }
-
-func (ch Checks) snapshotAt(now time.Time) *Snapshot {
-	v := sharedView(ch.cluster)
-	return &Snapshot{ch: ch, v: v, recorder: discardEvents{},
-		clock: fixedNowClock{Clock: ch.clock, now: now}, executing: func(uuid.UUID) sets.Set[string] { return sets.New[string]() }}
+// Snapshot returns a snapshot for checks: it reads the cluster, and the clock, as they are at each read. It publishes no
+// events: rechecking a move is not planning it.
+func (ch Checks) Snapshot() *Snapshot {
+	return &Snapshot{ch: ch, v: sharedView(ch.cluster), recorder: discardEvents{}, clock: ch.clock,
+		executing: func(uuid.UUID) sets.Set[string] { return sets.New[string]() }}
 }
 
 // discardEvents is the recorder of snapshots for checks.
@@ -209,7 +200,7 @@ func (s *Snapshot) now() time.Time { return s.clock.Now() }
 
 // members returns the provider IDs of the view's nodes, by NodePool, sorted.
 func (s *Snapshot) members() (*members, error) {
-	val, err := s.v.get(viewKey{kind: "members"}, s.now(), func() (any, error) {
+	val, err := s.v.get(viewKey{kind: "members"}, func() (any, error) {
 		var byID map[string]string
 		if s.v.frozen {
 			byID = lo.MapValues(s.v.nodes, func(n *state.StateNode, _ string) string { return n.Labels()[v1.NodePoolLabelKey] })
@@ -272,39 +263,47 @@ func (s *Snapshot) poolUsage(pool string) (corev1.ResourceList, int64) {
 	return s.ch.cluster.NodePoolResourcesFor(pool), s.ch.cluster.NodePoolState.UsedNodeCount(pool)
 }
 
-// nodePools returns the managed NodePools and their instance types. The shared view reads the NodePools at each read,
-// and their instance types, which the cloud provider can be slow to list, once per execution round (perRound).
+// nodePools returns the managed NodePools and their instance types, as they are now (a frozen view: as they were when
+// it first read them).
 func (s *Snapshot) nodePools(ctx context.Context) (*nodePools, error) {
-	val, err := s.v.get(viewKey{kind: "nodepools"}, s.now(), func() (any, error) {
+	val, err := s.v.get(viewKey{kind: "nodepools"}, func() (any, error) {
 		byName, its, err := BuildNodePoolMap(ctx, s.ch.kubeClient, s.ch.cloudProvider)
 		return &nodePools{byName: byName, instanceTypes: its}, err
 	})
 	if err != nil {
 		return nil, err
 	}
-	pools := val.(*nodePools)
+	return val.(*nodePools), nil
+}
+
+// managedNodePools returns the managed NodePools by name, without their instance types.
+func (s *Snapshot) managedNodePools(ctx context.Context) (map[string]*v1.NodePool, error) {
 	if s.v.frozen {
-		return pools, nil
+		pools, err := s.nodePools(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return pools.byName, nil
 	}
 	list, err := nodepoolutils.ListManaged(ctx, s.ch.kubeClient, s.ch.cloudProvider)
 	if err != nil {
 		return nil, fmt.Errorf("listing node pools, %w", err)
 	}
-	return &nodePools{byName: lo.KeyBy(list, func(np *v1.NodePool) string { return np.Name }), instanceTypes: pools.instanceTypes}, nil
+	return lo.KeyBy(list, func(np *v1.NodePool) string { return np.Name }), nil
 }
 
 // NodePool returns the snapshot's managed NodePool named name, or nil if there is none.
 func (s *Snapshot) NodePool(ctx context.Context, name string) (*v1.NodePool, error) {
-	pools, err := s.nodePools(ctx)
+	pools, err := s.managedNodePools(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return pools.byName[name], nil
+	return pools[name], nil
 }
 
 // PDBs returns the PodDisruptionBudgets' limits.
 func (s *Snapshot) PDBs(ctx context.Context) (*pdb.Limits, error) {
-	val, err := s.v.get(viewKey{kind: "pdbs"}, s.now(), func() (any, error) {
+	val, err := s.v.get(viewKey{kind: "pdbs"}, func() (any, error) {
 		limits, err := pdb.NewLimits(ctx, s.ch.kubeClient)
 		if err != nil {
 			return nil, fmt.Errorf("tracking PodDisruptionBudgets, %w", err)
@@ -334,7 +333,7 @@ func (s *Snapshot) candidate(ctx context.Context, id, class string) (*Candidate,
 // candidateWith is candidate with the NodePools and PDBs it reads given, so that listing many candidates reads them
 // once.
 func (s *Snapshot) candidateWith(ctx context.Context, id, class string, pools *nodePools, pdbs *pdb.Limits) (*Candidate, error) {
-	val, err := s.v.get(viewKey{kind: "candidate", a: id, b: class}, s.now(), func() (any, error) {
+	val, err := s.v.get(viewKey{kind: "candidate", a: id, b: class}, func() (any, error) {
 		sn, ok := s.node(id)
 		if !ok {
 			return nil, fmt.Errorf("node %s no longer exists", id)
@@ -411,7 +410,7 @@ func (s *Snapshot) Source(ctx context.Context, src *Candidate, class string) (*C
 // each NodePool's budget count as cluster state keeps it (state.Cluster.BudgetCount), so a read costs O(NodePools)
 // and waits for no other reader; a frozen view counts its own copies.
 func (s *Snapshot) Budgets(ctx context.Context, reason v1.DisruptionReason) (map[string]int, error) {
-	pools, err := s.nodePools(ctx)
+	pools, err := s.managedNodePools(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -426,8 +425,8 @@ func (s *Snapshot) Budgets(ctx context.Context, reason v1.DisruptionReason) (map
 			shadowMismatch("budget counts: %v", err)
 		}
 	}
-	out := make(map[string]int, len(pools.byName))
-	for name, np := range pools.byName {
+	out := make(map[string]int, len(pools))
+	for name, np := range pools {
 		var numNodes, disrupting int
 		if s.v.frozen {
 			numNodes, disrupting = s.poolBudgetStats(name, m.byPool[name], reason)
@@ -500,7 +499,7 @@ func (s *Snapshot) TotalsFor(ctx context.Context, pools sets.Set[string]) (map[s
 
 // NodePods returns the pods bound to one of the view's nodes.
 func (s *Snapshot) NodePods(ctx context.Context, sn *state.StateNode) ([]*corev1.Pod, error) {
-	val, err := s.v.get(viewKey{kind: "nodepods", a: NodeKey(sn)}, s.now(), func() (any, error) {
+	val, err := s.v.get(viewKey{kind: "nodepods", a: NodeKey(sn)}, func() (any, error) {
 		pods, err := sn.Pods(ctx, s.ch.kubeClient)
 		if err != nil {
 			return nil, fmt.Errorf("listing pods on %s, %w", sn.Name(), err)
@@ -515,7 +514,7 @@ func (s *Snapshot) NodePods(ctx context.Context, sn *state.StateNode) ([]*corev1
 
 // inFlight returns the node's in-flight candidate, or nil if it isn't one (InFlight).
 func (s *Snapshot) inFlight(ctx context.Context, id string) (*Candidate, error) {
-	val, err := s.v.get(viewKey{kind: "inflight", a: id}, s.now(), func() (any, error) {
+	val, err := s.v.get(viewKey{kind: "inflight", a: id}, func() (any, error) {
 		sn, ok := s.node(id)
 		if !ok || !sn.Managed() || sn.Initialized() || sn.Deleted() || sn.MarkedForDeletion() {
 			return (*Candidate)(nil), nil
@@ -574,7 +573,7 @@ func (s *Snapshot) inFlightOf(ctx context.Context, ids []string) ([]*Candidate, 
 
 // PendingPods returns the pods waiting for a node, as the provisioner lists them for its simulations.
 func (s *Snapshot) PendingPods(ctx context.Context) ([]*corev1.Pod, error) {
-	val, err := s.v.get(viewKey{kind: "pending"}, s.now(), func() (any, error) {
+	val, err := s.v.get(viewKey{kind: "pending"}, func() (any, error) {
 		pods, err := s.ch.provisioner.GetPendingPods(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("determining pending pods, %w", err)
@@ -678,37 +677,25 @@ type Round struct {
 	// haven't been admitted yet. The executor's lock guards both.
 	rank     map[*Move]int
 	awaiting map[*Move]bool
-	mu       sync.Mutex
-	now      time.Time
 }
 
 func newRound(checks Checks, executing func(self uuid.UUID) sets.Set[string]) *Round {
-	return &Round{checks: checks, executing: executing, rank: map[*Move]int{}, awaiting: map[*Move]bool{}, now: checks.clock.Now()}
+	return &Round{checks: checks, executing: executing, rank: map[*Move]int{}, awaiting: map[*Move]bool{}}
 }
 
-// Snapshot returns a snapshot of the shared view with the clock fixed at the round's start. A nil round has none.
+// Snapshot returns a snapshot of the shared view for the round's checks, which claim through the executor. It reads
+// the cluster and the clock as they are at each read. A nil round has none.
 func (r *Round) Snapshot(ctx context.Context) *Snapshot {
 	if r == nil {
 		return nil
 	}
-	r.mu.Lock()
-	now := r.now
-	r.mu.Unlock()
-	s := r.checks.snapshotAt(now)
+	s := r.checks.Snapshot()
 	s.v.sync(ctx, r.checks.kubeClient)
 	if r.executing != nil {
 		s.executing = r.executing
 	}
 	s.claimer = r.claim
 	return s
-}
-
-// restart starts the round again after the plan's wait, so the waiting moves' first checks read the cluster, and the
-// clock, as they are after it.
-func (r *Round) restart() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.now = r.checks.clock.Now()
 }
 
 // claim claims the existing nodes a destinations check placed a move's pods on into its footprint. An execution

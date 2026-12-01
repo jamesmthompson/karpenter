@@ -142,7 +142,7 @@ func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...Outcom
 			}
 		}
 	}
-	waited := e.wait(ctx, round, lo.Max(lo.Map(ordered, func(m *Move, _ int) time.Duration { return m.Delay() })))
+	waited := e.wait(ctx, lo.Max(lo.Map(ordered, func(m *Move, _ int) time.Duration { return m.Delay() })))
 
 	errs, deferred := make([]error, len(ordered)), make([]bool, len(ordered))
 	done := lo.Times(len(ordered), func(int) chan struct{} { return make(chan struct{}) })
@@ -196,10 +196,10 @@ func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...Outcom
 	return out
 }
 
-// wait returns a channel that is closed once d has passed, or the context ends. The wait starts the round again
-// (Round.restart), so the waiting moves' first checks read the cluster, and the clock, as they are after the wait. A
-// plan whose moves don't wait starts no timer.
-func (e *Executor) wait(ctx context.Context, round *Round, d time.Duration) <-chan struct{} {
+// wait returns a channel that is closed once d has passed, or the context ends. Checks read the cluster and the clock
+// as they are when they run, so the waiting moves' first checks see them as they are after the wait. A plan whose
+// moves don't wait starts no timer.
+func (e *Executor) wait(ctx context.Context, d time.Duration) <-chan struct{} {
 	out := make(chan struct{})
 	if d <= 0 {
 		close(out)
@@ -212,7 +212,6 @@ func (e *Executor) wait(ctx context.Context, round *Round, d time.Duration) <-ch
 		case <-ctx.Done():
 		case <-timer:
 		}
-		round.restart()
 	}()
 	return out
 }
