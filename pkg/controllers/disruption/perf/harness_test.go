@@ -649,6 +649,21 @@ func benchmark(b *testing.B, pass string, build func(*world, *stats) func(contex
 			}
 		}()
 	}
+	// With PERF_FIRST_DELETE=1, first-delete is the time from the pass's start to the first node marked for deletion,
+	// polled every 10ms.
+	if os.Getenv("PERF_FIRST_DELETE") == "1" {
+		go func() {
+			for !passDone.Load() {
+				for n := range w.cluster.Nodes() {
+					if n.MarkedForDeletion() {
+						st.add("first-delete", time.Since(t0))
+						return
+					}
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}()
+	}
 	var err error
 	if os.Getenv("PERF_SKIP_PASS") == "" {
 		err = run(w.ctx)
