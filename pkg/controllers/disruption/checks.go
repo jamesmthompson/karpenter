@@ -60,8 +60,8 @@ const (
 
 // Check is one named part of a move's predicate. It rechecks one thing the move depends on, before the steps it lists,
 // against the cluster as the snapshot it is given reads it now. Run returns a failure made with fail or failed when the
-// move should stop; any other error is an error checking. Every check runs in full before each of its steps, except
-// destinations, which keeps its simulation's pass while the conditions it returned still hold (destinationsPass).
+// move should stop; any other error is an error checking. Every check runs in full before each of its steps and keeps
+// nothing between them.
 type Check struct {
 	Name  string
 	Steps []Step

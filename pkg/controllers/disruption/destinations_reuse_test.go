@@ -37,7 +37,7 @@ import (
 
 // A destinations pass returns the conditions its simulation relied on; before step 2 they are evaluated again against
 // the cluster as it is, and the simulation runs again only if one of them fails.
-var _ = Describe("Destinations reuse", func() {
+var _ = Describe("Destinations before each step", func() {
 	var move *disruption.Move
 	var dest *corev1.Node
 
@@ -83,33 +83,30 @@ var _ = Describe("Destinations reuse", func() {
 		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(1))
 	})
 
-	It("keeps the pass when an unrelated pending pod appears", func() {
+	It("passes again when an unrelated pending pod appears, simulating again", func() {
 		pod := test.UnschedulablePod(test.PodOptions{NodeSelector: map[string]string{corev1.LabelTopologyZone: "no-such-zone"}})
 		ExpectApplied(ctx, env.Client, pod)
 		ExpectPodsStateUpdated(pod)
 		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
-		Expect(disruption.Counters()["check-kept/destinations"]).To(BeEquivalentTo(1))
-		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(1))
+		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(2))
 	})
-	It("runs the simulation again when a pending pod that could compete for the destination appears", func() {
+	It("passes again when a pending pod that could compete for the destination appears", func() {
 		pod := test.UnschedulablePod()
 		ExpectApplied(ctx, env.Client, pod)
 		ExpectPodsStateUpdated(pod)
 		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
-		Expect(disruption.Counters()["destinations-rerun/pending-pod"]).To(BeEquivalentTo(1))
 		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(2))
 	})
-	It("keeps the pass when a pod binds to the destination and leaves the room the move needs", func() {
+	It("passes again when a pod binds to the destination and leaves the room the move needs", func() {
 		pod := test.Pod()
 		ExpectApplied(ctx, env.Client, pod)
 		ExpectManualBinding(ctx, env.Client, pod, dest)
 		ExpectPodsStateUpdated(pod)
 		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
-		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(1))
-		Expect(disruption.Counters()["check-kept/destinations"]).To(BeEquivalentTo(1))
+		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(2))
 	})
-	It("keeps a pass only while a fresh simulation agrees, through random changes to the destination and pending pods", func() {
-		// Shadow mode runs the simulation for every pass the conditions keep; a disagreement fails the spec.
+	It("agrees with a check on a fresh snapshot, through random changes to the destination and pending pods", func() {
+		// Shadow mode runs every failing check again on a fresh snapshot; a disagreement fails the spec.
 		r := rand.New(rand.NewSource(GinkgoRandomSeed()))
 		var bound []*corev1.Pod
 		for i := 0; i < 30; i++ {
@@ -150,8 +147,7 @@ var _ = Describe("Destinations reuse", func() {
 			}
 			_ = move.Check(ctx, nil, disruption.StepLaunch)
 		}
-		AddReportEntry("destinations conditions", fmt.Sprintf("kept %d, simulated %d", disruption.Counters()["check-kept/destinations"],
-			disruption.Counters()["check-runs/destinations"]))
+		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(31))
 	})
 	It("runs the simulation again when the destination's taints change", func() {
 		dest = ExpectExists(ctx, env.Client, dest)
@@ -159,7 +155,6 @@ var _ = Describe("Destinations reuse", func() {
 		ExpectApplied(ctx, env.Client, dest)
 		ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(dest))
 		err := move.Check(ctx, nil, disruption.StepLaunch)
-		Expect(disruption.Counters()["destinations-rerun/destination-changed"]).To(BeEquivalentTo(1))
 		Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckDestinations), "%v", err)
 	})
 })
@@ -226,8 +221,8 @@ func otherNode(nodes []*corev1.Node, source string) *corev1.Node {
 	return nil
 }
 
-// The destinations pass's conditions are comparisons over the move's own nodes; the other checks run in full.
-var _ = Describe("Destinations conditions", func() {
+// Every check, destinations included, runs in full before each step.
+var _ = Describe("Checks against changes to the move's nodes", func() {
 	var nodePool *v1.NodePool
 	var nodes []*corev1.Node
 	var sourcePods []*corev1.Pod
@@ -280,24 +275,19 @@ var _ = Describe("Destinations conditions", func() {
 		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(1), "%v", disruption.Counters())
 	}
 
-	It("keeps the move with no simulation when two of its source's three pods are deleted, and its score rises", func() {
+	It("passes again when two of its source's three pods are deleted", func() {
 		setup(v1.ConsolidationPolicyBalanced, test.PodOptions{})
-		before, ok := move.CheckedScore()
-		Expect(ok).To(BeTrue())
 		for _, p := range sourcePods[:2] {
 			ExpectDeleted(ctx, env.Client, p)
 			ExpectPodsStateUpdated(p)
 		}
 		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 		counters := disruption.Counters()
-		Expect(counters["check-runs/destinations"]).To(BeEquivalentTo(1), "%v", counters)
-		Expect(counters["check-kept/destinations"]).To(BeEquivalentTo(1))
-		Expect(counters["check-runs/sources"]).To(BeEquivalentTo(2), "sources runs in full before each step")
-		Expect(counters["check-runs/balanced"]).To(BeEquivalentTo(2), "balanced runs in full before each step")
-		after, _ := move.CheckedScore()
-		Expect(after).To(BeNumerically(">", before))
+		Expect(counters["check-runs/destinations"]).To(BeEquivalentTo(2), "%v", counters)
+		Expect(counters["check-runs/sources"]).To(BeEquivalentTo(2))
+		Expect(counters["check-runs/balanced"]).To(BeEquivalentTo(2))
 	})
-	It("invalidates the move when a destination loses capacity below what the move needs", func() {
+	It("stops the move when a destination loses capacity below what the move needs", func() {
 		setup(v1.ConsolidationPolicyWhenEmptyOrUnderutilized, test.PodOptions{})
 		big := test.Pod(test.PodOptions{ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")}}})
 		ExpectApplied(ctx, env.Client, big)
@@ -305,10 +295,9 @@ var _ = Describe("Destinations conditions", func() {
 		ExpectPodsStateUpdated(big)
 		err := move.Check(ctx, nil, disruption.StepLaunch)
 		Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckDestinations), "%v", err)
-		Expect(disruption.Counters()["destinations-rerun/destination-capacity"]).To(BeEquivalentTo(1))
 		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(2))
 	})
-	It("falls back to the simulation when a pod changes in the namespace of the move's topology-spread pods", func() {
+	It("passes again when a pod changes in the namespace of the move's topology-spread pods", func() {
 		labels := map[string]string{"app": "spread"}
 		setup(v1.ConsolidationPolicyWhenEmptyOrUnderutilized, test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: labels},
 			TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{MaxSkew: 10, TopologyKey: corev1.LabelHostname,
@@ -318,7 +307,6 @@ var _ = Describe("Destinations conditions", func() {
 		ExpectManualBinding(ctx, env.Client, other, nodes[1])
 		ExpectPodsStateUpdated(other)
 		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
-		Expect(disruption.Counters()["destinations-rerun/topology"]).To(BeEquivalentTo(1))
 		Expect(disruption.Counters()["check-runs/destinations"]).To(BeEquivalentTo(2))
 	})
 })
