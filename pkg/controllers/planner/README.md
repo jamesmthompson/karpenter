@@ -88,6 +88,9 @@ stops at the first method that acts.
      runs at once. A move whose wait has ended runs if it doesn't conflict with a move already executing; a
      higher-ranked move of its round that is still waiting holds back every lower-ranked move it conflicts with until
      its outcome is known, so among moves whose waits end together, rank order decides.
+     A delayed move holds its share of its NodePools' budgets while it waits: an empty-node delete awaiting admission
+     through its 15s wait leaves that budget to no lower-ranked move, so a joint move (no delay, a 5s ready-no-later
+     allowance) in a NodePool whose budget it needs may wait past its allowance and fail that check.
 3. The joint generator (`disruption.Joint`) runs after provisioning has acted. Its sources are an in-flight NodeClaim
    (`Reader.InFlight`: launched by a provisioning move, not initialized, no reschedulable pod bound to it, not the
    replacement of a move in the queue, created no more than `JointReadyAllowance` ago: see ready-no-later) together

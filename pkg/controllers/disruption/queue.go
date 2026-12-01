@@ -268,7 +268,7 @@ func (q *Queue) waitOrTerminate(ctx context.Context, m *Move) (err error) {
 	}
 	// Step 3 of a move: the replacements are initialized. A failing predicate stops the move before any NodeClaim is
 	// deleted; the replacements stay and consolidation reclaims them if they end up underutilized. Step 3 runs outside
-	// any execution round, so its checks read the shared view with the clock as it is.
+	// the executor, so its checks read through their own Checks, with the cluster and the clock as they are.
 	if err := m.Check(ctx, nil, StepDelete); err != nil {
 		return NewUnrecoverableError(err)
 	}

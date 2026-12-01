@@ -23,7 +23,7 @@ import (
 )
 
 // Check evaluates the move's predicate before a step: the checks that run before that step, in order, each against the
-// cluster as it is now. s is the execution round's snapshot; if it is nil, the first check that runs takes one. The
+// cluster as it is now, read through s; with a nil s, each check reads through its own Checks (Check.from). The
 // first failing check stops the move with a *PredicateError naming it.
 func (m *Move) Check(ctx context.Context, s *Reader, step Step) error {
 	for _, c := range m.Predicate {

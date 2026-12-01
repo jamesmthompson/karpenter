@@ -49,7 +49,7 @@ const MinInstanceTypesForSpotToSpotConsolidation = 15
 
 // consolidation provides common functionality for single-node and multi-node consolidation.
 type consolidation struct {
-	// Checks holds the clients every method plans with, and builds its moves' checks and snapshots.
+	// Checks holds the clients every method plans with, and builds its moves' checks.
 	Checks
 	lastConsolidationState time.Time
 }

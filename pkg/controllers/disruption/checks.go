@@ -59,14 +59,14 @@ const (
 )
 
 // Check is one named part of a move's predicate. It rechecks one thing the move depends on, before the steps it lists,
-// against the cluster as the snapshot it is given reads it now. Run returns a failure made with fail or failed when the
+// against the cluster as the reader it is given reads it now. Run returns a failure made with fail or failed when the
 // move should stop; any other error is an error checking. Every check runs in full before each of its steps and keeps
 // nothing between them.
 type Check struct {
 	Name  string
 	Steps []Step
 	Run   func(ctx context.Context, s *Reader, m *Move, step Step) error
-	// from is how a check reads the shared view when it runs outside an execution round (step 3, tests).
+	// from is the Checks whose reader a check reads with when it is given none: outside the executor (step 3, specs).
 	from *Checks
 }
 
@@ -81,7 +81,7 @@ func failed(err error) error                { return &checkFailure{err: err} }
 
 var beforeSteps1And2 = []Step{StepTaint, StepLaunch}
 
-// Checks builds the named checks generators put in their moves' predicates, and the snapshots they read. It holds
+// Checks builds the named checks generators put in their moves' predicates, and the readers they read with. It holds
 // the clients they read with.
 type Checks struct {
 	clock         clock.Clock
@@ -100,7 +100,7 @@ func NewChecks(clk clock.Clock, cluster *state.Cluster, kubeClient client.Client
 		recorder: recorder, queue: queue, clusterCost: clusterCost}
 }
 
-// check builds a check that takes its snapshot from ch when it runs outside an execution round.
+// check builds a check that reads through ch's reader when it is given none.
 func (ch Checks) check(name string, steps []Step, run func(ctx context.Context, s *Reader, m *Move, step Step) error) Check {
 	return Check{Name: name, Steps: steps, Run: run, from: &ch}
 }

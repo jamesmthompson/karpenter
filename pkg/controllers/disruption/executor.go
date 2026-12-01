@@ -43,7 +43,7 @@ import (
 // marked deleting, nodes nominated), so later moves' predicates see it and the executor stops counting it.
 //
 // A move's footprint lists only the destinations known when it was planned, but its destinations check may place its
-// pods on any node. So before step 1 the nodes a passing check placed pods on are claimed into the move's footprint,
+// pods on any node. So before steps 1 and 2 the nodes a passing check placed pods on are claimed into the move's footprint,
 // optimistically, under the executor's lock (claim).
 type Executor struct {
 	checks Checks
@@ -314,7 +314,7 @@ func (e *Executor) reportStopped(m *Move, err error) {
 	m.EmitRejectedEvents(e.queue().recorder, PredicateCheck(err))
 }
 
-// check evaluates the move's predicate before step 1. Moves are checked in parallel; a destinations check claims the
+// check evaluates the move's predicate before step 1 (the queue does before step 2). Moves are checked in parallel; a destinations check claims the
 // nodes it placed the move's pods on through claim, so two moves can't both count the same free capacity on a node
 // neither footprint lists.
 func (e *Executor) check(ctx context.Context, m *Move) error {

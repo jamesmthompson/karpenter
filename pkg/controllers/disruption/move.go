@@ -143,7 +143,8 @@ type Move struct {
 	TerminateFirstReason TerminateFirstReason
 
 	// Score is what moves with the cost bit are ordered by: the lowest Balanced score (ScorePools) across the NodePools
-	// the move deletes from, whatever their consolidation policy. Execute sets it against the round's NodePool totals.
+	// the move deletes from, whatever their consolidation policy. Execute sets it, against the NodePools' totals then, for
+	// moves tied on savings.
 	// A provisioning move deletes nothing and scores 0.
 	Score float64
 
@@ -158,7 +159,7 @@ type Move struct {
 
 	succeeded bool
 	mu        sync.Mutex
-	// claimed are existing nodes a passing check before step 1 placed the move's pods on. They are part of the
+	// claimed are existing nodes a passing destinations check before step 1 or 2 placed the move's pods on. They are part of the
 	// footprint from then on.
 	claimed sets.Set[string]
 	// placed are source pods the move didn't plan for that a destinations check before step 1 or 2 found a place for.
