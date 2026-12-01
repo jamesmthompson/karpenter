@@ -164,8 +164,6 @@ type Move struct {
 	// placed are source pods the move didn't plan for that a destinations check before step 1 or 2 found a place for.
 	// Before step 3 they are evicted with the rest.
 	placed sets.Set[types.UID]
-	// checkedScore is the lowest Balanced score the move's balanced check last found.
-	checkedScore *float64
 }
 
 // Reason is the disruption reason the move's deletions are budgeted against (its generator's).
@@ -453,8 +451,10 @@ func (m *Move) SourceCost() float64 { return SumPrice(m.Sources()) }
 
 // Savings is the expected hourly saving of the move's actions: its sources' price minus its launches' price
 // (LaunchCost). An in-flight NodeClaim's price counts like any other source's: cancelling it recovers what launching
-// it would cost. A reboot keeps the instance, so it saves nothing. It is computed once, the first time it is asked
-// for, and again after keepSources drops sources; a generator must not change the move's launches after that.
+// it would cost. A reboot keeps the instance, so it saves nothing. It is computed once, from the prices at
+// generation, the first time it is asked for, and again after keepSources drops sources; a generator must not change
+// the move's launches after that. It orders and reports moves; the balanced check computes the savings it judges from
+// current prices.
 // Unknown prices degrade silently: an unpriceable source node carries Price 0
 // (see disruptionutils.ResolveOfferingPrice) and deflates savings, while a
 // replacement with no launchable compatible offering contributes 0 to

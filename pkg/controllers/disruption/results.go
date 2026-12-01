@@ -23,20 +23,6 @@ import (
 	"github.com/samber/lo"
 )
 
-func (m *Move) setCheckedScore(score float64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.checkedScore = &score
-}
-
-// CheckedScore is the lowest Balanced score the move's balanced check last found. It is false before the check has run,
-// or when the move has no checked NodePool.
-func (m *Move) CheckedScore() (float64, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return lo.FromPtr(m.checkedScore), m.checkedScore != nil
-}
-
 // Check evaluates the move's predicate before a step: the checks that run before that step, in order, each against the
 // cluster as it is now. s is the execution round's snapshot; if it is nil, the first check that runs takes one. The
 // first failing check stops the move with a *PredicateError naming it.
