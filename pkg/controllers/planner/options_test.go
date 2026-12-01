@@ -27,7 +27,7 @@ import (
 )
 
 var _ = Describe("OptionsFromEnv", func() {
-	allVars := []string{planner.EnvJointTimeBudget, planner.EnvMaxJointSources, planner.EnvConsolidationBudget, planner.EnvJointReadyAllowance}
+	allVars := []string{planner.EnvMaxJointSources, planner.EnvConsolidationBudget, planner.EnvJointReadyAllowance}
 	setenv := func(name, value string) {
 		Expect(os.Setenv(name, value)).To(Succeed())
 	}
@@ -54,12 +54,10 @@ var _ = Describe("OptionsFromEnv", func() {
 	})
 
 	It("overrides every option that is set", func() {
-		setenv(planner.EnvJointTimeBudget, "500ms")
 		setenv(planner.EnvMaxJointSources, "3")
 		setenv(planner.EnvConsolidationBudget, "5s")
 		setenv(planner.EnvJointReadyAllowance, "10s")
 		Expect(planner.OptionsFromEnv(planner.DefaultOptions())).To(Equal(planner.Options{
-			JointTimeBudget:         500 * time.Millisecond,
 			MaxJointSources:         3,
 			JointReadyAllowance:     10 * time.Second,
 			ConsolidationTimeBudget: 5 * time.Second,
@@ -74,15 +72,15 @@ var _ = Describe("OptionsFromEnv", func() {
 	})
 
 	DescribeTable("rejects an invalid value and returns the base options", func(name, value string) {
-		setenv(planner.EnvJointTimeBudget, "1s")
+		setenv(planner.EnvJointReadyAllowance, "1s")
 		setenv(name, value)
 		base := planner.DefaultOptions()
 		got, err := planner.OptionsFromEnv(base)
 		Expect(err).To(MatchError(ContainSubstring(name)))
 		Expect(got).To(Equal(base))
 	},
-		Entry("duration without a unit", planner.EnvJointTimeBudget, "2"),
-		Entry("negative duration", planner.EnvJointTimeBudget, "-1s"),
+		Entry("duration without a unit", planner.EnvJointReadyAllowance, "2"),
+		Entry("negative duration", planner.EnvConsolidationBudget, "-1s"),
 		Entry("consolidation budget without a unit", planner.EnvConsolidationBudget, "2"),
 		Entry("negative ready allowance", planner.EnvJointReadyAllowance, "-5s"),
 		Entry("integer", planner.EnvMaxJointSources, "eight"),
@@ -90,9 +88,9 @@ var _ = Describe("OptionsFromEnv", func() {
 	)
 
 	It("reports every invalid value at once", func() {
-		setenv(planner.EnvJointTimeBudget, "soon")
+		setenv(planner.EnvConsolidationBudget, "soon")
 		setenv(planner.EnvMaxJointSources, "eight")
 		_, err := planner.OptionsFromEnv(planner.DefaultOptions())
-		Expect(err).To(MatchError(And(ContainSubstring(planner.EnvJointTimeBudget), ContainSubstring(planner.EnvMaxJointSources))))
+		Expect(err).To(MatchError(And(ContainSubstring(planner.EnvConsolidationBudget), ContainSubstring(planner.EnvMaxJointSources))))
 	})
 })

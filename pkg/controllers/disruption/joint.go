@@ -48,7 +48,6 @@ const JointConsolidationType = "joint"
 // move spent, and cancelling it recovers that.
 type Joint struct {
 	consolidation
-	timeBudget time.Duration
 	// resumeAt is the in-flight NodeClaim the pass's generation budget stopped the search at, or "".
 	resumeAt   string
 	maxSources int
@@ -59,7 +58,7 @@ type Joint struct {
 
 func NewJoint(c consolidation, opts ...option.Function[MethodOptions]) *Joint {
 	o := option.Resolve(opts...)
-	return &Joint{consolidation: c, timeBudget: lo.FromPtrOr(o.jointTimeBudget, 2*time.Second), maxSources: lo.FromPtrOr(o.maxJointSources, 8),
+	return &Joint{consolidation: c, maxSources: lo.FromPtrOr(o.maxJointSources, 8),
 		readyAllowance: lo.FromPtrOr(o.jointReadyAllowance, DefaultJointReadyAllowance)}
 }
 
@@ -87,7 +86,7 @@ func (j *Joint) newMove(sources []*Candidate, launches []*Replacement, results p
 }
 
 // Generate tries, for each in-flight NodeClaim, the candidates one at a time and then the first 2, 4, 8, ... together,
-// up to maxSources nodes, as long as the budget covers them and the time budget lasts. The moves it returns overlap;
+// up to maxSources nodes, as long as the budget covers them and the pass's generation budget lasts. The moves it returns overlap;
 // the executor starts the best and defers the rest.
 func (j *Joint) Generate(ctx context.Context, budgets map[string]int, candidates ...*Candidate) ([]*Move, error) {
 	s := passSnapshot(ctx)
@@ -113,7 +112,6 @@ func (j *Joint) Generate(ctx context.Context, budgets map[string]int, candidates
 	}
 	j.resumeAt = ""
 	candidates = j.sortCandidates(ctx, candidates)
-	deadline := time.Now().Add(j.timeBudget)
 	var out []*Move
 	for _, n := range inFlight {
 		for _, set := range sourceSets(candidates, j.maxSources-1) {
@@ -124,10 +122,6 @@ func (j *Joint) Generate(ctx context.Context, budgets map[string]int, candidates
 				stop(ctx, j)
 				j.resumeAt = n.NodeClaim.Name
 				log.FromContext(ctx).V(1).Info("stopping joint move search, the generation budget ran out", "moves", len(out))
-				return out, nil
-			}
-			if time.Now().After(deadline) {
-				log.FromContext(ctx).V(1).Info("stopping joint move search, out of time", "moves", len(out))
 				return out, nil
 			}
 			m, err := j.evaluate(ctx, append([]*Candidate{n}, set...))

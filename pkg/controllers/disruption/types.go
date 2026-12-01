@@ -58,7 +58,6 @@ const (
 // MethodOptions configure the consolidation methods and the joint generator.
 type MethodOptions struct {
 	delay           *time.Duration
-	jointTimeBudget *time.Duration
 	maxJointSources *int
 	// jointReadyAllowance is the joint moves' ready-no-later allowance.
 	jointReadyAllowance *time.Duration
@@ -83,11 +82,11 @@ func WithDelay(d time.Duration) option.Function[MethodOptions] {
 	}
 }
 
-// WithJointSearch replaces how long the joint generator searches in each pass (2 seconds), and the most nodes a joint
-// move deletes, its in-flight NodeClaim included (8).
-func WithJointSearch(timeBudget time.Duration, maxSources int) option.Function[MethodOptions] {
+// WithMaxJointSources replaces the most nodes a joint move deletes, its in-flight NodeClaim included (8). How long the
+// joint generator searches is bounded only by the pass's generation budget.
+func WithMaxJointSources(maxSources int) option.Function[MethodOptions] {
 	return func(o *MethodOptions) {
-		o.jointTimeBudget, o.maxJointSources = &timeBudget, &maxSources
+		o.maxJointSources = &maxSources
 	}
 }
 
