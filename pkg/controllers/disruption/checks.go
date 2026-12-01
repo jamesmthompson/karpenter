@@ -141,6 +141,11 @@ func (ch Checks) Sources(filter CandidateFilter) Check {
 // Budget: the disruption budgets for the move's reason still cover its sources in each NodePool. As in
 // BuildDisruptionBudgetMapping, only initialized sources count against a budget; for the Unhealthy reason (repair),
 // NotReady nodes don't consume the budget either.
+//
+// The counts it reads are the ones cluster state keeps for each NodePool (state.Cluster.BudgetCount), not a recount:
+// recounting under cluster state's read lock at every read made a 5,000-node pass 70-97% slower. They are right only
+// if every change to cluster state recounts the nodes it touched; the spec "matches a recount after every kind of
+// cluster state change" in state/keys_test.go checks that, and shadow mode recounts at every read.
 func (ch Checks) Budget() Check {
 	c := ch.check(CheckBudget, beforeSteps1And2, func(ctx context.Context, s *Snapshot, m *Move, _ Step) error {
 		budgets, err := s.Budgets(ctx, m.Reason())
