@@ -27,7 +27,7 @@ import (
 )
 
 var _ = Describe("OptionsFromEnv", func() {
-	allVars := []string{planner.EnvJointTimeBudget, planner.EnvMaxJointSources, planner.EnvConsolidationBudget}
+	allVars := []string{planner.EnvJointTimeBudget, planner.EnvMaxJointSources, planner.EnvConsolidationBudget, planner.EnvJointReadyAllowance}
 	setenv := func(name, value string) {
 		Expect(os.Setenv(name, value)).To(Succeed())
 	}
@@ -57,9 +57,11 @@ var _ = Describe("OptionsFromEnv", func() {
 		setenv(planner.EnvJointTimeBudget, "500ms")
 		setenv(planner.EnvMaxJointSources, "3")
 		setenv(planner.EnvConsolidationBudget, "5s")
+		setenv(planner.EnvJointReadyAllowance, "10s")
 		Expect(planner.OptionsFromEnv(planner.DefaultOptions())).To(Equal(planner.Options{
 			JointTimeBudget:         500 * time.Millisecond,
 			MaxJointSources:         3,
+			JointReadyAllowance:     10 * time.Second,
 			ConsolidationTimeBudget: 5 * time.Second,
 		}))
 	})
@@ -82,6 +84,7 @@ var _ = Describe("OptionsFromEnv", func() {
 		Entry("duration without a unit", planner.EnvJointTimeBudget, "2"),
 		Entry("negative duration", planner.EnvJointTimeBudget, "-1s"),
 		Entry("consolidation budget without a unit", planner.EnvConsolidationBudget, "2"),
+		Entry("negative ready allowance", planner.EnvJointReadyAllowance, "-5s"),
 		Entry("integer", planner.EnvMaxJointSources, "eight"),
 		Entry("one source: a joint move deletes an in-flight NodeClaim and a node", planner.EnvMaxJointSources, "1"),
 	)

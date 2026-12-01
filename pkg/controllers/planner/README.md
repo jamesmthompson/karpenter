@@ -72,8 +72,8 @@ stops at the first method that acts.
    still waiting holds back every lower-ranked move it conflicts with until its outcome is known.
 3. The joint generator (`disruption.Joint`) runs after provisioning has acted. Its sources are an in-flight NodeClaim
    (`Snapshot.InFlight`: launched by a provisioning move, not initialized, no reschedulable pod bound to it, not the
-   replacement of a move in the queue) together with underutilized nodes that consolidation accepts. For each
-   in-flight NodeClaim it tries the nodes one at a time and then the first 2, 4, 8, ..., up to `MaxJointSources`
+   replacement of a move in the queue, created no more than `JointReadyAllowance` ago: see ready-no-later) together
+   with underutilized nodes that consolidation accepts. For each in-flight NodeClaim it tries the nodes one at a time and then the first 2, 4, 8, ..., up to `MaxJointSources`
    sources in all, within `JointTimeBudget`. It keeps a move only if every new node takes some of the deleted nodes'
    pods and the new nodes take at least one pending pod; otherwise it is plain consolidation or plain provisioning.
    Its savings are the same formula as consolidation's: the sources' price minus the new nodes' price. The in-flight
@@ -210,6 +210,11 @@ NodePools, instance types, daemonsets and topology itself, as every simulation d
   NodeClaims.
 - **backoff** (1, 2): the move's NodePool is not in drift back-off.
 - **rebootable** (1): a reboot move's NodeClaim is not already rebooting or deleting.
+- **ready-no-later** (1, 2): a joint move's new node would be ready no later than the in-flight NodeClaim it cancels,
+  within `JointReadyAllowance` (5s). The NodeClaim's readiness is estimated as its creation time plus an expected
+  launch time, the new node's as now plus the same figure, so in effect a NodeClaim created more than the allowance
+  ago is not cancelled: the pending pods waiting on it would otherwise wait out its launch and then the whole new one.
+  The joint generator doesn't search such NodeClaims either. It reads the clock, so its pass is never stored.
 - **not-rechecked** (`NotRechecked(why)`): runs before no step. A move must have at least one check, and `NewMove`
   panics without one, so a move that is deliberately not rechecked says so and why.
 
@@ -217,7 +222,7 @@ NodePools, instance types, daemonsets and topology itself, as every simulation d
 |---|---|
 | emptiness (one move per empty node) | sources, budget |
 | single-node and multi-node consolidation | sources, budget, limits, destinations, pods, balanced |
-| joint | sources (the in-flight NodeClaim too), budget, limits, pending, destinations, pods, balanced (every NodePool) |
+| joint | sources (the in-flight NodeClaim too), budget, limits, pending, ready-no-later, destinations, pods, balanced (every NodePool) |
 | drift | sources, budget, backoff |
 | static drift | sources, budget, limits, backoff |
 | repair | sources, budget; limits too when it launches a static replacement; rebootable for a reboot |
@@ -438,6 +443,7 @@ if a value doesn't parse. Unset or empty variables keep the default.
 |---|---|---|---|
 | `JointTimeBudget` | `2s` | `PLANNER_JOINT_TIME_BUDGET` | How long the joint generator searches in each consolidation pass (a Go duration, e.g. `500ms`). |
 | `MaxJointSources` | `8` | `PLANNER_MAX_JOINT_SOURCES` | The most nodes a joint move deletes, its in-flight NodeClaim included (at least 2). |
+| `JointReadyAllowance` | `5s` | `PLANNER_JOINT_READY_ALLOWANCE` | How much later than an in-flight NodeClaim a joint move's new node may be ready (a Go duration). Both are estimated with the same expected launch time, so this is in effect how old an in-flight NodeClaim a joint move may cancel: older ones are left to launch, and their pending pods don't wait for a second launch. |
 | `ConsolidationTimeBudget` | `30s` | `PLANNER_CONSOLIDATION_TIME_BUDGET` | How long emptiness, joint, multi-node and single-node consolidation may generate in each consolidation pass, together, on the real clock (a Go duration; `0` means no bound). A method the budget stops keeps what it found and resumes where it stopped in the next pass. |
 
 The rest is fixed: provisioning always acts first, the consolidation copy always plans every method's moves together,

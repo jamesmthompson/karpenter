@@ -60,6 +60,20 @@ type MethodOptions struct {
 	delay           *time.Duration
 	jointTimeBudget *time.Duration
 	maxJointSources *int
+	// jointReadyAllowance is the joint moves' ready-no-later allowance.
+	jointReadyAllowance *time.Duration
+}
+
+// DefaultJointReadyAllowance is how much later than an in-flight NodeClaim a joint move's new node may be ready, by
+// default (WithJointReadyAllowance).
+const DefaultJointReadyAllowance = 5 * time.Second
+
+// WithJointReadyAllowance replaces how much later than an in-flight NodeClaim a joint move's new node may be ready
+// (DefaultJointReadyAllowance): in effect, how old an in-flight NodeClaim a joint move may cancel.
+func WithJointReadyAllowance(d time.Duration) option.Function[MethodOptions] {
+	return func(o *MethodOptions) {
+		o.jointReadyAllowance = &d
+	}
 }
 
 // WithDelay replaces how long a consolidation method's moves wait before they are first checked (15 seconds).
