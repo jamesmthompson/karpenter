@@ -503,7 +503,13 @@ func (q *Queue) Start(ctx context.Context, m *Move, round *Round) error {
 		return serrors.Wrap(fmt.Errorf("marking disrupted, %w", markDisruptedErr), "command-id", m.ID)
 	}
 	// Update the move to only consider the successfully marked sources.
-	m.keepSources(markedCandidates)
+	// The move is executing: other moves' goroutines read its footprint under the executor's lock, so its actions
+	// change under that lock.
+	if round != nil && round.withExecutorLock != nil {
+		round.withExecutorLock(func() { m.keepSources(markedCandidates) })
+	} else {
+		m.keepSources(markedCandidates)
+	}
 
 	// Step 2 of a move: the sources are tainted. A failing predicate removes the taints and DisruptionReason
 	// conditions, as the queue does when a move fails.

@@ -673,6 +673,9 @@ type Round struct {
 	executing func(self uuid.UUID) sets.Set[string]
 	// claim claims destinations into a move's footprint (Executor.claim).
 	claim func(m *Move, used sets.Set[string], at uint64) error
+	// withExecutorLock runs f under the executor's lock, which other moves' goroutines hold while they read an
+	// executing move's footprint (Executor.claim, executingNodes, budgetHeld, overlapsInflight).
+	withExecutorLock func(f func())
 	// rank is each move's position in the round's ExecutionOrder, and awaiting the moves that will ask for budget and
 	// haven't been admitted yet. The executor's lock guards both.
 	rank     map[*Move]int
