@@ -59,9 +59,19 @@ func MakeConsolidation(clock clock.Clock, cluster *state.Cluster, kubeClient cli
 	return consolidation{Checks: NewChecks(clock, cluster, kubeClient, provisioner, cloudProvider, recorder, queue, nil)}
 }
 
-// totals are the NodePool totals a consolidation method scores its moves against, as they are now.
+// totals are the totals of the Balanced NodePools as they are now. A consolidation method reads only those: its
+// Balanced score approves or rejects a move only in Balanced NodePools (approveBalanced, canPassThreshold), so the
+// other NodePools' totals, whose candidates cost a listing of their nodes, would change nothing.
 func (c *consolidation) totals(ctx context.Context) (map[string]NodePoolTotals, error) {
-	return c.Reader().Totals(ctx, nil)
+	r := c.Reader()
+	pools, err := r.managedNodePools(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return r.Totals(ctx, func(pool string) bool {
+		np, ok := pools[pool]
+		return ok && np.Spec.Disruption.ConsolidationPolicy.IsBalanced()
+	})
 }
 
 // IsConsolidated returns true if nothing has changed since markConsolidated was called.

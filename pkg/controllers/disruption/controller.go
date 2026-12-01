@@ -249,7 +249,7 @@ func (c *Controller) reconcileMoves(ctx context.Context) (reconciler.Result, err
 	defer func() { c.recordGeneration(p.order, p.budget, p.notReached) }()
 	unbudgeted := lo.CountBy(p.order, func(m Method) bool { return !budgeted(m) })
 	for _, m := range p.order[:unbudgeted] {
-		moves, err := p.generate(ctx, m, nil)
+		moves, err := p.generate(ctx, m, planned{}, nil)
 		if err != nil {
 			return generationFailed(m, err)
 		}
@@ -260,24 +260,26 @@ func (c *Controller) reconcileMoves(ctx context.Context) (reconciler.Result, err
 	}
 	firstRound := p.order[:unbudgeted]
 	if rest := p.order[unbudgeted:]; len(rest) > 0 && rest[0].ConsolidationType() == EmptyConsolidationType.Name {
-		moves, err := p.generate(ctx, rest[0], p.plan)
+		moves, err := p.generate(ctx, rest[0], plannedBy(p.plan), nil)
 		if err != nil {
 			return generationFailed(rest[0], err)
 		}
 		p.add(rest[0], moves)
 		firstRound = p.order[:unbudgeted+1]
 	}
+	// What the first round takes is read before it executes: executing a move rewrites it.
 	first := p.plan
+	firstPlanned, firstFootprints := plannedBy(first), lo.Map(first, func(m *Move, _ int) Footprint { return m.Footprint() })
 	executed := make(chan Outcome, 1)
 	go func() { executed <- c.executor.Execute(ctx, first) }()
-	m, err := p.generateTogether(ctx, p.order[len(firstRound):], first)
+	m, err := p.generateTogether(ctx, p.order[len(firstRound):], firstPlanned)
 	if err != nil {
 		<-executed
 		return generationFailed(m, err)
 	}
 	outcome := Outcome{}
 	if second := p.plan[len(first):]; len(second) > 0 {
-		outcome = c.executor.Execute(ctx, second, first...)
+		outcome = c.executor.Execute(ctx, second, firstFootprints...)
 	}
 	outcome = outcome.merge(<-executed)
 	if len(p.plan) == 0 {
@@ -302,7 +304,7 @@ type pass struct {
 // generate runs one method against the budget the moves before leave, under the pass's generation budget if it is
 // budgeted. A budgeted method the generation budget has run out before generates nothing, and is recorded as not
 // reached.
-func (p *pass) generate(ctx context.Context, m Method, before []*Move) ([]*Move, error) {
+func (p *pass) generate(ctx context.Context, m Method, before planned, listing *candidateListing) ([]*Move, error) {
 	p.c.recordRun(fmt.Sprintf("%T", m))
 	if p.budget != nil && budgeted(m) {
 		ctx = withGenerationBudget(ctx, p.budget)
@@ -314,7 +316,7 @@ func (p *pass) generate(ctx context.Context, m Method, before []*Move) ([]*Move,
 			return nil, nil
 		}
 	}
-	return p.c.generateFrom(ctx, m, before)
+	return p.c.generateFrom(ctx, m, before, listing)
 }
 
 // add puts a method's moves in the plan.
@@ -331,18 +333,27 @@ func (p *pass) add(m Method, moves []*Move) {
 // generateTogether generates methods' moves, at once or one after the other (WithParallelGeneration), each against
 // the budget the moves before leave. Their moves join the plan in the methods' order. It returns the method that
 // failed, with its error. Planning writes nothing, so the methods may generate at once.
-func (p *pass) generateTogether(ctx context.Context, methods []Method, before []*Move) (Method, error) {
+func (p *pass) generateTogether(ctx context.Context, methods []Method, before planned) (Method, error) {
 	moves, errs := make([][]*Move, len(methods)), make([]error, len(methods))
+	// The methods start together, so they share one listing of each class's candidates, taken by the first that
+	// needs it: one listing at that moment instead of one each at about the same moment. It decides only which moves
+	// are generated; their checks read the cluster afresh.
+	listings := map[string]*candidateListing{}
+	for _, m := range methods {
+		if listings[m.Class()] == nil {
+			listings[m.Class()] = &candidateListing{reader: p.c.checks().planningReader(), class: m.Class()}
+		}
+	}
 	var wg sync.WaitGroup
 	for i, m := range methods {
 		if !p.c.parallelGeneration {
-			moves[i], errs[i] = p.generate(ctx, m, before)
+			moves[i], errs[i] = p.generate(ctx, m, before, listings[m.Class()])
 			continue
 		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			moves[i], errs[i] = p.generate(ctx, m, before)
+			moves[i], errs[i] = p.generate(ctx, m, before, listings[m.Class()])
 		}()
 	}
 	wg.Wait()
@@ -404,7 +415,7 @@ func passResult(outcome Outcome, methods int) (reconciler.Result, error) {
 // against each NodePool's disruption budget less what the moves before (generated earlier in the pass) need there,
 // and without the nodes those moves remove, so it plans only for what they leave; if they leave no budget anywhere, it
 // doesn't generate.
-func (c *Controller) generateFrom(ctx context.Context, disruption Method, before []*Move) ([]*Move, error) {
+func (c *Controller) generateFrom(ctx context.Context, disruption Method, before planned, listing *candidateListing) ([]*Move, error) {
 	defer metrics.Measure(EvaluationDurationSeconds, map[string]string{
 		metrics.ReasonLabel:    strings.ToLower(string(disruption.Reason())),
 		ConsolidationTypeLabel: disruption.ConsolidationType(),
@@ -424,15 +435,16 @@ func (c *Controller) generateFrom(ctx context.Context, disruption Method, before
 			return nil, nil
 		}
 	}
-	candidates, err := s.Candidates(ctx, disruption.Class(), disruption.ShouldDisrupt)
+	if listing == nil {
+		listing = &candidateListing{reader: s, class: disruption.Class()}
+	}
+	all, err := listing.candidates(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("determining candidates, %w", err)
 	}
+	candidates := lo.Filter(all, func(c *Candidate, _ int) bool { return disruption.ShouldDisrupt(ctx, c) })
 	if budgeted(disruption) {
-		taken := sets.New(lo.FlatMap(before, func(m *Move, _ int) []string {
-			return lo.Map(m.Sources(), func(c *Candidate, _ int) string { return NodeKey(c.StateNode) })
-		})...)
-		candidates = lo.Reject(candidates, func(c *Candidate, _ int) bool { return taken.Has(NodeKey(c.StateNode)) })
+		candidates = lo.Reject(candidates, func(c *Candidate, _ int) bool { return before.nodes.Has(NodeKey(c.StateNode)) })
 	}
 	EligibleNodes.Set(float64(len(candidates)), map[string]string{
 		metrics.ReasonLabel: strings.ToLower(string(disruption.Reason())),
@@ -447,15 +459,47 @@ func (c *Controller) generateFrom(ctx context.Context, disruption Method, before
 	return lo.Filter(moves, func(m *Move, _ int) bool { return m.Decision() != NoOpDecision }), nil
 }
 
-// budgetsLeft is each NodePool's budget less what moves need there (budgetNeed), at least 0. Moves of every reason
-// count, as a node being disrupted counts against every reason's budget.
-func budgetsLeft(budgets map[string]int, moves []*Move) map[string]int {
-	left := maps.Clone(budgets)
+// candidateListing lists a class's candidates once, for every method given it (Reader.Candidates with no filter).
+type candidateListing struct {
+	reader *Reader
+	class  string
+	once   sync.Once
+	all    []*Candidate
+	err    error
+}
+
+func (l *candidateListing) candidates(ctx context.Context) ([]*Candidate, error) {
+	l.once.Do(func() { l.all, l.err = l.reader.Candidates(ctx, l.class, nil) })
+	return l.all, l.err
+}
+
+// planned is what moves generated earlier in the pass take: the disruptions they need from each NodePool's budget
+// (budgetNeed) and the nodes they remove. Moves of every reason count, as a node being disrupted counts against every
+// reason's budget.
+type planned struct {
+	need  map[string]int
+	nodes sets.Set[string]
+}
+
+func plannedBy(moves []*Move) planned {
+	out := planned{need: map[string]int{}, nodes: sets.New[string]()}
 	for _, m := range moves {
 		for pool, n := range budgetNeed(m.Sources()) {
-			if _, ok := left[pool]; ok {
-				left[pool] = max(left[pool]-n, 0)
-			}
+			out.need[pool] += n
+		}
+		for _, src := range m.Sources() {
+			out.nodes.Insert(NodeKey(src.StateNode))
+		}
+	}
+	return out
+}
+
+// budgetsLeft is each NodePool's budget less what the moves before need there, at least 0.
+func budgetsLeft(budgets map[string]int, before planned) map[string]int {
+	left := maps.Clone(budgets)
+	for pool, n := range before.need {
+		if _, ok := left[pool]; ok {
+			left[pool] = max(left[pool]-n, 0)
 		}
 	}
 	return left

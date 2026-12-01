@@ -192,7 +192,7 @@ func New(clk clock.Clock, kubeClient client.Client, cluster *state.Cluster, prov
 func (p *Planner) Provisioning() *ProvisioningCopy { return p.provisioning }
 
 // Execute runs moves on the executor shared with the disruption controller, which scores and orders them.
-func (p *Planner) Execute(ctx context.Context, moves []*disruption.Move, earlier ...*disruption.Move) disruption.Outcome {
+func (p *Planner) Execute(ctx context.Context, moves []*disruption.Move, earlier ...disruption.Footprint) disruption.Outcome {
 	return p.executor.Execute(ctx, moves, earlier...)
 }
 

@@ -104,10 +104,10 @@ func (o Outcome) String() string {
 //     something), is deferred. A move that shares a node or pod only with moves their predicates stopped is still
 //     tried: it is the stopped move's fallback.
 //
-// earlier are the moves of plans the executor was given before this one, which may still be executing: a move that
-// shares a node or pod with any of them is deferred, and they get budget first (admit). Moves that share no node, pod
+// earlier are the footprints of moves of plans the executor was given before this one, which may still be executing:
+// a move that shares a node or pod with any of them is deferred. Those moves get budget first (admit). Moves that share no node, pod
 // or rechecked limits run in parallel, as far as their NodePools' disruption budgets allow.
-func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...*Move) Outcome {
+func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...Footprint) Outcome {
 	round := e.newRound()
 	ordered := e.order(ctx, round, moves)
 	deps := dependencies(ordered, earlier)
@@ -159,10 +159,9 @@ type moveDependencies struct {
 
 // dependencies computes the moves' dependencies from their footprints as planned. They are computed before anything
 // runs, because running a move adds the destinations it claims to its footprint.
-func dependencies(ordered, before []*Move) moveDependencies {
+func dependencies(ordered []*Move, beforeFootprints []Footprint) moveDependencies {
 	d := moveDependencies{waitFor: make([][]int, len(ordered)), conflictsWith: make([][]int, len(ordered)), blocked: make([]bool, len(ordered))}
 	footprints := lo.Map(ordered, func(m *Move, _ int) Footprint { return m.Footprint() })
-	beforeFootprints := lo.Map(before, func(m *Move, _ int) Footprint { return m.Footprint() })
 	for i, f := range footprints {
 		d.blocked[i] = lo.SomeBy(beforeFootprints, func(b Footprint) bool { return b.SharesNodesOrPods(f) })
 		for j, prev := range footprints[:i] {

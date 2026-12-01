@@ -204,7 +204,9 @@ func (j *Joint) evaluate(ctx context.Context, sources []*Candidate) (*Move, erro
 	if m.Savings() <= 0 {
 		return nil, reject("saves %.4f/h after capping instance types", m.Savings())
 	}
-	totals, err := j.totals(ctx)
+	// The score reads the totals of the NodePools the move deletes from, and only those.
+	pools := poolShares(m.Sources())
+	totals, err := j.Reader().Totals(ctx, func(pool string) bool { _, ok := pools[pool]; return ok })
 	if err != nil {
 		return nil, err
 	}

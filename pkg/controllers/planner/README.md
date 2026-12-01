@@ -257,7 +257,10 @@ cache may only save work; it never changes an answer.
 - **Each method plans from the cluster as it is when it starts.** A method lists its candidates, and multi-node and
   single-node consolidation their NodePool totals and joint its in-flight NodeClaims, through the same reader the
   checks use, when it starts generating, as today each method lists its candidates when it runs. A listing reads the
-  clock once, so every candidate it lists gets the same disruption cost. Planning decides which moves exist, never
+  clock once, so every candidate it lists gets the same disruption cost. Joint, multi-node and single-node
+  consolidation start together, so they share one listing of their class's candidates, taken by the first that needs
+  it, and each filters it. Consolidation methods compute totals only for the Balanced NodePools, the only ones their
+  Balanced score reads; a joint move only for the NodePools it deletes from. Planning decides which moves exist, never
   whether one is safe: each move's checks run against the cluster as it is before its steps. Across passes,
   generation keeps only where a stopped method resumes and the multi-node skip below; neither reaches a check.
 - **One generation shortcut reads a change log.** Multi-node consolidation skips a search whose candidates (each node

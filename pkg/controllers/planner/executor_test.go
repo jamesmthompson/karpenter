@@ -129,7 +129,7 @@ var _ = Describe("Executor", func() {
 		earlier := pl.Execute(ctx, []*disruption.Move{drift})
 		Expect(earlier.Started).To(HaveLen(1))
 		conflicting, independent := fakeMove("conflicting", []string{"n1"}, pass), fakeMove("independent", []string{"n2"}, pass)
-		out := pl.Execute(ctx, []*disruption.Move{conflicting, independent}, drift)
+		out := pl.Execute(ctx, []*disruption.Move{conflicting, independent}, drift.Footprint())
 		Expect(out.Started).To(ConsistOf(independent))
 		Expect(out.Deferred).To(ConsistOf(conflicting))
 	})
