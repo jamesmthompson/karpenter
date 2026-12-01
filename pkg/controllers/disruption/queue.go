@@ -654,14 +654,9 @@ func (q *Queue) completeMove(m *Move) {
 	q.cluster.Changed(queueKeys(m)...)
 }
 
-// queueKeys are the keys a move entering or leaving the queue changes: its waiting sources' membership (HasAny) and
-// its launches' being launched (IsLaunching).
+// queueKeys are the keys a move entering or leaving the queue changes: its waiting sources' membership (HasAny).
 func queueKeys(m *Move) []state.Key {
-	keys := lo.Map(m.waiting(), func(c *Candidate, _ int) state.Key { return state.QueueKey(c.ProviderID()) })
-	for _, r := range m.Launches() {
-		keys = append(keys, state.LaunchingKey(r.Name))
-	}
-	return keys
+	return lo.Map(m.waiting(), func(c *Candidate, _ int) state.Key { return state.QueueKey(c.ProviderID()) })
 }
 
 func (q *Queue) IsEmpty() bool {

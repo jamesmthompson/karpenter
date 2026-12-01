@@ -127,8 +127,6 @@ func (c *Controller) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 
 	c.instanceTypeStore.UpdateStore(temporaryStore)
 	c.clusterState.MarkUnconsolidated()
-	// Overlays change instance types' capacity and prices.
-	c.clusterState.Changed(state.InstanceTypesKey, state.PricingKey)
 
 	// If some NodePools failed to resolve instance types, return the
 	// aggregated errors so controller-runtime logs them via its standard

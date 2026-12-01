@@ -26,12 +26,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
-	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -67,16 +65,6 @@ type view struct {
 	entries map[viewKey]*entry
 	// computing are the values being computed now: a reader of one waits for it instead of computing it again.
 	computing map[viewKey]chan struct{}
-
-	// syncMu guards what sync last saw of inputs whose informers aren't running.
-	syncMu    sync.Mutex
-	seenPools map[string]string
-	seenPDBs  map[types.NamespacedName]seenPDB
-}
-
-type seenPDB struct {
-	resourceVersion string
-	generation      int64
 }
 
 var sharedViews sync.Map // *state.Cluster -> *view
@@ -158,8 +146,10 @@ type Snapshot struct {
 	executing func(self uuid.UUID) sets.Set[string]
 	// dry marks a snapshot that shadow mode reruns a check against: the check must not change the move.
 	dry bool
-	// claimer claims destinations for an execution round's snapshot (Executor.claim).
+	// claimer claims destinations for an execution round's snapshot (Executor.claim), and claims is the number of
+	// claims made so far, which a destinations check reads before its simulation.
 	claimer func(m *Move, used sets.Set[string], at uint64) error
+	claims  func() uint64
 }
 
 type poolUsage struct {
@@ -612,81 +602,15 @@ func (s *Snapshot) NodeClaim(ctx context.Context, name string) (*v1.NodeClaim, e
 	return nc, nil
 }
 
-// sync records changes to NodePools and PDBs whose informers aren't running (state.Cluster.Tracks), by listing them
-// and comparing what it saw last time, so that results that read them see their changes. In the operator both
-// informers run and sync lists nothing.
-func (v *view) sync(ctx context.Context, kubeClient client.Client) {
-	if v.frozen {
-		return
-	}
-	v.syncMu.Lock()
-	defer v.syncMu.Unlock()
-	if !v.cluster.Tracks(state.KindNodePoolSpec) {
-		list := &v1.NodePoolList{}
-		if err := kubeClient.List(ctx, list, client.UnsafeDisableDeepCopy); err != nil {
-			log.FromContext(ctx).V(1).Error(err, "listing nodepools")
-			v.cluster.Changed(state.NodePoolSpecKey("*"))
-		} else {
-			seen := make(map[string]string, len(list.Items))
-			var keys []state.Key
-			for i := range list.Items {
-				np := &list.Items[i]
-				seen[np.Name] = np.ResourceVersion
-				if v.seenPools[np.Name] != np.ResourceVersion {
-					keys = append(keys, state.NodePoolSpecKey(np.Name))
-				}
-			}
-			for name := range v.seenPools {
-				if _, ok := seen[name]; !ok {
-					keys = append(keys, state.NodePoolSpecKey(name))
-				}
-			}
-			if v.seenPools == nil || len(keys) > 0 {
-				v.cluster.Changed(append(keys, state.NodePoolSpecKey("*"))...)
-			}
-			v.seenPools = seen
-		}
-	}
-	if !v.cluster.Tracks(state.KindPDB) {
-		list := &policyv1.PodDisruptionBudgetList{}
-		if err := kubeClient.List(ctx, list, client.UnsafeDisableDeepCopy); err != nil {
-			log.FromContext(ctx).V(1).Error(err, "listing poddisruptionbudgets")
-			v.cluster.Changed(state.PDBKey(types.NamespacedName{Name: "*"}))
-			return
-		}
-		seen := make(map[types.NamespacedName]seenPDB, len(list.Items))
-		var keys []state.Key
-		for i := range list.Items {
-			p := &list.Items[i]
-			nn := client.ObjectKeyFromObject(p)
-			seen[nn] = seenPDB{resourceVersion: p.ResourceVersion, generation: p.Generation}
-			old, ok := v.seenPDBs[nn]
-			if !ok || old.generation != p.Generation {
-				keys = append(keys, state.PDBKey(nn), state.PDBInNamespaceKey(nn.Namespace))
-			} else if old.resourceVersion != p.ResourceVersion {
-				keys = append(keys, state.PDBKey(nn))
-			}
-		}
-		for nn := range v.seenPDBs {
-			if _, ok := seen[nn]; !ok {
-				keys = append(keys, state.PDBKey(nn), state.PDBInNamespaceKey(nn.Namespace))
-			}
-		}
-		if v.seenPDBs == nil || len(keys) > 0 {
-			v.cluster.Changed(append(keys, state.PDBKey(types.NamespacedName{Name: "*"}))...)
-		}
-		v.seenPDBs = seen
-	}
-}
-
 // Round is one execution round: one call to Executor.Execute. Every check in the round reads the shared view with the
 // clock fixed at the round's start; the plan's wait starts the round again.
 type Round struct {
 	checks Checks
 	// executing returns the existing nodes the moves executing now, other than the given one, use.
 	executing func(self uuid.UUID) sets.Set[string]
-	// claim claims destinations into a move's footprint (Executor.claim).
-	claim func(m *Move, used sets.Set[string], at uint64) error
+	// claim claims destinations into a move's footprint (Executor.claim), and claimCount is the number of claims made.
+	claim      func(m *Move, used sets.Set[string], at uint64) error
+	claimCount func() uint64
 	// withExecutorLock runs f under the executor's lock, which other moves' goroutines hold while they read an
 	// executing move's footprint (Executor.claim, executingNodes, budgetHeld, overlapsInflight).
 	withExecutorLock func(f func())
@@ -707,12 +631,20 @@ func (r *Round) Snapshot(ctx context.Context) *Snapshot {
 		return nil
 	}
 	s := r.checks.Snapshot()
-	s.v.sync(ctx, r.checks.kubeClient)
 	if r.executing != nil {
 		s.executing = r.executing
 	}
 	s.claimer = r.claim
+	s.claims = r.claimCount
 	return s
+}
+
+// claimCount returns the number of claims the round's executor has made, or 0 outside a round.
+func (s *Snapshot) claimCount() uint64 {
+	if s.claims == nil {
+		return 0
+	}
+	return s.claims()
 }
 
 // claim claims the existing nodes a destinations check placed a move's pods on into its footprint. An execution

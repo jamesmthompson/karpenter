@@ -50,8 +50,9 @@ type Executor struct {
 	mu       sync.Mutex
 	cond     *sync.Cond
 	inflight map[uuid.UUID]*Move
-	// claimedAt is the cluster state version at which each node was last claimed into an executing move's footprint
-	// (claim). It is cleared when no move is executing, since only executing moves check.
+	// claims counts the claims made (claim), and claimedAt is the count at which each node was last claimed into an
+	// executing move's footprint. claimedAt is cleared when no move is executing, since only executing moves check.
+	claims    uint64
 	claimedAt map[string]uint64
 }
 
@@ -103,6 +104,7 @@ func (o Outcome) String() string {
 func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...Outcome) Outcome {
 	round := newRound(e.checks, e.executingNodes)
 	round.claim = e.claim
+	round.claimCount = e.claimCount
 	round.withExecutorLock = func(f func()) {
 		e.mu.Lock()
 		defer e.mu.Unlock()
@@ -262,10 +264,10 @@ func (e *Executor) check(ctx context.Context, round *Round, m *Move) error {
 	return m.Check(ctx, round.Snapshot(ctx), StepTaint)
 }
 
-// claim is the optimistic claim a destinations check makes before step 1: under the executor's lock, it refuses nodes
-// another executing move uses (the move stops) and nodes claimed since the check's simulation began at version at
-// (the check runs again), and otherwise claims the nodes into the move's footprint. Destinations checks run in
-// parallel; only this is serialized.
+// claim is the optimistic claim a destinations check makes before steps 1 and 2: under the executor's lock, it refuses
+// nodes another executing move uses (the move stops) and nodes claimed after the check's simulation began, when the
+// claim count was at (the check runs again), and otherwise claims the nodes into the move's footprint. Destinations
+// checks run in parallel; only this is serialized.
 func (e *Executor) claim(m *Move, used sets.Set[string], at uint64) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -281,12 +283,19 @@ func (e *Executor) claim(m *Move, used sets.Set[string], at uint64) error {
 	if since := lo.Filter(sets.List(used), func(n string, _ int) bool { return e.claimedAt[n] > at }); len(since) > 0 {
 		return &claimedSinceError{nodes: since}
 	}
-	v := e.checks.cluster.Version()
+	e.claims++
 	for n := range used {
-		e.claimedAt[n] = v
+		e.claimedAt[n] = e.claims
 	}
 	m.Claim(used)
 	return nil
+}
+
+// claimCount returns the number of claims made so far.
+func (e *Executor) claimCount() uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.claims
 }
 
 // executingNodes returns the existing nodes the moves executing now, other than self, use.
