@@ -22,7 +22,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/google/uuid"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -50,16 +49,12 @@ import (
 type Reader struct {
 	ch       Checks
 	recorder events.Recorder
-	// executing returns the existing nodes the moves executing now, other than the given one, use. An execution
-	// round's reader has the executor's (Round.Reader).
-	executing func(self uuid.UUID) sets.Set[string]
 	// dry marks a reader that shadow mode reruns a check with: the check claims nothing and records nothing in the
 	// move.
 	dry bool
-	// claimer claims destinations for an execution round's reader (Executor.claim), and claims is the number of
-	// claims made so far, which a destinations check reads before its simulation.
-	claimer func(m *Move, used sets.Set[string], at uint64) error
-	claims  func() uint64
+	// exec is the executor whose moves the reader's checks run for (Executor.reader), through which a destinations
+	// check claims; nil outside the executor (step 3, planning, specs), where nothing else executes.
+	exec *Executor
 }
 
 type nodePools struct {
@@ -69,7 +64,7 @@ type nodePools struct {
 
 // Reader returns a reader for checks. It publishes no events: rechecking a move is not planning it.
 func (ch Checks) Reader() *Reader {
-	return &Reader{ch: ch, recorder: discardEvents{}, executing: func(uuid.UUID) sets.Set[string] { return sets.New[string]() }}
+	return &Reader{ch: ch, recorder: discardEvents{}}
 }
 
 // planningReader returns a reader for planning, which publishes events (Blocked, Unconsolidatable) as today.
@@ -389,57 +384,22 @@ func (s *Reader) NodeClaim(ctx context.Context, name string) (*v1.NodeClaim, err
 	return nc, nil
 }
 
-// Round is one execution round: one call to Executor.Execute. Its readers claim through the executor.
-type Round struct {
-	checks Checks
-	// executing returns the existing nodes the moves executing now, other than the given one, use.
-	executing func(self uuid.UUID) sets.Set[string]
-	// claim claims destinations into a move's footprint (Executor.claim), and claimCount is the number of claims made.
-	claim      func(m *Move, used sets.Set[string], at uint64) error
-	claimCount func() uint64
-	// withExecutorLock runs f under the executor's lock, which other moves' goroutines hold while they read an
-	// executing move's footprint (Executor.claim, executingNodes, budgetHeld, overlapsInflight).
-	withExecutorLock func(f func())
-}
-
-func newRound(checks Checks, executing func(self uuid.UUID) sets.Set[string]) *Round {
-	return &Round{checks: checks, executing: executing}
-}
-
-// Reader returns a reader for the round's checks, which claim through the executor. A nil round has none.
-func (r *Round) Reader(ctx context.Context) *Reader {
-	if r == nil {
-		return nil
-	}
-	s := r.checks.Reader()
-	if r.executing != nil {
-		s.executing = r.executing
-	}
-	s.claimer = r.claim
-	s.claims = r.claimCount
-	return s
-}
-
-// claimCount returns the number of claims the round's executor has made, or 0 outside a round.
+// claimCount returns the number of claims the reader's executor has made, or 0 outside the executor.
 func (s *Reader) claimCount() uint64 {
-	if s.claims == nil {
+	if s.exec == nil {
 		return 0
 	}
-	return s.claims()
+	return s.exec.claimCount()
 }
 
-// claim claims the existing nodes a destinations check placed a move's pods on into its footprint. An execution
-// round's readers claim through the executor (Executor.claim); outside a round nothing else executes. A dry reader
-// claims nothing.
+// claim claims the existing nodes a destinations check placed a move's pods on into its footprint, through the
+// reader's executor (Executor.claim); outside the executor nothing else executes. A dry reader claims nothing.
 func (s *Reader) claim(m *Move, used sets.Set[string], at uint64) error {
 	if s.dry {
 		return nil
 	}
-	if s.claimer != nil {
-		return s.claimer(m, used, at)
-	}
-	if taken := used.Intersection(s.executing(m.ID)); taken.Len() > 0 {
-		return failed(&claimRefusedError{fmt.Errorf("the move's pods were placed on nodes another executing move is using: %v", sets.List(taken))})
+	if s.exec != nil {
+		return s.exec.claim(m, used, at)
 	}
 	m.Claim(used)
 	return nil

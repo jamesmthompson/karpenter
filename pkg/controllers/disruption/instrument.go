@@ -113,7 +113,7 @@ func shadowCheckFailed(ctx context.Context, s *Reader, m *Move, c Check, step St
 		return
 	}
 	fresh := s.ch.Reader()
-	fresh.executing, fresh.dry = s.executing, true
+	fresh.dry = true
 	shadowCompared.Add(1)
 	if c.Run(ctx, fresh, m, step) == nil {
 		shadowMismatch("check %s of move %s before step %s failed (%v), a fresh check passes", c.Name, m.ID, step, err)

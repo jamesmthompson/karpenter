@@ -461,11 +461,11 @@ func (q *Queue) unmarkDisrupted(ctx context.Context, m *Move, err error) error {
 //     nothing, so they don't wait for the new nodes) and nominates the destinations; then the move is queued to wait
 //     for its new nodes and delete its other sources (step 3).
 //
-// The executor has already checked the step-1 predicate. round is the execution round the move runs in; its step-2
-// checks read the round's snapshot of the shared view, or the view with the clock as it is if round is nil.
+// The executor exec has already checked the step-1 predicate. The step-2 checks read the cluster through exec's
+// reader, so a destinations check claims through exec; with a nil exec (specs) they read through their own Checks.
 //
 //nolint:gocyclo
-func (q *Queue) Start(ctx context.Context, m *Move, round *Round) error {
+func (q *Queue) Start(ctx context.Context, m *Move, exec *Executor) error {
 	sources := m.Sources()
 	if len(sources) == 0 {
 		// A provisioning move: record its bind-pod actions as scheduling decisions, nominate their existing nodes, and
@@ -505,15 +505,11 @@ func (q *Queue) Start(ctx context.Context, m *Move, round *Round) error {
 	// Update the move to only consider the successfully marked sources.
 	// The move is executing: other moves' goroutines read its footprint under the executor's lock, so its actions
 	// change under that lock.
-	if round != nil && round.withExecutorLock != nil {
-		round.withExecutorLock(func() { m.keepSources(markedCandidates) })
-	} else {
-		m.keepSources(markedCandidates)
-	}
+	exec.withLock(func() { m.keepSources(markedCandidates) })
 
 	// Step 2 of a move: the sources are tainted. A failing predicate removes the taints and DisruptionReason
 	// conditions, as the queue does when a move fails.
-	if err := m.Check(ctx, round.Reader(ctx), StepLaunch); err != nil {
+	if err := m.Check(ctx, exec.reader(), StepLaunch); err != nil {
 		return q.unmarkDisrupted(ctx, m, err)
 	}
 	if err := q.reserveStaticNodes(ctx, m); err != nil {

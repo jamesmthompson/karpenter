@@ -63,7 +63,7 @@ type Executor struct {
 	awaiting map[*Move]bool
 }
 
-// NewExecutor returns an executor whose rounds take their snapshots with checks.
+// NewExecutor returns an executor whose checks read the cluster with checks' clients.
 func NewExecutor(checks Checks) *Executor {
 	e := &Executor{checks: checks, inflight: map[uuid.UUID]*Move{}, claimedAt: map[string]uint64{}, rank: map[*Move]int{}, awaiting: map[*Move]bool{}}
 	e.cond = sync.NewCond(&e.mu)
@@ -116,43 +116,52 @@ func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...Footpr
 // rankedPlan is a plan the executor has ranked (order) and not yet run.
 type rankedPlan struct {
 	e       *Executor
-	round   *Round
 	ordered []*Move
 }
 
 // ranked ranks a plan's moves, so that they get budget ahead of the plans ranked after it, and returns it to execute.
 func (e *Executor) ranked(ctx context.Context, moves []*Move) rankedPlan {
-	round := e.newRound()
-	return rankedPlan{e: e, round: round, ordered: e.order(ctx, round, moves)}
+	return rankedPlan{e: e, ordered: e.order(ctx, moves)}
 }
 
 func (p rankedPlan) execute(ctx context.Context, earlier ...Footprint) Outcome {
 	deps := dependencies(p.ordered, earlier)
-	errs, deferred := p.e.runAll(ctx, p.round, p.ordered, deps)
+	errs, deferred := p.e.runAll(ctx, p.ordered, deps)
 	return p.e.outcome(ctx, p.ordered, errs, deferred)
 }
 
-func (e *Executor) newRound() *Round {
-	round := newRound(e.checks, e.executingNodes)
-	round.claim = e.claim
-	round.claimCount = e.claimCount
-	round.withExecutorLock = func(f func()) {
-		e.mu.Lock()
-		defer e.mu.Unlock()
-		f()
+// reader returns a reader whose destinations checks claim through the executor. A nil executor's is nil: checks then
+// read through their own Checks (Check.from).
+func (e *Executor) reader() *Reader {
+	if e == nil {
+		return nil
 	}
-	return round
+	s := e.checks.Reader()
+	s.exec = e
+	return s
+}
+
+// withLock runs f under the executor's lock, which other moves' goroutines hold while they read an executing move's
+// footprint (claim, budgetHeld, overlapsInflight). With no executor it runs f.
+func (e *Executor) withLock(f func()) {
+	if e == nil {
+		f()
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	f()
 }
 
 // order scores the moves with the cost bit that tie in savings against the NodePools' totals now, puts them in ExecutionOrder, and
 // records each move's rank. Budget goes to moves in rank order: a move that will ask for budget awaits admission until
 // it is admitted or gives up, and lower-ranked moves leave room for it (admit).
-func (e *Executor) order(ctx context.Context, round *Round, moves []*Move) []*Move {
+func (e *Executor) order(ctx context.Context, moves []*Move) []*Move {
 	// ExecutionOrder reads a move's score only to break a tie in savings, so only moves that tie are scored, against
 	// the totals of the NodePools they delete from: the order is the one scoring every move gives.
 	if tied := tiedOnSavings(moves); len(tied) > 0 {
 		pools := sets.New(lo.FlatMap(tied, func(m *Move, _ int) []string { return lo.Keys(poolShares(m.Sources())) })...)
-		if totals, err := round.Reader(ctx).Totals(ctx, pools.Has); err == nil {
+		if totals, err := e.reader().Totals(ctx, pools.Has); err == nil {
 			score(tied, totals)
 		}
 	}
@@ -200,7 +209,7 @@ func dependencies(ordered []*Move, beforeFootprints []Footprint) moveDependencie
 // overlaps; it is deferred if one it conflicts with started or failed, or if it conflicts with a move of an earlier
 // plan. A move with a delay then waits out its delay (waitDelay). It returns each move's error and whether it was
 // deferred.
-func (e *Executor) runAll(ctx context.Context, round *Round, ordered []*Move, deps moveDependencies) ([]error, []bool) {
+func (e *Executor) runAll(ctx context.Context, ordered []*Move, deps moveDependencies) ([]error, []bool) {
 	errs, deferred := make([]error, len(ordered)), make([]bool, len(ordered))
 	done := lo.Times(len(ordered), func(int) chan struct{} { return make(chan struct{}) })
 	var wg sync.WaitGroup
@@ -209,7 +218,7 @@ func (e *Executor) runAll(ctx context.Context, round *Round, ordered []*Move, de
 		go func() {
 			defer wg.Done()
 			defer close(done[i])
-			defer e.stopAwaiting(round, m)
+			defer e.stopAwaiting(m)
 			for _, j := range deps.waitFor[i] {
 				<-done[j]
 			}
@@ -225,7 +234,7 @@ func (e *Executor) runAll(ctx context.Context, round *Round, ordered []*Move, de
 					return
 				}
 			}
-			errs[i] = e.run(ctx, round, m)
+			errs[i] = e.run(ctx, m)
 		}()
 	}
 	wg.Wait()
@@ -275,21 +284,21 @@ func (e *Executor) waitDelay(ctx context.Context, m *Move) error {
 }
 
 // run executes one move's steps 1 and 2 (and hands step 3 to the queue).
-func (e *Executor) run(ctx context.Context, round *Round, m *Move) error {
+func (e *Executor) run(ctx context.Context, m *Move) error {
 	// A move that is not rechecked acts on its simulation at once, as today's provisioning does: it waits for nothing.
 	if !rechecked(m) {
-		return e.queue().Start(ctx, m, round)
+		return e.queue().Start(ctx, m, e)
 	}
-	if err := e.admit(ctx, round, m); err != nil {
+	if err := e.admit(ctx, m); err != nil {
 		return err
 	}
 	defer e.release(m)
 	// Step 1 of a move: nothing has been written yet, so a failing predicate needs no cleanup.
-	if err := e.check(ctx, round, m); err != nil {
+	if err := e.check(ctx, m); err != nil {
 		return err
 	}
 	// The queue executes the move's actions, and evaluates the predicate before its two later steps.
-	return e.queue().Start(ctx, m, round)
+	return e.queue().Start(ctx, m, e)
 }
 
 func (e *Executor) queue() *Queue { return e.checks.queue }
@@ -308,11 +317,11 @@ func (e *Executor) reportStopped(m *Move, err error) {
 // check evaluates the move's predicate before step 1. Moves are checked in parallel; a destinations check claims the
 // nodes it placed the move's pods on through claim, so two moves can't both count the same free capacity on a node
 // neither footprint lists.
-func (e *Executor) check(ctx context.Context, round *Round, m *Move) error {
+func (e *Executor) check(ctx context.Context, m *Move) error {
 	if !runsBefore(m.Predicate, StepTaint) {
 		return nil
 	}
-	return m.Check(ctx, round.Reader(ctx), StepTaint)
+	return m.Check(ctx, e.reader(), StepTaint)
 }
 
 // claim is the optimistic claim a destinations check makes before steps 1 and 2: under the executor's lock, it refuses
@@ -349,26 +358,13 @@ func (e *Executor) claimCount() uint64 {
 	return e.claims
 }
 
-// executingNodes returns the existing nodes the moves executing now, other than self, use.
-func (e *Executor) executingNodes(self uuid.UUID) sets.Set[string] {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	out := sets.New[string]()
-	for id, other := range e.inflight {
-		if id != self {
-			out = out.Union(other.Footprint().Nodes())
-		}
-	}
-	return out
-}
-
 // rechecked reports whether a move has a check before step 1 or 2.
 func rechecked(m *Move) bool {
 	return runsBefore(m.Predicate, StepTaint) || runsBefore(m.Predicate, StepLaunch)
 }
 
 // stopAwaiting records that m no longer awaits admission: it was admitted, deferred or gave up.
-func (e *Executor) stopAwaiting(round *Round, m *Move) {
+func (e *Executor) stopAwaiting(m *Move) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	delete(e.rank, m)
@@ -391,9 +387,9 @@ func (e *Executor) stopAwaiting(round *Round, m *Move) {
 //
 // If a NodePool's budget is used up and no executing or higher-ranked awaiting move holds any of it, m runs anyway,
 // and its budget check stops it.
-func (e *Executor) admit(ctx context.Context, round *Round, m *Move) error {
+func (e *Executor) admit(ctx context.Context, m *Move) error {
 	need := budgetNeed(m.Sources())
-	r := round.Reader(ctx)
+	r := e.reader()
 	for {
 		var pools map[string]*v1.NodePool
 		if len(need) > 0 {
@@ -405,7 +401,7 @@ func (e *Executor) admit(ctx context.Context, round *Round, m *Move) error {
 		}
 		e.mu.Lock()
 		budgets := r.budgetsOf(pools, m.Reason())
-		held := e.budgetHeld(round, m)
+		held := e.budgetHeld(m)
 		blocked := e.overlapsInflight(m) || lo.SomeBy(lo.Entries(need), func(n lo.Entry[string, int]) bool {
 			return held[n.Key] > 0 && budgets[n.Key].left()-held[n.Key] < n.Value
 		})
@@ -425,7 +421,7 @@ func (e *Executor) admit(ctx context.Context, round *Round, m *Move) error {
 
 // budgetHeld is how many disruptions the executing moves, and the moves ahead of m that still await admission, take
 // from each NodePool's budget.
-func (e *Executor) budgetHeld(round *Round, m *Move) map[string]int {
+func (e *Executor) budgetHeld(m *Move) map[string]int {
 	held := map[string]int{}
 	add := func(other *Move) {
 		for pool, n := range budgetNeed(other.Sources()) {

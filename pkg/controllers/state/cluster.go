@@ -119,17 +119,6 @@ func (c *Cluster) DeepCopyNode(providerID string) *StateNode {
 	return nil
 }
 
-// NodeMembers returns the provider ID of every state node with its NodePool ("" for none), without copying nodes.
-func (c *Cluster) NodeMembers() map[string]string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	out := make(map[string]string, len(c.nodes))
-	for id, n := range c.nodes {
-		out[id] = n.Labels()[v1.NodePoolLabelKey]
-	}
-	return out
-}
-
 type ClusterOptions struct {
 	repairPolicyMatcher *health.RepairPolicyMatcher
 }

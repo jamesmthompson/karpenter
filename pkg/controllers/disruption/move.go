@@ -351,7 +351,7 @@ func SumDisruptionCost(candidates []*Candidate) float64 {
 }
 
 // keepSources drops the remove-node actions of sources not in keep, and the unbind-pod and bind-pod actions of their
-// pods. While the move executes, the queue calls it under the executor's lock (Round.withExecutorLock), the lock under
+// pods. While the move executes, the queue calls it under the executor's lock (Executor.withLock), the lock under
 // which other moves read its footprint.
 func (m *Move) keepSources(keep []*Candidate) {
 	kept := sets.New(lo.Map(keep, func(c *Candidate, _ int) string { return NodeKey(c.StateNode) })...)
