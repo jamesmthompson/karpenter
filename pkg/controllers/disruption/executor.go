@@ -25,6 +25,8 @@ import (
 	"github.com/samber/lo"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 )
 
 // Executor carries out moves (stages 3 and 4): it scores and orders a plan's moves, tries them in that order, and
@@ -363,28 +365,34 @@ func (e *Executor) stopAwaiting(round *Round, m *Move) {
 
 // admit blocks until m can run alongside the moves executing now, then records it as executing. It can run when no
 // executing move shares a node or pod with it or rechecks the same NodePool's limits, and every NodePool it removes
-// nodes from has budget left for it after the shares of the executing moves and of the higher-ranked moves of the
-// round still awaiting admission. So budget goes to moves in rank order, and moves that fit run together. Shares of
-// every reason count against a NodePool's budget, as a node marked for deletion counts against every reason's
-// budget. A NodePool's budget left is read from the round's snapshot, which counts the nodes already marked deleting.
+// nodes from has budget left for it after the shares of the executing moves and of the higher-ranked moves still
+// awaiting admission. So budget goes to moves in rank order, and moves that fit run together. Shares of every reason
+// count against a NodePool's budget, as a node marked for deletion counts against every reason's budget.
+//
+// A NodePool's budget left counts the nodes already marked deleting. It is read under the executor's lock, in the
+// same step as the executing moves are counted: a move marks its sources before it releases (under the lock), so
+// every executing move is counted either as marked or as executing, never neither. Only the NodePools are listed
+// before the lock, since listing them can call the API server.
+//
 // If a NodePool's budget is used up and no executing or higher-ranked awaiting move holds any of it, m runs anyway,
-// and its budget check stops it. The budgets are read before the executor's lock is taken, since reading them can call
-// the API server.
+// and its budget check stops it.
 func (e *Executor) admit(ctx context.Context, round *Round, m *Move) error {
 	need := budgetNeed(m.Sources())
+	r := round.Reader(ctx)
 	for {
-		var budgets map[string]int
+		var pools map[string]*v1.NodePool
 		if len(need) > 0 {
-			b, err := round.Reader(ctx).Budgets(ctx, m.Reason())
+			p, err := r.managedNodePools(ctx)
 			if err != nil {
 				return err
 			}
-			budgets = b
+			pools = p
 		}
 		e.mu.Lock()
+		budgets := r.budgetsOf(pools, m.Reason())
 		held := e.budgetHeld(round, m)
 		blocked := e.overlapsInflight(m) || lo.SomeBy(lo.Entries(need), func(n lo.Entry[string, int]) bool {
-			return held[n.Key] > 0 && budgets[n.Key]-held[n.Key] < n.Value
+			return held[n.Key] > 0 && budgets[n.Key].left()-held[n.Key] < n.Value
 		})
 		if !blocked {
 			e.inflight[m.ID] = m

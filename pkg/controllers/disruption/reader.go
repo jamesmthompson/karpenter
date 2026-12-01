@@ -275,6 +275,12 @@ func (s *Reader) budgets(ctx context.Context, reason v1.DisruptionReason) (map[s
 	if err != nil {
 		return nil, err
 	}
+	return s.budgetsOf(pools, reason), nil
+}
+
+// budgetsOf is budgets for NodePools already listed. It reads only cluster state's counts and the clock, so the
+// executor can read it under its lock (Executor.admit).
+func (s *Reader) budgetsOf(pools map[string]*v1.NodePool, reason v1.DisruptionReason) map[string]poolBudget {
 	shadowBudgetRead(s)
 	out := make(map[string]poolBudget, len(pools))
 	for name, np := range pools {
@@ -282,7 +288,7 @@ func (s *Reader) budgets(ctx context.Context, reason v1.DisruptionReason) (map[s
 		out[name] = poolBudget{nodePool: np, allowed: np.MustGetAllowedDisruptions(s.ch.clock, count.Nodes, reason),
 			nodes: count.Nodes, busy: count.DisruptingFor(reason)}
 	}
-	return out, nil
+	return out
 }
 
 // Totals returns the total cost and disruption cost of each NodePool that inPool accepts (every NodePool if inPool is

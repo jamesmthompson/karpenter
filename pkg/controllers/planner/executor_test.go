@@ -30,6 +30,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/clock"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
@@ -311,5 +313,115 @@ var _ = Describe("Parallel emptiness", func() {
 		for _, err := range out.Stopped {
 			Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckBudget))
 		}
+	})
+})
+
+// pausingClient is the API server client of an executor whose budget read, for moves executed with pauseKey in their
+// context, pauses once, after it has read the NodePools' node counts (Executor.admit), until resume is closed or a second
+// passes.
+type pausingClient struct {
+	client.Client
+	armed, once *atomic.Bool
+}
+
+type pauseKey struct{}
+
+func (c pausingClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*v1.NodePoolList); ok && ctx.Value(pauseKey{}) != nil && c.once.CompareAndSwap(false, true) {
+		c.armed.Store(true)
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+// pausingClock pauses the first Now after armed is set, which in a budget read is after the node counts are read.
+type pausingClock struct {
+	clock.Clock
+	armed          *atomic.Bool
+	paused, resume chan struct{}
+}
+
+func (c pausingClock) Now() time.Time {
+	if c.armed.CompareAndSwap(true, false) {
+		close(c.paused)
+		select {
+		case <-c.resume:
+		case <-time.After(time.Second):
+		}
+	}
+	return c.Clock.Now()
+}
+
+var _ = Describe("Budget admission", func() {
+	It("doesn't admit a move past the budget when an executing move marks its node and releases while the move reads budgets", func() {
+		it := fake.InstanceTypesAssorted()[0]
+		// The budget's schedule makes reading it read the clock, after the node counts.
+		nodePool := test.NodePool(v1.NodePool{Spec: v1.NodePoolSpec{Disruption: v1.Disruption{
+			ConsolidationPolicy: v1.ConsolidationPolicyWhenEmptyOrUnderutilized,
+			ConsolidateAfter:    v1.MustParseNillableDuration("0s"),
+			Budgets:             []v1.Budget{{Nodes: "2", Schedule: lo.ToPtr("* * * * *"), Duration: &metav1.Duration{Duration: time.Hour}}},
+		}}})
+		nodeClaims, nodes := test.NodeClaimsAndNodes(3, v1.NodeClaim{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+				v1.NodePoolLabelKey:            nodePool.Name,
+				corev1.LabelInstanceTypeStable: it.Name,
+				v1.CapacityTypeLabelKey:        it.Offerings[0].Requirements.Get(v1.CapacityTypeLabelKey).Any(),
+				corev1.LabelTopologyZone:       it.Offerings[0].Requirements.Get(corev1.LabelTopologyZone).Any(),
+			}},
+			Status: v1.NodeClaimStatus{Allocatable: it.Allocatable(), Capacity: it.Capacity},
+		})
+		ExpectApplied(ctx, env.Client, nodePool)
+		for i := range nodeClaims {
+			nodeClaims[i].StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
+			ExpectApplied(ctx, env.Client, nodeClaims[i], nodes[i])
+		}
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
+		emptiness := disruption.NewEmptiness(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue), disruption.WithDelay(0))
+		candidates, err := disruption.NewChecks(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost).Reader().Candidates(ctx, emptiness.Class(), emptiness.ShouldDisrupt)
+		Expect(err).ToNot(HaveOccurred())
+		moves, err := emptiness.Generate(ctx, map[string]int{nodePool.Name: 3}, candidates...)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(moves).To(HaveLen(3))
+		a, b, m := moves[0], moves[1], moves[2]
+
+		armed := &atomic.Bool{}
+		clk := pausingClock{Clock: env.Clock, armed: armed, paused: make(chan struct{}), resume: make(chan struct{})}
+		executor := disruption.NewExecutor(disruption.NewChecks(clk, cluster, pausingClient{Client: env.Client, armed: armed, once: &atomic.Bool{}}, prov, cloudProvider, recorder, queue, clusterCost))
+		gate := func(step disruption.Step, parked chan struct{}, until func() bool) disruption.Check {
+			return disruption.Check{Name: "gate", Steps: []disruption.Step{step}, Run: func(context.Context, *disruption.Reader, *disruption.Move, disruption.Step) error {
+				close(parked)
+				for deadline := time.Now().Add(time.Second); time.Now().Before(deadline) && !until(); time.Sleep(10 * time.Millisecond) {
+				}
+				return nil
+			}}
+		}
+		mMarked := func() bool { return ExpectStateNodeExists(cluster, m.Sources()[0].StateNode.Node).MarkedForDeletion() }
+		// a, executing, waits before step 1 until m has read the node counts; then it marks its node and releases.
+		aParked, bParked := make(chan struct{}), make(chan struct{})
+		a.Predicate = append(a.Predicate, gate(disruption.StepTaint, aParked, func() bool {
+			select {
+			case <-clk.paused:
+				return true
+			default:
+				return false
+			}
+		}))
+		// b, executing, has passed its budget check before step 2 and waits there until m has marked its node.
+		b.Predicate = append(b.Predicate, gate(disruption.StepLaunch, bParked, mMarked))
+
+		var outA, outB, outM disruption.Outcome
+		aDone, bDone := make(chan struct{}), make(chan struct{})
+		go func() { defer GinkgoRecover(); defer close(aDone); outA = executor.Execute(ctx, []*disruption.Move{a}) }()
+		go func() { defer GinkgoRecover(); defer close(bDone); outB = executor.Execute(ctx, []*disruption.Move{b}) }()
+		Eventually(aParked).Should(BeClosed())
+		Eventually(bParked).Should(BeClosed())
+		go func() { <-aDone; close(clk.resume) }()
+		outM = executor.Execute(context.WithValue(ctx, pauseKey{}, true), []*disruption.Move{m})
+		Eventually(aDone).Should(BeClosed())
+		Eventually(bDone).Should(BeClosed())
+
+		Expect(outA.Started).To(HaveLen(1))
+		Expect(outB.Started).To(HaveLen(1))
+		Expect(outM.Started).To(BeEmpty(), "a budget of 2 admitted a third move")
+		Expect(disruption.PredicateCheck(outM.Stopped[m])).To(Equal(disruption.CheckBudget))
 	})
 })
