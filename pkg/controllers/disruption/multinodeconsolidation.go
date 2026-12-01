@@ -379,5 +379,3 @@ func (m *MultiNodeConsolidation) Priority() Priority { return PriorityCost }
 
 func (m *MultiNodeConsolidation) Delay() time.Duration { return m.delay }
 
-// maxSources: a multi-node consolidation move deletes at most maxMultiNodeSources nodes (skipGeneration).
-func (m *MultiNodeConsolidation) maxSources() int { return maxMultiNodeSources }

@@ -236,18 +236,20 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 	return c.reconcileMoves(ctx)
 }
 
-// reconcileMoves generates every method's moves and runs them as one plan. The executor ranks the plan by
-// ExecutionOrder, priority bits first, so the methods' order here doesn't decide which move wins. Moves with no delay
-// (repair, static drift, drift, joint) run at once; the others wait once for the longest delay, and hold back the
-// lower-ranked moves they conflict with until their outcome is known.
+// reconcileMoves generates every method's moves and executes them in two rounds. The first round is the moves of
+// the methods without a generation budget (repair, static drift, drift) and of emptiness, the cheapest: it starts
+// executing as soon as they are generated. Joint, multi-node and single-node consolidation then generate while the
+// first round executes, against the disruption budget the first round's moves leave in each NodePool
+// (generateFrom), and their moves are the second round. Each round is ranked by ExecutionOrder, priority bits first;
+// a second-round move that shares a node or pod with a first-round move is deferred, and the first round's moves get
+// budget first. Each move waits out its own delay, from when it was generated, before its first check.
 func (c *Controller) reconcileMoves(ctx context.Context) (reconciler.Result, error) {
 	start := c.clock.Now()
 	p := &pass{c: c, order: c.generationOrder()}
 	defer func() { c.recordGeneration(p.order, p.budget, p.notReached) }()
-	// The methods without a budget come first in the order and generate one after the other.
-	first := lo.CountBy(p.order, func(m Method) bool { return !budgeted(m) })
-	for _, m := range p.order[:first] {
-		moves, _, err := p.generate(ctx, m, p.plan)
+	unbudgeted := lo.CountBy(p.order, func(m Method) bool { return !budgeted(m) })
+	for _, m := range p.order[:unbudgeted] {
+		moves, err := p.generate(ctx, m, nil)
 		if err != nil {
 			return generationFailed(m, err)
 		}
@@ -256,13 +258,31 @@ func (c *Controller) reconcileMoves(ctx context.Context) (reconciler.Result, err
 	if c.generationBudget > 0 {
 		p.budget = &generationBudget{clock: c.generationClock, deadline: c.generationClock.Now().Add(c.generationBudget)}
 	}
-	if m, err := p.generateBudgeted(ctx, p.order[first:]); err != nil {
+	firstRound := p.order[:unbudgeted]
+	if rest := p.order[unbudgeted:]; len(rest) > 0 && rest[0].ConsolidationType() == EmptyConsolidationType.Name {
+		moves, err := p.generate(ctx, rest[0], p.plan)
+		if err != nil {
+			return generationFailed(rest[0], err)
+		}
+		p.add(rest[0], moves)
+		firstRound = p.order[:unbudgeted+1]
+	}
+	first := p.plan
+	executed := make(chan Outcome, 1)
+	go func() { executed <- c.executor.Execute(ctx, first) }()
+	m, err := p.generateTogether(ctx, p.order[len(firstRound):], first)
+	if err != nil {
+		<-executed
 		return generationFailed(m, err)
 	}
+	outcome := Outcome{}
+	if second := p.plan[len(first):]; len(second) > 0 {
+		outcome = c.executor.Execute(ctx, second, first...)
+	}
+	outcome = outcome.merge(<-executed)
 	if len(p.plan) == 0 {
 		return reconciler.Result{RequeueAfter: pollingPeriod}, nil
 	}
-	outcome := c.executor.Execute(ctx, p.plan)
 	p.log(ctx, outcome, start)
 	return passResult(outcome, len(p.counts))
 }
@@ -279,9 +299,10 @@ type pass struct {
 	notReached []string
 }
 
-// generate runs one method against the moves generated before it, under the pass's budget if it is budgeted. A
-// budgeted method the budget has run out before generates nothing, and is recorded as not reached.
-func (p *pass) generate(ctx context.Context, m Method, before []*Move) ([]*Move, skipInputs, error) {
+// generate runs one method against the budget the moves before leave, under the pass's generation budget if it is
+// budgeted. A budgeted method the generation budget has run out before generates nothing, and is recorded as not
+// reached.
+func (p *pass) generate(ctx context.Context, m Method, before []*Move) ([]*Move, error) {
 	p.c.recordRun(fmt.Sprintf("%T", m))
 	if p.budget != nil && budgeted(m) {
 		ctx = withGenerationBudget(ctx, p.budget)
@@ -290,7 +311,7 @@ func (p *pass) generate(ctx context.Context, m Method, before []*Move) ([]*Move,
 			defer p.mu.Unlock()
 			p.notReached = append(p.notReached, m.ConsolidationType())
 			countf("generation-not-reached/%s", m.ConsolidationType())
-			return nil, skipInputs{}, nil
+			return nil, nil
 		}
 	}
 	return p.c.generateFrom(ctx, m, before)
@@ -307,44 +328,27 @@ func (p *pass) add(m Method, moves []*Move) {
 	}
 }
 
-// generateBudgeted generates the budgeted methods' moves, one after the other or at once (WithParallelGeneration). It
-// returns the method that failed, with its error.
-func (p *pass) generateBudgeted(ctx context.Context, methods []Method) (Method, error) {
-	if !p.c.parallelGeneration {
-		for _, m := range methods {
-			moves, _, err := p.generate(ctx, m, p.plan)
-			if err != nil {
-				return m, err
-			}
-			p.add(m, moves)
-		}
-		return nil, nil
-	}
-	// The budgeted methods generate at once, each against the moves of the methods without a budget. Planning
-	// writes nothing. Their moves join the plan in the methods' order, and a method's moves are dropped if generating
-	// one after the other would have skipped it for the moves before it (skipGeneration), so the plan is the one
-	// serial generation makes.
-	before := append([]*Move(nil), p.plan...)
+// generateTogether generates methods' moves, at once or one after the other (WithParallelGeneration), each against
+// the budget the moves before leave. Their moves join the plan in the methods' order. It returns the method that
+// failed, with its error. Planning writes nothing, so the methods may generate at once.
+func (p *pass) generateTogether(ctx context.Context, methods []Method, before []*Move) (Method, error) {
 	moves, errs := make([][]*Move, len(methods)), make([]error, len(methods))
-	inputs := make([]skipInputs, len(methods))
 	var wg sync.WaitGroup
 	for i, m := range methods {
+		if !p.c.parallelGeneration {
+			moves[i], errs[i] = p.generate(ctx, m, before)
+			continue
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			moves[i], inputs[i], errs[i] = p.generate(ctx, m, before)
+			moves[i], errs[i] = p.generate(ctx, m, before)
 		}()
 	}
 	wg.Wait()
 	for i, m := range methods {
 		if errs[i] != nil {
 			return m, errs[i]
-		}
-		if len(moves[i]) > 0 && skipGeneration(m, p.plan, inputs[i].budgets, inputs[i].candidates) {
-			countf("generation-skipped/%s", m.ConsolidationType())
-			log.FromContext(ctx).V(1).Info("dropping generated moves, higher-ranked moves of the pass need every NodePool's budget left",
-				"consolidation-type", m.ConsolidationType(), "moves", len(moves[i]))
-			continue
 		}
 		p.add(m, moves[i])
 	}
@@ -396,117 +400,63 @@ func passResult(outcome Outcome, methods int) (reconciler.Result, error) {
 	return reconciler.Result{RequeueAfter: pollingPeriod}, nil
 }
 
-// skipInputs are what skipGeneration reads of a method's generation: its candidates and the budgets it was given.
-type skipInputs struct {
-	candidates []*Candidate
-	budgets    map[string]int
-}
-
-// generateFrom is generate, and also returns what skipGeneration reads, so that moves generated at once can be
-// dropped as generating one after the other would have skipped them.
-func (c *Controller) generateFrom(ctx context.Context, disruption Method, plan []*Move) ([]*Move, skipInputs, error) {
+// generateFrom returns the moves one method generates from the current candidates. A budgeted method generates
+// against each NodePool's disruption budget less what the moves before (generated earlier in the pass) need there,
+// and without the nodes those moves remove, so it plans only for what they leave; if they leave no budget anywhere, it
+// doesn't generate.
+func (c *Controller) generateFrom(ctx context.Context, disruption Method, before []*Move) ([]*Move, error) {
 	defer metrics.Measure(EvaluationDurationSeconds, map[string]string{
 		metrics.ReasonLabel:    strings.ToLower(string(disruption.Reason())),
 		ConsolidationTypeLabel: disruption.ConsolidationType(),
 	})()
 	// The method plans from the cluster as it is now, as it starts.
 	s := c.checks().planningReader()
+	budgets, err := s.PlanningBudgets(ctx, disruption.Reason())
+	if err != nil {
+		return nil, fmt.Errorf("building disruption budgets, %w", err)
+	}
+	if budgeted(disruption) {
+		budgets = budgetsLeft(budgets, before)
+		if lo.EveryBy(lo.Values(budgets), func(n int) bool { return n == 0 }) {
+			countf("generation-skipped/%s", disruption.ConsolidationType())
+			log.FromContext(ctx).V(1).Info("not generating, the moves generated before leave no NodePool budget",
+				"reason", strings.ToLower(string(disruption.Reason())), "consolidation-type", disruption.ConsolidationType())
+			return nil, nil
+		}
+	}
 	candidates, err := s.Candidates(ctx, disruption.Class(), disruption.ShouldDisrupt)
 	if err != nil {
-		return nil, skipInputs{}, fmt.Errorf("determining candidates, %w", err)
+		return nil, fmt.Errorf("determining candidates, %w", err)
+	}
+	if budgeted(disruption) {
+		taken := sets.New(lo.FlatMap(before, func(m *Move, _ int) []string { return lo.Map(m.Sources(), func(c *Candidate, _ int) string { return NodeKey(c.StateNode) }) })...)
+		candidates = lo.Reject(candidates, func(c *Candidate, _ int) bool { return taken.Has(NodeKey(c.StateNode)) })
 	}
 	EligibleNodes.Set(float64(len(candidates)), map[string]string{
 		metrics.ReasonLabel: strings.ToLower(string(disruption.Reason())),
 	})
-
-	// If there are no candidates, move to the next disruption
 	if len(candidates) == 0 {
-		return nil, skipInputs{}, nil
+		return nil, nil
 	}
-	disruptionBudgetMapping, err := s.PlanningBudgets(ctx, disruption.Reason())
+	moves, err := disruption.Generate(ctx, budgets, candidates...)
 	if err != nil {
-		return nil, skipInputs{}, fmt.Errorf("building disruption budgets, %w", err)
+		return nil, fmt.Errorf("computing disruption decision, %w", err)
 	}
-	in := skipInputs{candidates: candidates, budgets: maps.Clone(disruptionBudgetMapping)}
-	if skipGeneration(disruption, plan, disruptionBudgetMapping, candidates) {
-		countf("generation-skipped/%s", disruption.ConsolidationType())
-		log.FromContext(ctx).V(1).Info("not generating, higher-ranked moves of the pass need every NodePool's budget left",
-			"reason", strings.ToLower(string(disruption.Reason())), "consolidation-type", disruption.ConsolidationType(), "candidates", len(candidates))
-		return nil, in, nil
-	}
-	moves, err := disruption.Generate(ctx, disruptionBudgetMapping, candidates...)
-	if err != nil {
-		return nil, in, fmt.Errorf("computing disruption decision, %w", err)
-	}
-	return lo.Filter(moves, func(m *Move, _ int) bool { return m.Decision() != NoOpDecision }), in, nil
+	return lo.Filter(moves, func(m *Move, _ int) bool { return m.Decision() != NoOpDecision }), nil
 }
 
-// boundedMethod is a method whose generation the controller may skip (skipGeneration): each of its moves removes some
-// of its candidates, at most maxSources of them, places no pending pods, and has the priority bits the method
-// declares. Emptiness, single-node and multi-node consolidation are such methods.
-type boundedMethod interface {
-	Method
-	maxSources() int
-}
-
-// skipGeneration reports whether none of the moves m could generate from candidates could be admitted in this pass,
-// because moves already in plan that rank above all of them need every NodePool's budget left for m's reason.
-//
-// m is skipped exactly when it is a boundedMethod, it has candidates, every candidate is initialized (so each of its
-// moves needs budget in some candidate's NodePool), and in every NodePool of its candidates the budget left for m's
-// reason (budgets, which generate passes to Generate) is at most what the outranking moves of plan need there
-// (budgetNeed). A move of plan outranks every move m could make (ExecutionOrder) when:
-//
-//   - its priority vector is higher than m's; or
-//   - its vector is m's and it places pending pods, which m's moves don't; or
-//   - its vector is m's and its savings are greater than the most any of m's moves could save: the sum of the
-//     maxSources highest prices among m's candidates, since a move's savings are its sources' price minus its
-//     launches'. Equal savings don't count, since score breaks that tie only once the round scores the plan.
-//
-// The executor admits moves in rank order, and a lower-ranked move leaves room for the higher-ranked ones still
-// awaiting admission (Executor.admit). So without the skip, each of m's moves would wait for those moves and then be
-// stopped by its budget check, or deferred. It would run only if an outranking move gave its share back (its predicate
-// stopped it, it was deferred or failed) or the budget grew during the plan's wait. In those cases the skipped method's
-// moves wait for the next pass, which plans against the cluster as it is then.
-func skipGeneration(m Method, plan []*Move, budgets map[string]int, candidates []*Candidate) bool {
-	b, ok := m.(boundedMethod)
-	if !ok || len(candidates) == 0 || len(plan) == 0 {
-		return false
-	}
-	left := map[string]int{}
-	for _, c := range candidates {
-		if !c.Initialized() {
-			return false
-		}
-		left[c.NodePool.Name] = budgets[c.NodePool.Name]
-	}
-	prices := lo.Map(candidates, func(c *Candidate, _ int) float64 { return c.Price })
-	sort.Sort(sort.Reverse(sort.Float64Slice(prices)))
-	bound := lo.Sum(prices[:min(b.maxSources(), len(prices))])
-	for _, other := range plan {
-		if !outranksAll(other, m.Priority(), bound) {
-			continue
-		}
-		for pool, n := range budgetNeed(other.Sources()) {
+// budgetsLeft is each NodePool's budget less what moves need there (budgetNeed), at least 0. Moves of every reason
+// count, as a node being disrupted counts against every reason's budget.
+func budgetsLeft(budgets map[string]int, moves []*Move) map[string]int {
+	left := maps.Clone(budgets)
+	for _, m := range moves {
+		for pool, n := range budgetNeed(m.Sources()) {
 			if _, ok := left[pool]; ok {
-				left[pool] -= n
+				left[pool] = max(left[pool]-n, 0)
 			}
 		}
 	}
-	return lo.EveryBy(lo.Values(left), func(n int) bool { return n <= 0 })
-}
-
-// outranksAll reports whether ExecutionOrder puts move ahead of every move with priority p that places no pending pods
-// and saves at most bound.
-func outranksAll(move *Move, p Priority, bound float64) bool {
-	switch {
-	case move.Priority() != p:
-		return move.Priority() > p
-	case move.PlacesPendingPods():
-		return true
-	default:
-		return move.Savings() > bound
-	}
+	return left
 }
 
 // checks returns the clients the controller plans with.

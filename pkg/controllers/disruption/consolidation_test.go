@@ -4672,9 +4672,8 @@ var _ = Describe("Consolidation", func() {
 		)
 		DescribeTable("single-nodeclaim moves when the multi-nodeclaim move needs the whole budget", func(serial bool) {
 			// The multi-nodeclaim move deletes all 3 nodes, the whole budget (100%), and saves more than any
-			// single-nodeclaim move could. Generating one after the other, single-nodeclaim consolidation sees it and
-			// doesn't generate; generating at once, its moves are dropped for the same reason. Had the multi-nodeclaim
-			// move been stopped, its fallback would come in the next pass.
+			// single-nodeclaim move could. Both methods generate in the same round, which ranks the multi-nodeclaim move
+			// first: it gets the budget, and the single-nodeclaim moves don't run.
 			if serial {
 				disruptionController = newSerialController(env.Client, prov, queue)
 			}
@@ -4697,17 +4696,15 @@ var _ = Describe("Consolidation", func() {
 				ExpectManualBinding(ctx, env.Client, pods[i], nodes[i])
 			}
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{nodes[0], nodes[1], nodes[2]}, []*v1.NodeClaim{nodeClaims[0], nodeClaims[1], nodeClaims[2]})
-			resetCounters()
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			expectCounter("generation-skipped/single", 1)
 			moves := queue.GetMoves()
 			Expect(moves).To(HaveLen(1))
 			Expect(moves[0].ConsolidationType()).To(Equal("multi"))
 			Expect(moves[0].Sources()).To(HaveLen(3))
 		},
-			Entry("generating one after the other, single-nodeclaim consolidation doesn't generate", true),
-			Entry("generating at once, its moves are dropped", false),
+			Entry("generating one after the other, only the multi-nodeclaim move runs", true),
+			Entry("generating at once, only the multi-nodeclaim move runs", false),
 		)
 		It("returns the largest move found when the generation budget stops the search", func() {
 			// Without a budget the search merges all 3 nodes (previous spec). The budget allows one step of the binary

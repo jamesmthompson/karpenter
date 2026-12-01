@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"sync"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/samber/lo"
@@ -54,11 +53,17 @@ type Executor struct {
 	// executing move's footprint. claimedAt is cleared when no move is executing, since only executing moves check.
 	claims    uint64
 	claimedAt map[string]uint64
+	// rank is each move's position in the order the executor ranked them: a round's moves in ExecutionOrder, each
+	// round's below every earlier round's, since the earlier round's moves were generated first. awaiting are the
+	// moves that will ask for budget and haven't been admitted yet. Budget goes to awaiting moves in rank order.
+	rank     map[*Move]int
+	nextRank int
+	awaiting map[*Move]bool
 }
 
 // NewExecutor returns an executor whose rounds take their snapshots with checks.
 func NewExecutor(checks Checks) *Executor {
-	e := &Executor{checks: checks, inflight: map[uuid.UUID]*Move{}, claimedAt: map[string]uint64{}}
+	e := &Executor{checks: checks, inflight: map[uuid.UUID]*Move{}, claimedAt: map[string]uint64{}, rank: map[*Move]int{}, awaiting: map[*Move]bool{}}
 	e.cond = sync.NewCond(&e.mu)
 	return e
 }
@@ -89,29 +94,24 @@ func (o Outcome) String() string {
 }
 
 // Execute is one execution round: stage 3 and 4 for one plan. It scores the moves with the cost bit against the
-// round's snapshot, puts the plan in ExecutionOrder, and walks that order:
+// NodePools' totals now, puts the plan in ExecutionOrder, and walks that order:
 //
 //   - A move with no delay runs as soon as the moves ranked above it that it can't run alongside have finished.
-//   - A move with a delay waits once, for the plan's longest delay, before its first check. A higher-ranked move that
-//     is still waiting holds back every lower-ranked move that conflicts with it until its outcome is known.
+//   - A move with a delay waits until its delay has passed since it was generated (Move.CreatedAt), then runs its
+//     first check. A higher-ranked move that is still waiting holds back every lower-ranked move that conflicts with
+//     it until its outcome is known.
 //   - A move that shares a node or pod with a higher-ranked move that started, or that failed (it may have written
 //     something), is deferred. A move that shares a node or pod only with moves their predicates stopped is still
 //     tried: it is the stopped move's fallback.
 //
-// earlier are the outcomes of plans executed earlier; their started and failed moves count as higher-ranked moves of
-// this plan. Moves that share no node, pod or rechecked limits run in parallel, as far as their NodePools' disruption
-// budgets allow (admit).
-func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...Outcome) Outcome {
+// earlier are the moves of plans the executor was given before this one, which may still be executing: a move that
+// shares a node or pod with any of them is deferred, and they get budget first (admit). Moves that share no node, pod
+// or rechecked limits run in parallel, as far as their NodePools' disruption budgets allow.
+func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...*Move) Outcome {
 	round := e.newRound()
 	ordered := e.order(ctx, round, moves)
-	var before []*Move
-	for _, o := range earlier {
-		before = append(before, o.Started...)
-		before = append(before, lo.Keys(o.Failed)...)
-	}
-	deps := dependencies(ordered, before)
-	waited := e.wait(ctx, lo.Max(lo.Map(ordered, func(m *Move, _ int) time.Duration { return m.Delay() })))
-	errs, deferred := e.runAll(ctx, round, ordered, deps, waited)
+	deps := dependencies(ordered, earlier)
+	errs, deferred := e.runAll(ctx, round, ordered, deps)
 	return e.outcome(ctx, ordered, errs, deferred)
 }
 
@@ -139,17 +139,19 @@ func (e *Executor) order(ctx context.Context, round *Round, moves []*Move) []*Mo
 	ordered := ExecutionOrder(moves)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for i, m := range ordered {
-		round.rank[m] = i
+	for _, m := range ordered {
+		e.rank[m] = e.nextRank
+		e.nextRank++
 		if rechecked(m) && len(budgetNeed(m.Sources())) > 0 {
-			round.awaiting[m] = true
+			e.awaiting[m] = true
 		}
 	}
 	return ordered
 }
 
 // moveDependencies are, for each move of a round in rank order, the higher-ranked moves it waits for (waitFor) and
-// those of them it conflicts with (conflictsWith), and whether it conflicts with a move of an earlier plan (blocked).
+// those of them it conflicts with (conflictsWith), and whether it shares a node or pod with a move of an earlier plan
+// (blocked).
 type moveDependencies struct {
 	waitFor, conflictsWith [][]int
 	blocked                []bool
@@ -177,8 +179,9 @@ func dependencies(ordered, before []*Move) moveDependencies {
 
 // runAll runs every move of the round in its own goroutine. A move first waits for the higher-ranked moves it
 // overlaps; it is deferred if one it conflicts with started or failed, or if it conflicts with a move of an earlier
-// plan. A move with a delay then waits for waited. It returns each move's error and whether it was deferred.
-func (e *Executor) runAll(ctx context.Context, round *Round, ordered []*Move, deps moveDependencies, waited <-chan struct{}) ([]error, []bool) {
+// plan. A move with a delay then waits out its delay (waitDelay). It returns each move's error and whether it was
+// deferred.
+func (e *Executor) runAll(ctx context.Context, round *Round, ordered []*Move, deps moveDependencies) ([]error, []bool) {
 	errs, deferred := make([]error, len(ordered)), make([]bool, len(ordered))
 	done := lo.Times(len(ordered), func(int) chan struct{} { return make(chan struct{}) })
 	var wg sync.WaitGroup
@@ -198,13 +201,10 @@ func (e *Executor) runAll(ctx context.Context, round *Round, ordered []*Move, de
 				return
 			}
 			if m.Delay() > 0 {
-				<-waited
-				if err := ctx.Err(); err != nil {
-					errs[i] = fmt.Errorf("interrupted while waiting, %w", err)
+				if err := e.waitDelay(ctx, m); err != nil {
+					errs[i] = err
 					return
 				}
-				// A waiting move's creation time is when the wait ends.
-				m.CreatedAt = e.checks.clock.Now()
 			}
 			errs[i] = e.run(ctx, round, m)
 		}()
@@ -235,24 +235,24 @@ func (e *Executor) outcome(ctx context.Context, ordered []*Move, errs []error, d
 	return out
 }
 
-// wait returns a channel that is closed once d has passed, or the context ends. Checks read the cluster and the clock
-// as they are when they run, so the waiting moves' first checks see them as they are after the wait. A plan whose
-// moves don't wait starts no timer.
-func (e *Executor) wait(ctx context.Context, d time.Duration) <-chan struct{} {
-	out := make(chan struct{})
-	if d <= 0 {
-		close(out)
-		return out
-	}
-	timer := e.checks.clock.After(d)
-	go func() {
-		defer close(out)
+// waitDelay waits until the move's delay has passed since it was generated (Move.CreatedAt; a move with no creation
+// time waits its whole delay from now), or the context ends. The delay is a check that the cluster has settled: the
+// move's first check runs after it, against the cluster as it is then. A waiting move's creation time is then when
+// its wait ended.
+func (e *Executor) waitDelay(ctx context.Context, m *Move) error {
+	clk := e.checks.clock
+	start := lo.Ternary(m.CreatedAt.IsZero(), clk.Now(), m.CreatedAt)
+	if d := start.Add(m.Delay()).Sub(clk.Now()); d > 0 {
 		select {
 		case <-ctx.Done():
-		case <-timer:
+		case <-clk.After(d):
 		}
-	}()
-	return out
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("interrupted while waiting, %w", err)
+	}
+	m.CreatedAt = clk.Now()
+	return nil
 }
 
 // run executes one move's steps 1 and 2 (and hands step 3 to the queue).
@@ -352,8 +352,9 @@ func rechecked(m *Move) bool {
 func (e *Executor) stopAwaiting(round *Round, m *Move) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if round.awaiting[m] {
-		delete(round.awaiting, m)
+	delete(e.rank, m)
+	if e.awaiting[m] {
+		delete(e.awaiting, m)
 		e.cond.Broadcast()
 	}
 }
@@ -385,8 +386,8 @@ func (e *Executor) admit(ctx context.Context, round *Round, m *Move) error {
 		})
 		if !blocked {
 			e.inflight[m.ID] = m
-			if round.awaiting[m] {
-				delete(round.awaiting, m)
+			if e.awaiting[m] {
+				delete(e.awaiting, m)
 				e.cond.Broadcast()
 			}
 			e.mu.Unlock()
@@ -409,8 +410,8 @@ func (e *Executor) budgetHeld(round *Round, m *Move) map[string]int {
 	for _, other := range e.inflight {
 		add(other)
 	}
-	for other := range round.awaiting {
-		if round.rank[other] < round.rank[m] {
+	for other := range e.awaiting {
+		if e.rank[other] < e.rank[m] {
 			add(other)
 		}
 	}

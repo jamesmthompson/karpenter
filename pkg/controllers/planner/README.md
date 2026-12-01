@@ -5,8 +5,8 @@ the provisioner acts on its simulations through the planner, and the disruption 
 through it. "Today" below means upstream Karpenter, which this replaces.
 
 This is a teaching implementation. Where clarity and the eventual goal (parallel planners, correct moves, never worse
-than today) conflicted with performance, it chose clarity and correctness. Every method plans from a snapshot of the
-cluster it takes as it starts generating. A predicate's checks are evaluated before each step against the cluster as it is
+than today) conflicted with performance, it chose clarity and correctness. Every method plans from the cluster as it is when
+it starts generating. A predicate's checks are evaluated before each step against the cluster as it is
 then, in full, keeping nothing from earlier runs ("How a predicate is evaluated again").
 
 ## From the paper to the code
@@ -16,10 +16,10 @@ then, in full, keeping nothing from earlier runs ("How a predicate is evaluated 
 | action: add-node, remove-node, bind-pod, unbind-pod | `disruption.Action`, `disruption.ActionKind`, plus `RebootNode`, which repair uses to reboot a node in place |
 | move: an ordered list of actions, with its expected change in cost and disruption | `disruption.Move` (move.go), built with `NewMove(generator, checks, ...)`. The move keeps a reference to its `Generator` and asks it for its reason, class, labels, priority and delay. Its savings come from its actions (`Savings()`, sources' price minus new nodes' price, computed once). `Kind()` is derived from its actions and its priority's cost bit. The queue executes it from its actions alone (`Move.Results` turns the add-node and bind-pod actions into what the provisioner records) |
 | moves sharing "no node, pod or budget" | `disruption.Footprint` (`Sources`, `Destinations`, `Pods`, `Limits`), from `Move.Footprint`, which reads the move's actions. Budgets are counted rather than held (see "Which moves run") |
-| predicate, evaluated before each step | `Move.Predicate`, a list of named checks (`disruption.Check`, checks.go), each run before the steps it lists (`StepTaint`, `StepLaunch`, `StepDelete`), reading the shared view through a `disruption.Snapshot` (view.go) |
-| stage 1, candidate identification | `disruption.Snapshot` (`Candidates`, `InFlight`, `Totals`); each method's planning snapshot, taken as it starts generating (`Controller.generateFrom`) |
+| predicate, evaluated before each step | `Move.Predicate`, a list of named checks (`disruption.Check`, checks.go), each run before the steps it lists (`StepTaint`, `StepLaunch`, `StepDelete`), reading the cluster through a `disruption.Reader` (reader.go) |
+| stage 1, candidate identification | `disruption.Reader` (`Candidates`, `InFlight`, `Totals`, `Budgets`), read by each method as it starts generating (`Controller.generateFrom`) |
 | stage 2, move generation (black-box generators) | every `disruption.Method`'s `Generate`, the joint generator (`disruption.Joint`) among them; `ProvisioningCopy.Move`, which wraps the provisioner's simulation |
-| stage 3, move optimization | the Balanced check in each generator and predicate; `Executor.Execute` scores the moves against the round's snapshot and puts them in `disruption.ExecutionOrder` (order.go) |
+| stage 3, move optimization | the Balanced check in each generator and predicate; `Executor.Execute` scores the moves against the NodePools' totals and puts them in `disruption.ExecutionOrder` (order.go) |
 | stage 4, execution; parallel when footprints are disjoint | `disruption.Executor.Execute` |
 | the three steps of a move (taint; create + mark deleting; delete) | `disruption.Queue.Start` and `waitOrTerminate`, which read the move's actions and check its predicate before steps 2 and 3 |
 | cleanup when a move stops partway | the queue's existing rollback, plus the new rollback when the predicate fails before step 2 |
@@ -29,8 +29,8 @@ then, in full, keeping nothing from earlier runs ("How a predicate is evaluated 
 ## Where the code is
 
 - `pkg/controllers/disruption`: the move, its actions and the `Generator` interface (move.go), the named checks
-  (checks.go; the destinations check and its conditions in destinations.go), the view they read (view.go), how a
-  predicate runs (results.go), the priority bits and ordering
+  (checks.go; the destinations check and its conditions in destinations.go), what they read the cluster through (reader.go), how a
+  predicate runs (results.go), the test-only counters and shadow mode (instrument.go), the priority bits and ordering
   (order.go), the executor, the queue, the controller,
   and every disruption method, the joint generator (joint.go) included. Each method file declares its moves' facts
   (`Reason`, `Class`, `ConsolidationType`, `Priority`, `Delay`) and builds its moves with their checks.
@@ -65,19 +65,29 @@ stops at the first method that acts.
    the same (falling back to the largest prefix it had found), joint at the in-flight NodeClaim it was trying. A
    method the budget stopped, or ran out before, generates right after emptiness in the next pass, so later methods
    aren't skipped forever. Each pass records whether the budget ran out, which methods it stopped in and which it
-   didn't reach (`Controller.LastGeneration`, the pass's log line, and the counters below). By default
-   (`ParallelGeneration`) the budgeted methods generate at once, after the methods without a budget, each against
-   the moves of those methods only. Their moves join the plan in the methods' order, and a method's moves are dropped
-   when generating one after the other would have skipped it for the moves before it, so the plan is the one serial
-   generation makes. Planning writes nothing, and each method reads its own snapshot. With `ParallelGeneration` off they generate one after the
-   other in the order above.
-2. All the moves form one plan, which the executor ranks by `disruption.ExecutionOrder` (see "Which moves run") and
-   walks in that order. Each move carries its generator's delay: 15s for emptiness and consolidation (today's
-   validation delay), none for repair, static drift, drift and joint moves. A move with no delay runs at once. A
-   move with a delay waits once, for the plan's longest delay, before its first check. A higher-ranked move that is
-   still waiting holds back every lower-ranked move it conflicts with until its outcome is known.
+   didn't reach (`Controller.LastGeneration`, the pass's log line, and the counters below).
+2. The pass executes in two rounds (`Controller.reconcileMoves`). The first round is the moves of repair, static
+   drift, drift and emptiness, the cheap methods. It starts executing as soon as emptiness has generated. Joint,
+   multi-node and single-node consolidation then generate while the first round executes: at once by default
+   (`ParallelGeneration`), one after the other with it off, each against the same first round. Their moves are the
+   second round.
+   - **Budget left.** Each budgeted method generates against each NodePool's disruption budget less what the moves
+     generated before it need there, and without the nodes those moves remove (`Controller.generateFrom`): emptiness
+     against the repair and drift moves, consolidation against the whole first round. So if empty-node deletes use a
+     NodePool's whole budget, no consolidation is generated there in this pass; a NodePool with budget left still gets
+     consolidation moves in the same pass. If no NodePool has budget left, the method doesn't generate at all.
+   - **Ranking.** Each round is ranked by `disruption.ExecutionOrder` (see "Which moves run"), so among moves ranked
+     together savings come first, whichever method made them. A second-round move that shares a node or pod with a
+     first-round move is deferred to the next pass, and the first round's moves get budget first (`Executor.admit`
+     gives budget in rank order across rounds).
+   - **Delays.** Each move carries its generator's delay: 15s for emptiness and consolidation (today's validation
+     delay, a check that the cluster has settled), none for repair, static drift, drift and joint moves. Each move's
+     delay starts when it is generated, and its first check runs after it (`Executor.waitDelay`); a move with no delay
+     runs at once. A move whose wait has ended runs if it doesn't conflict with a move already executing; a
+     higher-ranked move of its round that is still waiting holds back every lower-ranked move it conflicts with until
+     its outcome is known, so among moves whose waits end together, rank order decides.
 3. The joint generator (`disruption.Joint`) runs after provisioning has acted. Its sources are an in-flight NodeClaim
-   (`Snapshot.InFlight`: launched by a provisioning move, not initialized, no reschedulable pod bound to it, not the
+   (`Reader.InFlight`: launched by a provisioning move, not initialized, no reschedulable pod bound to it, not the
    replacement of a move in the queue, created no more than `JointReadyAllowance` ago: see ready-no-later) together
    with underutilized nodes that consolidation accepts. For each in-flight NodeClaim it tries the nodes one at a time and then the first 2, 4, 8, ..., up to `MaxJointSources`
    sources in all, within the pass's generation budget. It keeps a move only if every new node takes some of the deleted nodes'
@@ -91,7 +101,7 @@ stops at the first method that acts.
    now); its price counts only in the move's savings.
 4. Emptiness makes one move per empty node. A node that changed during the wait fails its own move's predicate and
    drops out alone, as today's emptiness validator drops it.
-5. The executor scores the moves with the cost bit against the round's snapshot, puts them in
+5. The executor scores each round's moves with the cost bit against the NodePools' totals, puts them in
    `disruption.ExecutionOrder` (see "Which moves run") and runs them, checking each move's predicate before each of
    its steps. A consolidation or joint move its predicate stops before step 3 is counted in `FailedValidationsTotal`
    and emits ConsolidationRejected events naming the failing check.
@@ -105,7 +115,7 @@ copy. It runs in the consolidation pass because:
 - the provisioner's loop then does exactly what it does today, so neither this batch's pods nor the next batch's wait
   for a search;
 - a joint move is then a consolidation move whose sources include an in-flight NodeClaim: it uses the controller's
-  candidates, budgets, snapshot, ordering, delay and reporting, and its savings are consolidation's formula, so it is
+  candidates, budgets, ordering, delay and reporting, and its savings are consolidation's formula, so it is
   one method file and one line in `NewMethods`;
 - an in-flight NodeClaim is visible to cluster state only once it has launched, which the consolidation pass sees
   anyway.
@@ -147,8 +157,7 @@ something, so it defers conflicting moves as a started move does. Since a pass i
 emptiness move on the same node are always decided by their bits, whatever order their methods generate in.
 
 Moves run in parallel unless they share a node or pod, both recheck the same NodePool's limits, or a NodePool's
-disruption budget is used up (`Executor.admit`). A NodePool's budget is a count, not a lock: the executor admits as
-many moves that remove nodes from a NodePool as the budget left in the round's snapshot allows, after the shares of
+disruption budget is used up (`Executor.admit`). A NodePool's budget is a count, not a lock: the executor admits as many moves that remove nodes from a NodePool as the budget left now allows, after the shares of
 the moves executing now. So every empty node's move runs at once, as upstream's single emptiness command did. A move
 that finds the budget used up waits only while an executing move holds some of it, since that move may roll back;
 otherwise it runs, and its budget check stops it. Budget goes in rank order: a move also leaves room for the
@@ -156,22 +165,6 @@ higher-ranked moves of the plan that haven't been admitted yet, so a lower-ranke
 higher-ranked one needs. Moves of every reason count against a NodePool's budget, as upstream counts every node
 marked for deletion. Two moves that add nodes in the same NodePool and recheck its limits still run one
 after the other. A move that is not rechecked (a provisioning move) waits for nothing.
-
-**Generation that can't be admitted is skipped** (`skipGeneration`, controller.go). Before emptiness, multi-node or
-single-node consolidation generates, the controller checks whether the moves already in the pass's plan that rank
-above every move it could make need all the budget left for its reason in each NodePool of its candidates. If they do,
-it doesn't generate. A plan move ranks above all of them when its priority vector is higher, or the vector is the same
-and it places pending pods (these methods' moves place none), or the vector is the same and it saves more than any of
-their moves could: the sum of the highest candidate prices, one for emptiness and single-node, up to 100 for
-multi-node. Equal savings don't count, since score breaks that tie only once the round scores the plan. A candidate
-that is not initialized needs no budget, so a method with one always generates. When budgets don't bind, nothing
-changes. When they do, the skipped method's moves would each have waited for those higher-ranked moves and then been
-stopped by their budget check or deferred; they would have run only if a higher-ranked move gave its share back (its
-predicate stopped it, it was deferred or failed) or the budget grew during the wait. Those fallbacks now wait for the
-next pass. Generating at once (`ParallelGeneration`), every budgeted method generates, and the rule is applied after:
-a method's moves are dropped when the moves before it, in the order above, would have made it skip. So the plan is the
-one generating one after the other makes: a multi-node move that needs the whole budget and saves more than any
-single-node move could still keeps single-node's moves out of the plan.
 
 ## What a predicate checks
 
@@ -182,19 +175,18 @@ executed, checked and kept apart from other moves.
 
 Today's validation re-simulates scheduling for the whole cluster and throws a command away if the result differs at
 all. A predicate rechecks only what its move depends on. Each generator builds its move's predicate from these named
-checks (checks.go). Every check reads the cluster through a `disruption.Snapshot`, which reads one view shared by every
-check (view.go): the nodes, each node's candidate for a class, budgets, NodePool totals, in-flight NodeClaims, pending
-pods, PDBs, each node's pods, NodePools and NodeClaims. The view keeps nothing: it reads every value, and the clock,
-as they are at the read (see "How a predicate is evaluated again"). Snapshots for checks publish no events, and the methods give their checks a filter that publishes none either. The
-destinations check simulates against the view's nodes, pending pods and PDBs; the scheduler it builds still reads its
+checks (checks.go). Every check reads the cluster through a `disruption.Reader` (reader.go), as planning does: the nodes, each node's candidate for a class, budgets, NodePool totals, in-flight NodeClaims, pending
+pods, PDBs, each node's pods, NodePools and NodeClaims. The reader keeps nothing: it reads every value, and the clock,
+as they are at the read (see "How a predicate is evaluated again"). Readers for checks publish no events, and the methods give their checks a filter that publishes none either. The
+destinations check simulates against the nodes, pending pods and PDBs as they are; the scheduler it builds still reads its
 NodePools, instance types, daemonsets and topology itself, as every simulation does.
 
-- **sources** (before steps 1 and 2): each source is still a candidate in the snapshot (`Snapshot.Source`). An
+- **sources** (before steps 1 and 2): each source is still a candidate (`Reader.Source`). An
   existing node is still a candidate of the move's class (`NewCandidate`: do-not-disrupt, PDBs, nomination, not
   already being disrupted) and the method's filter still accepts it. An in-flight NodeClaim is still in flight with no
   reschedulable pod bound to it.
 - **budget** (1, 2): the disruption budgets for the move's reason still cover its sources in each NodePool
-  (`Snapshot.Budgets`, the same count as `BuildDisruptionBudgetMapping`). Only initialized sources count, so an
+  (`Reader.Budgets`, the count planning reads too). Only initialized sources count, so an
   in-flight NodeClaim needs none; for repair's Unhealthy reason, NotReady nodes don't consume the budget either.
 - **limits** (1, 2): the NodePools the move launches in are not over their limits, the check `Provisioner.Create`
   makes before it creates each NodeClaim; and a static NodePool has room under its node limit for the move's static
@@ -250,8 +242,7 @@ cache may only save work; it never changes an answer.
 - **Every check runs in full before each of its steps.** Nothing a check returned earlier is kept and reused: not a
   pass, not a simulation, not a value it read. The destinations check runs its simulation before step 1 and again
   before step 2; the balanced check computes the move's savings from current prices each time.
-- **Checks read the cluster and the clock as they are.** A check's snapshot reads the shared view, which keeps nothing
-  and computes each value at each read: each source's candidate (from its node, its pods and the PDBs), NodePools and
+- **Checks read the cluster and the clock as they are.** A check's reader keeps nothing and computes each value at each read: each source's candidate (from its node, its pods and the PDBs), NodePools and
   their instance types, NodePool totals, pending pods, in-flight NodeClaims. The clock is read when a check reads it.
 - **One stored value is read: each NodePool's budget count.** Recounting a NodePool's nodes under cluster state's read
   lock on every budget read cost too much at 5,000 nodes (see the comment in `Checks.Budget`). Cluster state instead
@@ -263,12 +254,11 @@ cache may only save work; it never changes an answer.
   nodes it placed pods on (`Executor.claim`), and admission (`Executor.admit`) keeps moves that share a node or pod, or
   need the same budget, from running at once. Each check judges only its own move against the cluster; that two
   moves together stay within a budget, or don't count the same free capacity twice, is the executor's part.
-- **Each method plans from its own snapshot, taken as it starts.** A method lists its candidates, and multi-node and
-  single-node consolidation their NodePool totals and joint its in-flight NodeClaims, from a private snapshot it
-  takes when it starts generating, as today each method lists its candidates when it runs. In parallel generation
-  the budgeted methods start together, so they take their snapshots at about the same moment. The snapshot fixes the
-  clock when taken, so every candidate of a method gets the same disruption cost. It decides which moves exist,
-  never whether one is safe: each move's checks run against the cluster as it is before its steps. Across passes,
+- **Each method plans from the cluster as it is when it starts.** A method lists its candidates, and multi-node and
+  single-node consolidation their NodePool totals and joint its in-flight NodeClaims, through the same reader the
+  checks use, when it starts generating, as today each method lists its candidates when it runs. A listing reads the
+  clock once, so every candidate it lists gets the same disruption cost. Planning decides which moves exist, never
+  whether one is safe: each move's checks run against the cluster as it is before its steps. Across passes,
   generation keeps only where a stopped method resumes and the multi-node skip below; neither reaches a check.
 - **One generation shortcut reads a change log.** Multi-node consolidation skips a search whose candidates (each node
   with its pods, its queue membership and its NodePool) haven't changed since it last found nothing, for at most 5
@@ -276,15 +266,13 @@ cache may only save work; it never changes an answer.
   version at which it last changed (`state/keys.go`). This can only miss a move until the next search, never change
   what a check decides.
 
-**Shadow mode** (test only, `disruption.EnableShadowMode`; the disruption and planner suites turn it on and fail a
-spec that recorded a mismatch). Every check that fails is run again against a fresh, private snapshot of the cluster
-with the same clock, writing nothing, and a fresh pass is a mismatch. A destinations failure that comes from the claim
+**Shadow mode** (built only with `-tags test_instrument`, instrument.go; with the tag the disruption and planner suites turn it on and fail a spec that recorded a mismatch). Every check that fails is run again with a fresh reader, writing nothing, and a fresh pass is a mismatch. A destinations failure that comes from the claim
 (another move holds the nodes) is not compared. Every budget read also recounts every NodePool's nodes and compares the
 kept counts, which covers the passing direction for the one stored value. The destinations specs include a randomized
 one that applies random changes to a destination and to pending pods between a move's checks.
 
-**Counters** (`disruption.Counters`, for the benchmark and tests): `check-runs/<check>` (a check ran; for
-destinations, a simulation ran), `view-computes/<kind>` (a planning snapshot computed a value), `claim-reruns`, `multinode-skipped-unchanged`, `generation-skipped/<consolidation type>`, `generation-budget-hit`,
+**Counters** (`disruption.Counters`, built only with `-tags test_instrument` or `test_performance`, for the benchmark and tests): `check-runs/<check>` (a check ran; for
+destinations, a simulation ran), `claim-reruns`, `multinode-skipped-unchanged`, `generation-skipped/<consolidation type>`, `generation-budget-hit`,
 `generation-stopped-in/<consolidation type>`, `generation-not-reached/<consolidation type>`.
 
 ## Planning writes nothing
@@ -301,8 +289,7 @@ the move executes:
 - **Reboot handoff.** Repair plans a reboot as a move with a reboot-node action. The queue hands the node to the reboot
   controller when it executes the move.
 - **Drift back-off.** The queue records drift outcomes (`Fail`, `Reset`) when moves finish or fail to launch, as
-  before. Planning only reads the back-off state, and the **backoff** check reads it fresh before steps 1 and 2: the
-  back-off state isn't cluster state, so the view doesn't hold it.
+  before. Planning only reads the back-off state, and the **backoff** check reads it fresh before steps 1 and 2: the back-off state isn't cluster state, so the reader doesn't hold it.
 
 The `Invalidation` spec in `repros_test.go` shows the difference. A pod for an unrelated NodePool arrives during the
 wait. Validation throws away the correct delete; the predicate keeps it.
@@ -362,10 +349,14 @@ fails on upstream main.
   narrowed savings.
 - **Static reservations at execution.** The node count is reserved in step 2, not while planning.
 - **Reboots at execution.** The reboot is handed off when the move executes, not while repair plans it.
-- **Skipped generation.** A cost method whose every move would need budget that higher-ranked moves of the pass already
-  need doesn't generate (see "Which moves run"). Today a later method still runs when an earlier one's command fails
-  validation in the same pass; here, when the higher-ranked moves need the whole budget, that fallback comes one
-  pass later, and the skipped method's moves emit no ConsolidationRejected events for the budget.
+- **Moves execute as they are generated.** The moves of repair, drift and emptiness start executing while joint,
+  multi-node and single-node consolidation still generate, and consolidation plans only against the budget and nodes
+  those moves leave (see "A pass of each copy"). Today emptiness acts alone when it finds empty nodes, and
+  consolidation waits for the next pass; here a NodePool with budget left gets consolidation in the same pass, and one
+  whose budget the first round uses up gets none. A consolidation move that saves more than an empty-node delete no
+  longer takes budget from it.
+- **Each move waits its own delay.** A move's 15s wait starts when it is generated, not when the whole plan has been
+  generated.
 - **Consolidation generation is bounded.** Emptiness, joint, multi-node and single-node consolidation share a time
   budget per pass (`ConsolidationTimeBudget`, 30s), where today multi-node has a minute and single-node three minutes
   each, and a method the budget stops resumes there in the next pass (see "A pass of each copy"). Multi-node
@@ -395,7 +386,7 @@ fails on upstream main.
 - **The savings cap narrows launch flexibility.** Every new node in a joint move drops instance types that could
   launch above their share of the savings. That keeps the move cheaper than its sources, whatever launches, at some
   cost in flexibility.
-- **The checks' view is not a snapshot.** Each check reads the cluster as it is when it runs, so a step's checks read
+- **Checks don't read one snapshot.** Each check reads the cluster as it is when it runs, so a step's checks read
   it at slightly different times. Generators still read live cluster state, as today's
   simulation does, and the scheduling simulation reads its own. Parallel planners will need every stage to read one
   consistent view, and capacity reservations on destination nodes (so two moves can share one).

@@ -385,14 +385,10 @@ type Round struct {
 	// withExecutorLock runs f under the executor's lock, which other moves' goroutines hold while they read an
 	// executing move's footprint (Executor.claim, executingNodes, budgetHeld, overlapsInflight).
 	withExecutorLock func(f func())
-	// rank is each move's position in the round's ExecutionOrder, and awaiting the moves that will ask for budget and
-	// haven't been admitted yet. The executor's lock guards both.
-	rank     map[*Move]int
-	awaiting map[*Move]bool
 }
 
 func newRound(checks Checks, executing func(self uuid.UUID) sets.Set[string]) *Round {
-	return &Round{checks: checks, executing: executing, rank: map[*Move]int{}, awaiting: map[*Move]bool{}}
+	return &Round{checks: checks, executing: executing}
 }
 
 // Reader returns a reader for the round's checks, which claim through the executor. A nil round has none.

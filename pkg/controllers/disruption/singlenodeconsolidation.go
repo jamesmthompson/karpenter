@@ -148,8 +148,6 @@ func (s *SingleNodeConsolidation) Priority() Priority { return PriorityCost }
 
 func (s *SingleNodeConsolidation) Delay() time.Duration { return s.delay }
 
-// maxSources: a single-node consolidation move deletes one node (skipGeneration).
-func (s *SingleNodeConsolidation) maxSources() int { return 1 }
 
 // SortCandidates applies the consolidation sort, then interweaves by NodePool.
 func (s *SingleNodeConsolidation) SortCandidates(ctx context.Context, candidates []*Candidate) []*Candidate {
