@@ -76,10 +76,12 @@ func (in *StateNode) BudgetFacts() BudgetFacts {
 	// semantics introduced for consolidation/drift (kubernetes-sigs/karpenter#981).
 	// Count reboots against every disruption budget until the node re-initializes, otherwise
 	// other methods could disrupt concurrently and exceed the NodePool budget.
+	// A rebooting NodeClaim can count while it has no Node object (deleted, or not registered again yet); it is not
+	// ready.
 	return BudgetFacts{
 		Counts:     true,
 		Disrupting: in.MarkedForDeletion() || rebootDisrupting,
-		NotReady:   nodeutils.GetCondition(in.Node, corev1.NodeReady).Status != corev1.ConditionTrue,
+		NotReady:   in.Node == nil || nodeutils.GetCondition(in.Node, corev1.NodeReady).Status != corev1.ConditionTrue,
 	}
 }
 
