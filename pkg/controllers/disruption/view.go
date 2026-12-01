@@ -718,7 +718,7 @@ func (s *Snapshot) claim(m *Move, used sets.Set[string], at uint64) error {
 		return s.claimer(m, used, at)
 	}
 	if taken := used.Intersection(s.executing(m.ID)); taken.Len() > 0 {
-		return fail("the move's pods were placed on nodes another executing move is using: %v", sets.List(taken))
+		return failed(&claimRefusedError{fmt.Errorf("the move's pods were placed on nodes another executing move is using: %v", sets.List(taken))})
 	}
 	m.Claim(used)
 	return nil
