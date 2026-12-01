@@ -103,6 +103,11 @@ func (o Outcome) String() string {
 func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...Outcome) Outcome {
 	round := newRound(e.checks, e.executingNodes)
 	round.claim = e.claim
+	round.withExecutorLock = func(f func()) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		f()
+	}
 	if lo.SomeBy(moves, scored) {
 		if totals, err := round.Snapshot(ctx).Totals(ctx); err == nil {
 			score(moves, totals)
