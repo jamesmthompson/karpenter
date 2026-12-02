@@ -29,6 +29,10 @@ import (
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
+// ExistingNode is an existing node in a simulation. It never changes the node's record (state.StateNode), which cluster
+// state shares with every other reader; what the simulation adds to the node it keeps beside it: the room left
+// (remainingResources, the record's free room less the requests of the pods the simulation added) and the added pods'
+// host ports and volumes (added). The checks read the record and the additions together.
 type ExistingNode struct {
 	*state.StateNode
 	cachedAvailable v1.ResourceList // Cache so we don't have to re-subtract resources on the StateNode every time
@@ -42,15 +46,25 @@ type ExistingNode struct {
 	// instanceType is the resolved cloud provider instance type backing the node, used to source DRA template devices
 	// for uninitialized nodes. It is nil for unmanaged nodes or when the node's instance type is not in the current set.
 	instanceType *cloudprovider.InstanceType
+	added        nodeAdditions
+}
+
+// nodeAdditions is what a simulation added to an existing node beyond its record: the host ports and volumes of the
+// pods it placed there or counted against the node (reserveFor), and the volume limits of the node's instance type, for
+// the drivers the node doesn't publish.
+type nodeAdditions struct {
+	hostPorts    *scheduling.HostPortUsage
+	volumes      scheduling.Volumes
+	volumeLimits map[string]int
+}
+
+// add adds a pod's host ports and volumes.
+func (a nodeAdditions) add(pod *v1.Pod, volumes scheduling.Volumes) {
+	a.hostPorts.Add(pod, scheduling.GetHostPorts(pod))
+	a.volumes.Insert(volumes)
 }
 
 func NewExistingNode(n *state.StateNode, topology *Topology, taints []v1.Taint, daemonResources v1.ResourceList, instanceType *cloudprovider.InstanceType, isUnderConsolidateAfter bool) *ExistingNode {
-	// The state node passed in here must be a deep copy from cluster state as we modify it
-	if instanceType != nil {
-		for driver, limit := range instanceType.VolumeAttachmentLimits {
-			n.VolumeUsage().AddFallbackLimit(driver, limit)
-		}
-	}
 	// the remaining daemonResources to schedule are the total daemonResources minus what has already scheduled
 	resources.SubtractFrom(daemonResources, n.DaemonSetRequests())
 	// If unexpected daemonset pods schedule to the node due to labels appearing on the node which cause the
@@ -72,6 +86,10 @@ func NewExistingNode(n *state.StateNode, topology *Topology, taints []v1.Taint, 
 		requirements:            scheduling.NewLabelRequirements(n.Labels()),
 		isUnderConsolidateAfter: isUnderConsolidateAfter,
 		instanceType:            instanceType,
+		added:                   nodeAdditions{hostPorts: scheduling.NewHostPortUsage(), volumes: scheduling.Volumes{}},
+	}
+	if instanceType != nil {
+		node.added.volumeLimits = instanceType.VolumeAttachmentLimits
 	}
 	node.requirements.Add(scheduling.NewRequirement(v1.LabelHostname, v1.NodeSelectorOpIn, n.HostName()))
 	topology.Register(v1.LabelHostname, n.HostName())
@@ -152,15 +170,18 @@ func (n *ExistingNode) checkTaints(in existingNodeInput, fit existingNodeFit) (e
 }
 
 func (n *ExistingNode) checkVolumeLimits(in existingNodeInput, fit existingNodeFit) (existingNodeFit, error) {
-	if err := n.VolumeUsage().ExceedsLimits(in.volumes); err != nil {
+	if err := n.VolumeUsage().ExceedsLimitsWith(n.added.volumeLimits, n.added.volumes, in.volumes); err != nil {
 		return fit, fmt.Errorf("checking volume usage, %w", err)
 	}
 	return fit, nil
 }
 
 func (n *ExistingNode) checkHostPorts(in existingNodeInput, fit existingNodeFit) (existingNodeFit, error) {
-	if err := n.HostPortUsage().Conflicts(in.pod, scheduling.GetHostPorts(in.pod)); err != nil {
-		return fit, fmt.Errorf("checking host port usage, %w", err)
+	ports := scheduling.GetHostPorts(in.pod)
+	for _, usage := range []*scheduling.HostPortUsage{n.HostPortUsage(), n.added.hostPorts} {
+		if err := usage.Conflicts(in.pod, ports); err != nil {
+			return fit, fmt.Errorf("checking host port usage, %w", err)
+		}
 	}
 	return fit, nil
 }
@@ -253,8 +274,7 @@ func (n *ExistingNode) Add(ctx context.Context, pod *v1.Pod, podData *PodData, n
 	resources.SubtractFrom(n.remainingResources, podData.Requests)
 	n.requirements = nodeRequirements
 	n.topology.Record(pod, n.cachedTaints, nodeRequirements)
-	n.HostPortUsage().Add(pod, scheduling.GetHostPorts(pod))
-	n.VolumeUsage().Add(pod, volumes)
+	n.added.add(pod, volumes)
 	// Commit the DRA device allocation now that the placement decision is finalized. The Allocation handle is nil when
 	// there were no new device allocations to commit (e.g. every claim was already allocated in-cluster).
 	if allocationResult != nil && allocationResult.Allocation != nil {

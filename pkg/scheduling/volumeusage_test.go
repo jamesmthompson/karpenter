@@ -39,4 +39,18 @@ var _ = Describe("VolumeUsage", func() {
 		usage.AddFallbackLimit(driver, 1)
 		Expect(usage.ExceedsLimits(Volumes{driver: sets.New("volume-a", "volume-b", "volume-c")})).To(Succeed())
 	})
+	It("should count added volumes and use fallback limits only for unpublished drivers, without changing the usage", func() {
+		const driver = "fake.csi.provider"
+		usage := NewVolumeUsage()
+		fallback := map[string]int{driver: 2}
+		added := Volumes{driver: sets.New("volume-a")}
+		Expect(usage.ExceedsLimitsWith(fallback, added, Volumes{driver: sets.New("volume-b")})).To(Succeed())
+		Expect(usage.ExceedsLimitsWith(fallback, added, Volumes{driver: sets.New("volume-b", "volume-c")})).To(HaveOccurred())
+		Expect(usage.ExceedsLimits(Volumes{driver: sets.New("volume-a", "volume-b", "volume-c")})).To(Succeed())
+
+		usage.AddLimit(driver, 3)
+		Expect(usage.ExceedsLimitsWith(fallback, added, Volumes{driver: sets.New("volume-b", "volume-c")})).To(Succeed())
+		usage.AddUnbounded(driver)
+		Expect(usage.ExceedsLimitsWith(fallback, added, Volumes{driver: sets.New("volume-b", "volume-c", "volume-d")})).To(Succeed())
+	})
 })

@@ -247,8 +247,7 @@ func (n *ExistingNode) reserveFor(ctx context.Context, kubeClient client.Client,
 			return fmt.Sprintf("competing pod: the volumes of pod %s, which isn't replayed, can't be read, %s", klog.KObj(p), err)
 		}
 		resources.SubtractFrom(n.remainingResources, resources.RequestsForPods(p))
-		n.HostPortUsage().Add(p, scheduling.GetHostPorts(p))
-		n.VolumeUsage().Add(p, volumes)
+		n.added.add(p, volumes)
 	}
 	return ""
 }

@@ -2959,6 +2959,48 @@ var _ = Context("Scheduling", func() {
 			// we need to create a new node as the in-flight one can only contain 5 pods due to the CSINode volume limit
 			Expect(nodeList.Items).To(HaveLen(2))
 		})
+		It("should leave the records of the nodes it places pods on unchanged", func() {
+			// A simulation keeps what it adds to an existing node beside the node's record (ExistingNode), so a
+			// simulation given cluster state's own records, not copies, leaves them as they were.
+			ExpectApplied(ctx, env.Client, nodePool)
+			initialPod := test.UnschedulablePod(test.PodOptions{HostPorts: []int32{80}})
+			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, initialPod)
+			node := ExpectScheduled(ctx, env.Client, initialPod)
+			ExpectApplied(ctx, env.Client, &storagev1.CSINode{
+				ObjectMeta: metav1.ObjectMeta{Name: node.Name},
+				Spec: storagev1.CSINodeSpec{Drivers: []storagev1.CSINodeDriver{{
+					Name: csiProvider, NodeID: "fake-node-id", Allocatable: &storagev1.VolumeNodeResources{Count: new(int32(10))},
+				}}},
+			})
+			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
+			ExpectApplied(ctx, env.Client, test.StorageClass(test.StorageClassOptions{
+				ObjectMeta:        metav1.ObjectMeta{Name: "my-storage-class"},
+				Provisioner:       new(csiProvider),
+				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				Zones:             []string{"test-zone-1"}}))
+			var pods []*corev1.Pod
+			for i := range 3 {
+				pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
+					StorageClassName: new("my-storage-class"),
+					ObjectMeta:       metav1.ObjectMeta{Name: fmt.Sprintf("my-claim-%d", i)},
+				})
+				ExpectApplied(ctx, env.Client, pvc)
+				pods = append(pods, test.UnschedulablePod(test.PodOptions{PersistentVolumeClaims: []string{pvc.Name}, HostPorts: []int32{int32(81 + i)}}))
+			}
+			ExpectApplied(ctx, env.Client, lo.Map(pods, func(p *corev1.Pod, _ int) client.Object { return p })...)
+
+			var records, kept []*state.StateNode
+			for n := range cluster.Nodes() {
+				records, kept = append(records, n), append(kept, n.DeepCopy())
+			}
+			s, err := prov.NewScheduler(ctx, pods, records, nil)
+			Expect(err).ToNot(HaveOccurred())
+			results, err := s.Solve(ctx, pods)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(results.PodErrors).To(BeEmpty())
+			Expect(lo.SumBy(results.ExistingNodes, func(n *scheduling.ExistingNode) int { return len(n.Pods) })).To(Equal(3))
+			Expect(records).To(Equal(kept))
+		})
 		It("should launch a single node if all pods use the same PVC", func() {
 			ExpectApplied(ctx, env.Client, nodePool)
 			initialPod := test.UnschedulablePod()
