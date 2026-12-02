@@ -359,6 +359,25 @@ var _ = Describe("Replaying the destinations check's record", func() {
 				LabelSelector: &metav1.LabelSelector{MatchLabels: spread}}}})
 			randomly(spread)
 		})
+		Context("volume zones", func() {
+			It("keeps the record while the volume may be anywhere, and simulates when it binds to another zone", func() {
+				sc := test.StorageClass(test.StorageClassOptions{ObjectMeta: metav1.ObjectMeta{Name: "replay-wffc"}, Provisioner: lo.ToPtr("csi.example.com"),
+					VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer)})
+				pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{ObjectMeta: metav1.ObjectMeta{Name: "replay-zonal"}, StorageClassName: lo.ToPtr(sc.Name)})
+				ExpectApplied(ctx, env.Client, sc, pvc)
+				moving(test.PodOptions{PersistentVolumeClaims: []string{pvc.Name}})
+				Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+				expectKept()
+				pv := test.PersistentVolume(test.PersistentVolumeOptions{ObjectMeta: metav1.ObjectMeta{Name: "replay-zonal-pv"}, Zones: []string{zone(2)}, StorageClassName: sc.Name})
+				ExpectApplied(ctx, env.Client, pv)
+				pvc = ExpectExists(ctx, env.Client, pvc)
+				pvc.Spec.VolumeName = pv.Name
+				ExpectApplied(ctx, env.Client, pvc)
+				resetCounters()
+				_ = move.Check(ctx, nil, disruption.StepLaunch)
+				expectCounter("destinations/kept", 0)
+			})
+		})
 		Context("affinity and anti-affinity", func() {
 			anchor := map[string]string{"app": "anchor"}
 			mover := map[string]string{"app": "mover"}

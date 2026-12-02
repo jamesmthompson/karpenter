@@ -78,8 +78,6 @@ func replayed(placed) Replay { return Replayed() }
 // every node.
 func replayAlternatives(p placed) Replay {
 	switch {
-	case len(p.podData.VolumeRequirements) > 0:
-		return NotReplayed("replaying a pod with volume topology isn't implemented yet")
 	case p.podData.HasResourceClaimRequests:
 		return NotReplayed("dynamic resource allocation searches devices shared across pods and nodes, so it always simulates")
 	}
