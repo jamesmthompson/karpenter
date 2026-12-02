@@ -280,8 +280,8 @@ func (c *Cluster) ForPodsWithAntiAffinity(fn func(p *corev1.Pod, n *corev1.Node)
 	})
 }
 
-// Nodes returns an iterator which iterates over the state nodes in the cluster under a read-lock. It is not safe to
-// store the state.StateNode object and it should only be accessed while the iterator is active.
+// Nodes returns an iterator which iterates over the state nodes in the cluster under a read-lock. Records never change
+// (StateNode), so a caller may keep one and read it after the iterator is done; it is the node as it was when read.
 func (c *Cluster) Nodes() iter.Seq[*StateNode] {
 	return func(yield func(*StateNode) bool) {
 		c.mu.RLock()
@@ -348,7 +348,7 @@ func (c *Cluster) NominateNodeForPod(ctx context.Context, providerID string) {
 	defer c.mu.Unlock()
 
 	if n, ok := c.nodes[providerID]; ok {
-		n.Nominate(ctx, c.clock) // extends nomination window if already nominated
+		c.nodes[providerID] = n.nominated(ctx, c.clock) // extends nomination window if already nominated
 	}
 }
 
@@ -386,9 +386,10 @@ func (c *Cluster) UnmarkForDeletion(providerIDs ...string) {
 	defer c.recount(providerIDs...)
 
 	for _, id := range providerIDs {
-		if n, ok := c.nodes[id]; ok {
-			oldNode := n.ShallowCopy()
+		if oldNode, ok := c.nodes[id]; ok {
+			n := oldNode.shallowCopy()
 			n.markedForDeletion = false
+			c.nodes[id] = n
 			c.updateNodePoolResources(oldNode, n)
 			if n.NodeClaim != nil && n.NodeClaim.DeletionTimestamp.IsZero() {
 				c.NodePoolState.MarkNodeClaimActive(n.NodeClaim.Labels[v1.NodePoolLabelKey], n.NodeClaim.Name)
@@ -404,9 +405,10 @@ func (c *Cluster) MarkForDeletion(providerIDs ...string) {
 	defer c.recount(providerIDs...)
 
 	for _, id := range providerIDs {
-		if n, ok := c.nodes[id]; ok {
-			oldNode := n.ShallowCopy()
+		if oldNode, ok := c.nodes[id]; ok {
+			n := oldNode.shallowCopy()
 			n.markedForDeletion = true
+			c.nodes[id] = n
 			c.updateNodePoolResources(oldNode, n)
 			if n.NodeClaim != nil {
 				c.NodePoolState.MarkNodeClaimDeleting(n.NodeClaim.Labels[v1.NodePoolLabelKey], n.NodeClaim.Name)
@@ -817,9 +819,11 @@ func (c *Cluster) cleanupNodeClaim(name string) {
 			c.updateNodePoolResources(c.nodes[id], nil)
 			delete(c.nodes, id)
 		} else {
-			oldNode := c.nodes[id].ShallowCopy()
-			c.nodes[id].NodeClaim = nil
-			c.updateNodePoolResources(oldNode, c.nodes[id])
+			oldNode := c.nodes[id]
+			n := oldNode.shallowCopy()
+			n.NodeClaim = nil
+			c.nodes[id] = n
+			c.updateNodePoolResources(oldNode, n)
 		}
 		c.MarkUnconsolidated()
 	}
@@ -872,9 +876,11 @@ func (c *Cluster) cleanupNode(name string) {
 			c.updateNodePoolResources(c.nodes[id], nil)
 			delete(c.nodes, id)
 		} else {
-			oldNode := c.nodes[id].ShallowCopy()
-			c.nodes[id].Node = nil
-			c.updateNodePoolResources(oldNode, c.nodes[id])
+			oldNode := c.nodes[id]
+			n := oldNode.shallowCopy()
+			n.Node = nil
+			c.nodes[id] = n
+			c.updateNodePoolResources(oldNode, n)
 		}
 		delete(c.nodeNameToProviderID, name)
 		c.MarkUnconsolidated()
@@ -997,14 +1003,17 @@ func (c *Cluster) updateNodeUsageFromPod(ctx context.Context, pod *corev1.Pod) e
 		return nil
 	}
 
-	n, ok := c.nodes[c.nodeNameToProviderID[pod.Spec.NodeName]]
+	id := c.nodeNameToProviderID[pod.Spec.NodeName]
+	n, ok := c.nodes[id]
 	if !ok {
 		// the node must exist for us to update the resource requests on the node
 		return errors.NewNotFound(schema.GroupResource{Resource: "Node"}, pod.Spec.NodeName)
 	}
-	if err := n.updateForPod(ctx, c.kubeClient, pod); err != nil {
+	n, err := n.withPod(ctx, c.kubeClient, pod)
+	if err != nil {
 		return err
 	}
+	c.nodes[id] = n
 	c.cleanupOldBindings(pod)
 	c.bindings[client.ObjectKeyFromObject(pod)] = pod.Spec.NodeName
 	return nil
@@ -1018,12 +1027,13 @@ func (c *Cluster) updateNodeUsageFromPodCompletion(podKey types.NamespacedName) 
 	}
 
 	delete(c.bindings, podKey)
-	n, ok := c.nodes[c.nodeNameToProviderID[nodeName]]
+	id := c.nodeNameToProviderID[nodeName]
+	n, ok := c.nodes[id]
 	if !ok {
 		// we weren't tracking the node yet, so nothing to do
 		return
 	}
-	n.cleanupForPod(podKey)
+	c.nodes[id] = n.withoutPod(podKey)
 }
 
 func (c *Cluster) cleanupOldBindings(pod *corev1.Pod) {
@@ -1034,9 +1044,9 @@ func (c *Cluster) cleanupOldBindings(pod *corev1.Pod) {
 		}
 		// the pod has switched nodes, this can occur if a pod name was re-used, and it was deleted/re-created rapidly,
 		// binding to a different node the second time
-		if oldNode, ok := c.nodes[c.nodeNameToProviderID[oldNodeName]]; ok {
+		if id := c.nodeNameToProviderID[oldNodeName]; c.nodes[id] != nil {
 			// we were tracking the old node, so we need to reduce its capacity by the amount of the pod that left
-			oldNode.cleanupForPod(client.ObjectKeyFromObject(pod))
+			c.nodes[id] = c.nodes[id].withoutPod(client.ObjectKeyFromObject(pod))
 			delete(c.bindings, client.ObjectKeyFromObject(pod))
 		}
 	}

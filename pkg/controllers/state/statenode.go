@@ -20,6 +20,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/awslabs/operatorpkg/serrors"
@@ -174,6 +175,11 @@ func (n StateNodes) CurrentlyReschedulablePods(ctx context.Context, kubeClient c
 // StateNode is a cached version of a node in the cluster that maintains state which is expensive to compute every time it's
 // needed.  This currently contains node utilization across all the allocatable resources, but will soon be used to
 // compute topology information.
+//
+// A StateNode is a record that cluster state never changes once it holds it: every update builds a new record and
+// replaces the old one in Cluster's map, so a record once read never changes, and a caller may keep it and read it
+// without cluster state's lock (Cluster.Nodes). Nothing else changes a record either; a simulation keeps what it adds
+// to a node beside it (scheduling.ExistingNode).
 // +k8s:deepcopy-gen=true
 // nolint: revive
 type StateNode struct {
@@ -213,21 +219,26 @@ func NewNode() *StateNode {
 	}
 }
 
-func (in *StateNode) ShallowCopy() *StateNode {
-	return &StateNode{
-		Node:                in.Node,
-		NodeClaim:           in.NodeClaim,
-		daemonSetRequests:   in.daemonSetRequests,
-		daemonSetLimits:     in.daemonSetLimits,
-		podRequests:         in.podRequests,
-		podLimits:           in.podLimits,
-		podDisruptionCosts:  in.podDisruptionCosts,
-		hostPortUsage:       in.hostPortUsage,
-		volumeUsage:         in.volumeUsage,
-		markedForDeletion:   in.markedForDeletion,
-		nominatedUntil:      in.nominatedUntil,
-		repairPolicyMatches: in.repairPolicyMatches,
-	}
+// shallowCopy is a new record with the same contents. It shares the pod usage (requests, limits, disruption costs, host
+// ports, volumes), so the caller may set the new record's Node, NodeClaim, mark and nomination, but not change its pod
+// usage (copyForPods).
+func (in *StateNode) shallowCopy() *StateNode {
+	out := *in
+	return &out
+}
+
+// copyForPods is a new record with the same contents whose pod usage the caller may change: it copies the pod usage and
+// shares the Node and NodeClaim objects, which cluster state replaces and never edits.
+func (in *StateNode) copyForPods() *StateNode {
+	out := *in
+	out.daemonSetRequests = maps.Clone(in.daemonSetRequests)
+	out.daemonSetLimits = maps.Clone(in.daemonSetLimits)
+	out.podRequests = maps.Clone(in.podRequests)
+	out.podLimits = maps.Clone(in.podLimits)
+	out.podDisruptionCosts = maps.Clone(in.podDisruptionCosts)
+	out.hostPortUsage = in.hostPortUsage.DeepCopy()
+	out.volumeUsage = in.volumeUsage.DeepCopy()
+	return &out
 }
 
 // GetRepairResult returns the repair decision for the Node at now, from the policy matches the Node informer keeps
@@ -555,8 +566,11 @@ func (in *StateNode) Deleted() bool {
 		(in.Node != nil && in.NodeClaim == nil && !in.Node.DeletionTimestamp.IsZero())
 }
 
-func (in *StateNode) Nominate(ctx context.Context, clk clock.Clock) {
-	in.nominatedUntil = metav1.Time{Time: clk.Now().Add(nominationWindow(ctx))}
+// nominated is a new record nominated until the nomination window from now ends.
+func (in *StateNode) nominated(ctx context.Context, clk clock.Clock) *StateNode {
+	out := in.shallowCopy()
+	out.nominatedUntil = metav1.Time{Time: clk.Now().Add(nominationWindow(ctx))}
+	return out
 }
 
 func (in *StateNode) Nominated(clk clock.Clock) bool {
@@ -567,6 +581,23 @@ func (in *StateNode) Managed() bool {
 	return in.NodeClaim != nil
 }
 
+// withPod is a new record with the pod's usage added, or updated if the record has it. The record is unchanged.
+func (in *StateNode) withPod(ctx context.Context, kubeClient client.Client, pod *corev1.Pod) (*StateNode, error) {
+	out := in.copyForPods()
+	if err := out.updateForPod(ctx, kubeClient, pod); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// withoutPod is a new record without the pod's usage. The record is unchanged.
+func (in *StateNode) withoutPod(podKey types.NamespacedName) *StateNode {
+	out := in.copyForPods()
+	out.cleanupForPod(podKey)
+	return out
+}
+
+// updateForPod adds the pod's usage to a record that cluster state hasn't published yet (newStateFromNode, withPod).
 func (in *StateNode) updateForPod(ctx context.Context, kubeClient client.Client, pod *corev1.Pod) error {
 	podKey := client.ObjectKeyFromObject(pod)
 	hostPorts := scheduling.GetHostPorts(pod)
@@ -598,6 +629,7 @@ func (in *StateNode) updateForPod(ctx context.Context, kubeClient client.Client,
 	return nil
 }
 
+// cleanupForPod removes the pod's usage from a record that cluster state hasn't published yet (withoutPod).
 func (in *StateNode) cleanupForPod(podKey types.NamespacedName) {
 	in.hostPortUsage.DeletePod(podKey)
 	in.volumeUsage.DeletePod(podKey)
