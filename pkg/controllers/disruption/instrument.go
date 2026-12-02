@@ -24,6 +24,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // This file is built only for tests (-tags test_instrument) and the benchmark (-tags test_performance). Without
@@ -44,6 +45,17 @@ func count(name string) {
 }
 
 func countf(format string, args ...any) { count(fmt.Sprintf(format, args...)) }
+
+// timed starts timing name. The function it returns adds the elapsed microseconds to the counter us/<name> and counts
+// n/<name>.
+func timed(name string) func() {
+	start := time.Now()
+	return func() {
+		c, _ := counters.LoadOrStore("us/"+name, &atomic.Int64{})
+		c.(*atomic.Int64).Add(time.Since(start).Microseconds())
+		count("n/" + name)
+	}
+}
 
 // Counters returns the counters' values.
 func Counters() map[string]int64 {

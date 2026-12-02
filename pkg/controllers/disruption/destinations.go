@@ -105,6 +105,12 @@ func (ch Checks) destinations(ctx context.Context, s *Reader, m *Move) (sets.Set
 		}
 	}
 	s.markPlaced(m, placed)
+	for range used {
+		count("destinations/used-nodes")
+	}
+	for range moving {
+		count("destinations/moved-pods")
+	}
 	return used, nil
 }
 

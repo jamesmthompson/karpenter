@@ -24,5 +24,6 @@ import "context"
 
 func count(string)                                                          {}
 func countf(string, ...any)                                                 {}
+func timed(string) func()                                                   { return func() {} }
 func shadowCheckFailed(context.Context, *Reader, *Move, Check, Step, error) {}
 func shadowBudgetRead(*Reader)                                              {}

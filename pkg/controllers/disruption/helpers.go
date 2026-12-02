@@ -59,11 +59,18 @@ type SimulationOptions struct {
 // simulation entry point: planning simulates through a planning reader, which publishes the provisioner's events, and
 // the destinations check through a check's reader, which publishes none.
 func (s *Reader) Simulate(ctx context.Context, pdbs *pdb.Limits, schedulerOpts []scheduling.Options, simulationOpts SimulationOptions, candidates ...*Candidate) (scheduling.Results, error) {
+	caller := lo.Ternary(s.recorder == events.Recorder(discardEvents{}), "check", "planning")
+	defer timed("simulate/" + caller)()
+	done := timed("simulate/" + caller + "/pending")
 	pending, err := s.PendingPods(ctx)
+	done()
 	if err != nil {
 		return scheduling.Results{}, err
 	}
-	return simulateScheduling(ctx, s.ch.kubeClient, s.ch.provisioner, s.ch.clock, s.recorder, ownedNodes(s.nodes()), pending, pdbs, schedulerOpts, simulationOpts, candidates...)
+	done = timed("simulate/" + caller + "/copy")
+	nodes := ownedNodes(s.nodes())
+	done()
+	return simulateScheduling(ctx, s.ch.kubeClient, s.ch.provisioner, s.ch.clock, s.recorder, nodes, pending, pdbs, schedulerOpts, simulationOpts, candidates...)
 }
 
 // ownedNodes are state nodes no one else holds: the scheduler writes into the nodes it is given
@@ -136,6 +143,7 @@ func simulateScheduling(ctx context.Context, kubeClient client.Client, provision
 	// Both consolidation candidate pods and pods on already-deleting nodes are migrating off their current nodes, so
 	// the DRA allocator should treat the devices they hold as available for reallocation (and re-allocate their claims).
 	deletingPodUIDs := sets.New(lo.Map(append(candidatePods, deletingNodePods...), func(p *corev1.Pod, _ int) types.UID { return p.UID })...)
+	done := timed("simulate/new-scheduler")
 	scheduler, err := provisioner.NewScheduler(
 		log.IntoContext(ctx, operatorlogging.NopLogger),
 		pods,
@@ -143,11 +151,14 @@ func simulateScheduling(ctx context.Context, kubeClient client.Client, provision
 		deletingPodUIDs,
 		opts...,
 	)
+	done()
 	if err != nil {
 		return scheduling.Results{}, fmt.Errorf("creating scheduler, %w", err)
 	}
 
+	done = timed("simulate/solve")
 	results, err := scheduler.Solve(log.IntoContext(ctx, operatorlogging.NopLogger), pods)
+	done()
 	if err != nil {
 		return scheduling.Results{}, fmt.Errorf("scheduling pods, %w", err)
 	}

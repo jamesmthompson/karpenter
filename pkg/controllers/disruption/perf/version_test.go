@@ -29,10 +29,15 @@ import (
 	"os"
 	"runtime"
 	"runtime/pprof"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/samber/lo"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
@@ -110,6 +115,9 @@ func newDisruptionPass(w *world, st *stats) func(context.Context) error {
 				lo.Must0(pprof.Lookup("mutex").WriteTo(out, 0))
 			}()
 		}
+		if os.Getenv("PERF_REEVAL_PROBE") == "1" {
+			reevaluationProbe(ctx, w, st)
+		}
 		ph.start = time.Now()
 		ph.lastEnd = ph.start
 		_, err := ctrl.Reconcile(ctx)
@@ -165,4 +173,73 @@ func duringPass(w *world, _ *stats) func(context.Context) error {
 		}
 		return passPlanner.Provisioning().PlanProvisioning(ctx, results)
 	}
+}
+
+// reevaluationProbe times, before the pass (PERF_REEVAL_PROBE=1), the reads a re-evaluation of recorded placement
+// conditions makes, each the median of 21 runs: one pass over every node without copying, reading what room, deletion
+// and labels need; the pending pods; the bound pods with required anti-affinity, each term matched against 60 pods'
+// labels; copies of 20 nodes; the pods of 5 label selectors; one NodePool's instance types; and, for comparison, the
+// copy of every node a simulation makes.
+func reevaluationProbe(ctx context.Context, w *world, st *stats) {
+	median := func(name string, f func()) {
+		var ds []time.Duration
+		for i := 0; i < 21; i++ {
+			start := time.Now()
+			f()
+			ds = append(ds, time.Since(start))
+		}
+		sort.Slice(ds, func(i, j int) bool { return ds[i] < ds[j] })
+		st.add("probe/"+name, ds[len(ds)/2])
+	}
+	var keys []string
+	for n := range w.cluster.Nodes() {
+		if len(keys) < 20 {
+			keys = append(keys, n.ProviderID())
+		}
+	}
+	median("nodes-pass", func() {
+		ok := 0
+		for n := range w.cluster.Nodes() {
+			if !n.MarkedForDeletion() && len(n.Available()) > 0 && n.Labels()[corev1.LabelTopologyZone] != "" {
+				ok++
+			}
+		}
+	})
+	median("pending-pods", func() { lo.Must(w.prov.GetPendingPods(ctx)) })
+	var sample []map[string]string
+	pods := &corev1.PodList{}
+	lo.Must0(w.c.List(ctx, pods, client.InNamespace("default"), client.Limit(60)))
+	for i := range pods.Items {
+		if len(sample) < 60 {
+			sample = append(sample, pods.Items[i].Labels)
+		}
+	}
+	median("anti-affinity-pods", func() {
+		w.cluster.ForPodsWithAntiAffinity(func(p *corev1.Pod, _ *corev1.Node) bool {
+			if p.Spec.Affinity == nil || p.Spec.Affinity.PodAntiAffinity == nil {
+				return true
+			}
+			for _, t := range p.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
+				sel := lo.Must(metav1.LabelSelectorAsSelector(t.LabelSelector))
+				for _, l := range sample {
+					sel.Matches(labels.Set(l))
+				}
+			}
+			return true
+		})
+	})
+	median("copy-20-nodes", func() {
+		for _, k := range keys {
+			w.cluster.DeepCopyNode(k)
+		}
+	})
+	median("pods-of-5-selectors", func() {
+		for i := 0; i < 5; i++ {
+			lo.Must0(w.c.List(ctx, &corev1.PodList{}, client.InNamespace("default"), client.MatchingLabels{"app": fmt.Sprintf("app-%d", i)}))
+		}
+	})
+	median("instance-types", func() {
+		lo.Must(w.cp.GetInstanceTypes(ctx, w.nodePool("np-on-demand", "on-demand")))
+	})
+	median("copy-all-nodes", func() { w.cluster.DeepCopyNodes() })
 }
