@@ -244,9 +244,12 @@ uses an optimistic lock.
 The rule: each check is judged correct from its own code, against the cluster as it is read when the check runs. A
 cache may only save work; it never changes an answer.
 
-- **Every check runs in full before each of its steps.** Nothing a check returned earlier is kept and reused: not a
-  pass, not a simulation, not a value it read. The destinations check runs its simulation before step 1 and again
-  before step 2; the balanced check computes the move's savings from current prices each time.
+- **Every check runs in full before each of its steps.** Nothing a check returned earlier is kept and reused as an
+  answer: not a pass, not a value it read. The balanced check computes the move's savings from current prices each
+  time. The destinations check keeps one thing, where the last simulation for the move placed its pods, and replays
+  it (below): the replay decides afresh, through the scheduler's own checks, whether those placements still hold; a
+  replay that can't decide, or doesn't hold, makes the check simulate as before. The stored placements only save the
+  search; they never pass a move a fresh check of them would fail, and never fail a move.
 - **Checks read the cluster and the clock as they are.** A check's reader keeps nothing and computes each value at each read: each source's candidate (from its node, its pods and the PDBs), NodePools and
   their instance types, NodePool totals, pending pods, in-flight NodeClaims. The clock is read when a check reads it.
 - **One stored value is read: each NodePool's budget count.** Recounting a NodePool's nodes under cluster state's read
@@ -272,14 +275,48 @@ cache may only save work; it never changes an answer.
   5 minutes): single-node and multi-node consolidation skip generating while nothing changed since they last found
   nothing. Neither reaches a check.
 
+**Replaying the destinations check's record** (`disruption/replay.go`, `provisioning/scheduling/dependencies.go`).
+A simulation run with `RecordPlacements` records where it placed each pod: an existing node, or a new NodeClaim of a
+NodePool. Moves keep their planning simulation's record, and the destinations check keeps the record of each
+simulation it runs. Before steps 1 and 2 the check replays the record: a simulation that builds existing nodes only
+for the destinations of the move's pods (the other nodes count only for topology domains and NodePool limits), and
+tries each recorded pod there only where it was placed, with the pods, nodes, DaemonSets, PVCs, NodePools, instance
+types and prices as they are now. It guarantees that the recorded placement is still valid, not that a fresh greedy
+simulation would choose it; a higher-weight NodePool or a cheaper replacement that became possible isn't looked for
+(the next pass finds better moves).
+- Each step of `ExistingNode.CanAdd` and `NodeClaim.CanAdd` (`existingNodeSteps`, `nodeClaimSteps`) says how a replay
+  re-evaluates it: `Replayed` (running it again re-evaluates what it read) or `NotReplayed(why)`. The zero value counts
+  as not replayed, so a step added without a replay makes its placements simulate. DRA claims are not replayed: the
+  allocator searches devices shared across pods and nodes. `TestPlacementSteps` parses the two files and fails if
+  `CanAdd` is anything but the loop over its steps, if a step lacks a replay function, or if the steps differ from its
+  list.
+- A replay tries again every recorded pod on an existing node (the move's pods, and the pending pods the record placed
+  anywhere), and the recorded pods on the move's new NodeClaims. The other pods to place now (new pending pods, pods of
+  newly deleting nodes, recorded pods left unplaced or on other new NodeClaims) compete: each counts against the room,
+  host ports and volumes of every destination it tolerates and whose labels its required node affinity accepts,
+  whatever order they would bind in. (Counting the record's pending pods that way too, the simple rule first tried,
+  made every replay fail in the benchmarks: 250 pending pods at 5% of a node each are more than any node's room.) One that a replayed pod's topology counts, whose required anti-affinity selects a replayed pod, or that
+  could go on a NodeClaim of a replayed NodeClaim's NodePool, leaves the replay undecided. A new pod on a source, an
+  unreplayable placement, a replayed pod that doesn't fit, a replay the judge rejects, or a moved pod on a new NodeClaim
+  that an existing node now has room for: each makes the check simulate and keep the new record.
+- Pods of other executing moves never compete: until their step 2 their nodes aren't deleting, so no simulation has
+  them; the executor's claim keeps two moves off the same destination.
+
 **Shadow mode** (built only with `-tags test_instrument`, instrument.go; with the tag the disruption and planner suites turn it on and fail a spec that recorded a mismatch). Every check that fails is run again with a fresh reader, writing nothing, and a fresh pass is a mismatch. A destinations failure that comes from the claim
 (another move holds the nodes) is not compared. Every budget read also recounts every NodePool's nodes and compares the
-kept counts, which covers the passing direction for the one stored value. The destinations specs include a randomized
-one that applies random changes to a destination and to pending pods between a move's checks.
+kept counts, which covers the passing direction for the one stored value. Every destinations check that keeps its
+record is checked too: the record is replayed against copies of every node with the pods it left out placed as any
+simulation places them, and a replayed pod that doesn't fit there is a mismatch; a fresh simulation the judge rejects
+is counted as a divergence (`shadow/divergence`), not a mismatch, since a different valid placement may exist. The
+specs in `disruption/replay_test.go` make each kind of change a placement step reads, with the expected outcome, and
+random sequences of them.
 
 **Counters** (`disruption.Counters`, built only with `-tags test_instrument` or `test_performance`, for the benchmark and tests): `check-runs/<check>` (a check ran; for
 destinations, a simulation ran), `claim-reruns`, `generation-skipped/<consolidation type>`, `generation-budget-hit`,
-`generation-stopped-in/<consolidation type>`, `generation-not-reached/<consolidation type>`.
+`generation-stopped-in/<consolidation type>`, `generation-not-reached/<consolidation type>`, `destinations/kept`
+(a replay kept the record), `destinations/fallback/<reason>` (the check simulated, and why), `destinations/simulations`,
+`shadow/divergence`, and the simulation timers `us/simulate/<caller>[/copy|/pending]`, `us/simulate/new-scheduler`,
+`us/simulate/solve` (microseconds; `n/...` counts them).
 
 ## Planning writes nothing
 
