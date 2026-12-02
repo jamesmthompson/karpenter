@@ -308,7 +308,9 @@ simulation would choose it; a higher-weight NodePool or a cheaper replacement th
 - Nothing is copied: cluster state never edits a node's record (`state.StateNode`), every update replaces it, so a
   simulation reads the records as they were when it listed them (`Cluster.ListNodes`) without holding the lock, and
   the scheduler keeps the pods it adds to a node, with their host ports and volumes, beside the record
-  (`scheduling.ExistingNode`).
+  (`scheduling.ExistingNode`). A record holds its pods' totals, not each pod's usage, which cluster state keeps
+  apart, so a pod event builds one new record without copying anything that grows with the node's pods but its host
+  ports and volumes, and a pod event that changes no total (a new condition) keeps the record.
 - Pods of other executing moves never compete: until their step 2 their nodes aren't deleting, so no simulation has
   them; the executor's claim keeps two moves off the same destination.
 
