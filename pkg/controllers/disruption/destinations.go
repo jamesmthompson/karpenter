@@ -29,6 +29,7 @@ import (
 
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
+	"sigs.k8s.io/karpenter/pkg/utils/pdb"
 )
 
 // Destinations: the move's pods still have somewhere to go. It runs the scheduling simulation every method plans
@@ -38,7 +39,13 @@ import (
 // binds). They must all be placed, on initialized nodes or on no more new nodes than the move launches. New nodes that
 // hold only other pods are another move's business, so an unrelated pending pod that needs its own node doesn't stop
 // the move. As today's validation, it also fails if the pods now fit with no new node, and a single replacement's
-// instance types must still fit. It keeps nothing between steps: the simulation runs before each step.
+// instance types must still fit.
+//
+// It keeps one thing between steps: where the last simulation for the move placed its pods (placementRecord). Before
+// a step it first replays that record against the cluster as it is now, trying each recorded pod only where it was
+// placed, through the scheduler's own checks. If every pod still fits there, and the replay is judged as a simulation
+// is, the check passes without simulating. Otherwise, or if the record can't be replayed, it simulates as above and
+// keeps the new simulation's record. A replay never fails the move: only a simulation does.
 //
 // Before each step, the existing nodes that step's simulation placed the move's pods on are claimed into the move's
 // footprint. The claim refuses nodes another executing move uses, which stops the move, and nodes another move claimed
@@ -86,14 +93,22 @@ func (ch Checks) destinations(ctx context.Context, s *Reader, m *Move) (sets.Set
 	if err != nil {
 		return nil, err
 	}
-	results, err := s.Simulate(ctx, pdbs, []pscheduling.Options{pscheduling.IsConsolidationSimulation}, SimulationOptions{}, sources...)
-	if err != nil {
-		return nil, failed(err)
-	}
 	planned := lo.Map(m.Launches(), func(r *Replacement, _ int) *pscheduling.NodeClaim { return r.NodeClaim })
-	used, err := judgeDestinations(results, moving, planned)
-	if err != nil {
-		return nil, failed(err)
+	results, used, why := ch.replay(ctx, s, m, pdbs, sources, moving, planned)
+	if why == "" {
+		count("destinations/kept")
+		shadowReplayKept(ctx, s, m, pdbs, sources)
+	} else {
+		countf("destinations/fallback/%s", reasonKind(why))
+		count("destinations/simulations")
+		results, err = s.Simulate(ctx, pdbs, []pscheduling.Options{pscheduling.IsConsolidationSimulation}, SimulationOptions{Record: true}, sources...)
+		if err != nil {
+			return nil, failed(err)
+		}
+		if used, err = judgeDestinations(results, moving, planned); err != nil {
+			return nil, failed(err)
+		}
+		s.setPlacementRecord(m, newPlacementRecord(results, moving))
 	}
 	placed := sets.New[types.UID]()
 	for _, pods := range append(lo.Map(results.ExistingNodes, func(en *pscheduling.ExistingNode, _ int) []*corev1.Pod { return en.Pods }),
@@ -112,6 +127,33 @@ func (ch Checks) destinations(ctx context.Context, s *Reader, m *Move) (sets.Set
 		count("destinations/moved-pods")
 	}
 	return used, nil
+}
+
+// replay replays the move's record (placementRecord) and judges it as a simulation is judged. It returns the replay's
+// results and the existing nodes they place the move's pods on, or why the record doesn't keep, and the check must
+// simulate.
+func (ch Checks) replay(ctx context.Context, s *Reader, m *Move, pdbs *pdb.Limits, sources []*Candidate, moving sets.Set[types.UID],
+	planned []*pscheduling.NodeClaim) (pscheduling.Results, sets.Set[string], string) {
+	record := m.placementRecord()
+	switch {
+	case record == nil:
+		return pscheduling.Results{}, nil, "no record"
+	case record.Unreplayable != "":
+		return pscheduling.Results{}, nil, "unreplayable: " + record.Unreplayable
+	}
+	results, err := s.Simulate(ctx, pdbs, []pscheduling.Options{pscheduling.IsConsolidationSimulation},
+		SimulationOptions{Replay: &replayInput{record: record, destinationsOnly: true}}, sources...)
+	if err != nil {
+		return pscheduling.Results{}, nil, fmt.Sprintf("replay error: %s", err)
+	}
+	if why := replayFailure(results, record); why != "" {
+		return pscheduling.Results{}, nil, why
+	}
+	used, err := judgeDestinations(results, moving, planned)
+	if err != nil {
+		return pscheduling.Results{}, nil, fmt.Sprintf("judged: %s", err)
+	}
+	return results, used, ""
 }
 
 // claimedSinceError says another move claimed some of the nodes after the check that would claim them began.

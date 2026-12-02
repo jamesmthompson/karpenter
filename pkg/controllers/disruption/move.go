@@ -166,6 +166,9 @@ type Move struct {
 	// placed are source pods the move didn't plan for that a destinations check before step 1 or 2 found a place for.
 	// Before step 3 they are evicted with the rest.
 	placed sets.Set[types.UID]
+	// record is where the last simulation for the move placed its pods, which the next destinations check replays
+	// (placementRecord), or nil.
+	record *placementRecord
 }
 
 // Reason is the disruption reason the move's deletions are budgeted against (its generator's).
@@ -424,6 +427,20 @@ func (m *Move) markPlaced(uids sets.Set[types.UID]) {
 		m.placed = sets.New[types.UID]()
 	}
 	m.placed = m.placed.Union(uids)
+}
+
+// placementRecord returns the move's record, or nil.
+func (m *Move) placementRecord() *placementRecord {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.record
+}
+
+// setPlacementRecord keeps a simulation's record for the next destinations check.
+func (m *Move) setPlacementRecord(r *placementRecord) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.record = r
 }
 
 func (m *Move) wasPlaced(uid types.UID) bool {

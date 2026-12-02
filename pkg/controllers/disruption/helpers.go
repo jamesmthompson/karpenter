@@ -52,6 +52,10 @@ var errCandidateDeleting = fmt.Errorf("candidate is deleting")
 type SimulationOptions struct {
 	// IncludeBlockedCandidatePods includes candidate pods even when they cannot currently be evicted.
 	IncludeBlockedCandidatePods bool
+	// Record records where the simulation places each pod (Results.Recorded, placementRecord).
+	Record bool
+	// Replay replays a record instead of simulating afresh (placementRecord, replayInput).
+	Replay *replayInput
 }
 
 // Simulate simulates rescheduling the candidates' pods, with the pending pods, onto the cluster as it is now without
@@ -69,6 +73,10 @@ func (s *Reader) Simulate(ctx context.Context, pdbs *pdb.Limits, schedulerOpts [
 	}
 	done = timed("simulate/" + caller + "/copy")
 	nodes := ownedNodes(s.unorderedNodes())
+	if r := simulationOpts.Replay; r != nil && r.destinationsOnly {
+		// A replay places pods only on the recorded destinations, so only they are copied in full.
+		nodes = ownedNodes(s.ch.cluster.CopyNodes(func(n *state.StateNode) bool { return r.record.nodes.Has(n.Name()) }))
+	}
 	done()
 	return simulateScheduling(ctx, s.ch.kubeClient, s.ch.provisioner, s.ch.clock, s.recorder, nodes, pending, pdbs, schedulerOpts, simulationOpts, candidates...)
 }
@@ -140,6 +148,17 @@ func simulateScheduling(ctx context.Context, kubeClient client.Client, provision
 	}
 	opts = append(opts, scheduling.MinValuesPolicy(options.FromContext(ctx).MinValuesPolicy))
 	opts = append(opts, schedulerOpts...)
+	if simulationOpts.Record {
+		opts = append(opts, scheduling.RecordPlacements)
+	}
+	if simulationOpts.Replay != nil {
+		replayed, replay, why := simulationOpts.Replay.prepare(pods, candidatePods)
+		if why != "" {
+			return scheduling.Results{PodErrors: map[*corev1.Pod]error{}, Undecided: why}, nil
+		}
+		pods = replayed
+		opts = append(opts, replay)
+	}
 	// Both consolidation candidate pods and pods on already-deleting nodes are migrating off their current nodes, so
 	// the DRA allocator should treat the devices they hold as available for reallocation (and re-allocate their claims).
 	deletingPodUIDs := sets.New(lo.Map(append(candidatePods, deletingNodePods...), func(p *corev1.Pod, _ int) types.UID { return p.UID })...)

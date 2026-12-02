@@ -82,6 +82,14 @@ var _ = Describe("Destinations before each step", func() {
 		expectCounter("check-runs/destinations", 1)
 	})
 
+	It("keeps the simulation's record before step 1, and replays it before step 2", func() {
+		expectCounter("destinations/fallback/no record", 1)
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		// No placement check says how a replay re-evaluates it yet, so the record can't be replayed.
+		expectCounter("destinations/fallback/unreplayable", 1)
+		expectCounter("destinations/simulations", 2)
+		expectCounter("destinations/kept", 0)
+	})
 	It("passes again when an unrelated pending pod appears, simulating again", func() {
 		pod := test.UnschedulablePod(test.PodOptions{NodeSelector: map[string]string{corev1.LabelTopologyZone: "no-such-zone"}})
 		ExpectApplied(ctx, env.Client, pod)

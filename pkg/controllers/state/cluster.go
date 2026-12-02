@@ -305,6 +305,26 @@ func (c *Cluster) DeepCopyNodes() StateNodes {
 	})
 }
 
+// CopyNodes copies every node: in full (DeepCopy) the nodes full accepts, and the rest only in what a simulation reads
+// of a node it places no pod on: its Node and NodeClaim (labels, taints, capacity, NodePool) and whether it is marked
+// for deletion. Cluster state replaces a node's Node and NodeClaim objects when they change and never edits them, so
+// those copies share them; their pods' requests, host ports and volumes are empty.
+func (c *Cluster) CopyNodes(full func(*StateNode) bool) StateNodes {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make(StateNodes, 0, len(c.nodes))
+	for _, n := range c.nodes {
+		if full(n) {
+			out = append(out, n.DeepCopy())
+			continue
+		}
+		copied := NewNode()
+		copied.Node, copied.NodeClaim, copied.markedForDeletion, copied.nominatedUntil = n.Node, n.NodeClaim, n.markedForDeletion, n.nominatedUntil
+		out = append(out, copied)
+	}
+	return out
+}
+
 // RepairPolicyMatcher returns the matcher cluster state matches Nodes with, or nil when node repair is disabled.
 func (c *Cluster) RepairPolicyMatcher() *health.RepairPolicyMatcher {
 	return c.repairPolicyMatcher

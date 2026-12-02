@@ -1,0 +1,134 @@
+/*
+Copyright The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package disruption
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/samber/lo"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/klog/v2"
+
+	"sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
+)
+
+// placementRecord is where a simulation for a move placed the move's pods, kept so that the next destinations check
+// can replay it rather than simulate (scheduling.Record).
+//
+// A replay tries again, against the cluster as it is then, the recorded pods on the destinations of the move's pods:
+// the existing nodes and the new NodeClaims the simulation placed a move's pod on, and every pod it placed with them.
+// The other pods the simulation would place now (pending, from deleting nodes) aren't replayed: they compete, and each
+// counts against the room of every destination it could go to (scheduling.ReplayPlacements). A replay that places
+// every replayed pod where it was recorded passes the destinations check without a simulation. One that doesn't, or
+// can't decide, never fails the move: the check then simulates, as it would have without a record.
+type placementRecord struct {
+	*scheduling.Record
+	// pods are the pods the simulation placed or failed to place.
+	pods sets.Set[types.UID]
+	// nodes and claims are the existing nodes and the new NodeClaims (by hostname placeholder) it placed a move's pod on.
+	nodes, claims sets.Set[string]
+}
+
+// newPlacementRecord is the record of a simulation for a move whose pods are moving, or nil if it recorded nothing.
+func newPlacementRecord(results scheduling.Results, moving sets.Set[types.UID]) *placementRecord {
+	if results.Recorded == nil {
+		return nil
+	}
+	r := &placementRecord{Record: results.Recorded, pods: sets.New[types.UID](), nodes: sets.New[string](), claims: sets.New[string]()}
+	for _, p := range r.Placements {
+		r.pods.Insert(p.Pod.UID)
+		if !moving.Has(p.Pod.UID) {
+			continue
+		}
+		if p.Node != "" {
+			r.nodes.Insert(p.Node)
+		} else {
+			r.claims.Insert(p.NodeClaim)
+		}
+	}
+	for p := range results.PodErrors {
+		r.pods.Insert(p.UID)
+	}
+	return r
+}
+
+// replayed reports whether a replay tries the placement again: one on a destination of the move's pods.
+func (r *placementRecord) replayed(p scheduling.Placement) bool {
+	return r.nodes.Has(p.Node) || r.claims.Has(p.NodeClaim)
+}
+
+// replayInput is what a replay simulates (simulateScheduling with SimulationOptions.Replay): the replayed pods, as they
+// are now, where they were recorded, and the pods that compete with them. destinationsOnly is false for shadow mode's
+// check, which places the competing pods as any simulation does, against copies of every node.
+type replayInput struct {
+	record           *placementRecord
+	destinationsOnly bool
+}
+
+// prepare returns the pods to simulate and the scheduler option that replays them, from the pods a simulation would
+// place now and the sources' pods among them, or why the record can't be replayed.
+func (in *replayInput) prepare(pods, sourcePods []*corev1.Pod) ([]*corev1.Pod, scheduling.Options, string) {
+	r := in.record
+	if r.Unreplayable != "" {
+		return nil, nil, "unreplayable: " + r.Unreplayable
+	}
+	if p, ok := lo.Find(sourcePods, func(p *corev1.Pod) bool { return !r.pods.Has(p.UID) }); ok {
+		return nil, nil, fmt.Sprintf("new source pod: %s wasn't simulated", klog.KObj(p))
+	}
+	now := lo.SliceToMap(pods, func(p *corev1.Pod) (types.UID, *corev1.Pod) { return p.UID, p })
+	var placements []scheduling.Placement
+	replayed := sets.New[types.UID]()
+	for _, p := range r.Placements {
+		current, ok := now[p.Pod.UID]
+		if !ok || !r.replayed(p) {
+			continue
+		}
+		p.Pod = current
+		placements = append(placements, p)
+		replayed.Insert(p.Pod.UID)
+	}
+	competing := lo.Reject(pods, func(p *corev1.Pod, _ int) bool { return replayed.Has(p.UID) })
+	if in.destinationsOnly {
+		pods = lo.Filter(pods, func(p *corev1.Pod, _ int) bool { return replayed.Has(p.UID) })
+		return pods, scheduling.ReplayPlacements(placements, true, competing), ""
+	}
+	return pods, scheduling.ReplayPlacements(placements, false, nil), ""
+}
+
+// replayFailure says why a replay's results don't keep the record, or is "": it couldn't decide, or a replayed pod no
+// longer fits where it was recorded.
+func replayFailure(results scheduling.Results, record *placementRecord) string {
+	if results.Undecided != "" {
+		return "undecided: " + results.Undecided
+	}
+	replayed := sets.New(lo.FilterMap(record.Placements, func(p scheduling.Placement, _ int) (types.UID, bool) { return p.Pod.UID, record.replayed(p) })...)
+	for p, err := range results.PodErrors {
+		if replayed.Has(p.UID) {
+			return fmt.Sprintf("pod no longer fits: %s, %s", klog.KObj(p), err)
+		}
+	}
+	return ""
+}
+
+// reasonKind is the first part of a fallback reason, before ":", for counting.
+func reasonKind(why string) string {
+	kind, _, _ := strings.Cut(why, ":")
+	return kind
+}

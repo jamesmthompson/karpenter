@@ -25,6 +25,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
+	"sigs.k8s.io/karpenter/pkg/utils/pdb"
 )
 
 // This file is built only for tests (-tags test_instrument) and the benchmark (-tags test_performance). Without
@@ -140,5 +143,31 @@ func shadowBudgetRead(s *Reader) {
 	shadowCompared.Add(1)
 	if err := s.ch.cluster.VerifyBudgetCounts(); err != nil {
 		shadowMismatch("budget counts: %v", err)
+	}
+}
+
+// shadowReplayKept checks a destinations check that kept its record (Checks.replay) against fresh copies of every
+// node: it replays the record there with the pods the replay left out placed as any simulation places them, and
+// records a mismatch if a replayed pod doesn't fit where it was recorded. A fresh simulation whose judgement differs is
+// counted (shadow/divergence) but isn't a mismatch: a different, valid placement may exist.
+func shadowReplayKept(ctx context.Context, s *Reader, m *Move, pdbs *pdb.Limits, sources []*Candidate) {
+	if !shadowOn.Load() || s.dry {
+		return
+	}
+	record := m.placementRecord()
+	fresh := s.ch.Reader()
+	fresh.dry = true
+	shadowCompared.Add(1)
+	results, err := fresh.Simulate(ctx, pdbs, []pscheduling.Options{pscheduling.IsConsolidationSimulation},
+		SimulationOptions{Replay: &replayInput{record: record, destinationsOnly: false}}, sources...)
+	if err != nil {
+		shadowMismatch("move %s: the kept record's replay against every node failed: %v", m.ID, err)
+		return
+	}
+	if why := replayFailure(results, record); why != "" {
+		shadowMismatch("move %s: the destinations check kept its record, but against every node %s", m.ID, why)
+	}
+	if fresh.ch.Destinations().Run(ctx, fresh, m, StepLaunch) != nil {
+		count("shadow/divergence")
 	}
 }
