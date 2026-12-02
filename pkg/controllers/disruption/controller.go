@@ -248,8 +248,20 @@ func (c *Controller) reconcileMoves(ctx context.Context) (reconciler.Result, err
 	p := &pass{c: c, order: c.generationOrder()}
 	defer func() { c.recordGeneration(p.order, p.budget, p.notReached) }()
 	unbudgeted := lo.CountBy(p.order, func(m Method) bool { return !budgeted(m) })
-	for _, m := range p.order[:unbudgeted] {
-		moves, err := p.generate(ctx, m, planned{}, nil)
+	firstRound := p.order[:unbudgeted]
+	if rest := p.order[unbudgeted:]; len(rest) > 0 && rest[0].ConsolidationType() == EmptyConsolidationType.Name {
+		firstRound = p.order[:unbudgeted+1]
+	}
+	// The first round's methods take their candidate listings at once, as the pass starts. A listing is most of what
+	// they cost, and no listing depends on another method's moves (only the budgets each generates against do), so
+	// the first round, which the pass's first deletions come from, waits for one listing instead of one per method.
+	listings := lo.Map(firstRound, func(m Method, _ int) *candidateListing {
+		l := &candidateListing{reader: c.checks().planningReader(), class: m.Class()}
+		go func() { _, _ = l.candidates(ctx) }()
+		return l
+	})
+	for i, m := range p.order[:unbudgeted] {
+		moves, err := p.generate(ctx, m, planned{}, listings[i])
 		if err != nil {
 			return generationFailed(m, err)
 		}
@@ -258,14 +270,13 @@ func (c *Controller) reconcileMoves(ctx context.Context) (reconciler.Result, err
 	if c.generationBudget > 0 {
 		p.budget = &generationBudget{clock: c.generationClock, deadline: c.generationClock.Now().Add(c.generationBudget)}
 	}
-	firstRound := p.order[:unbudgeted]
-	if rest := p.order[unbudgeted:]; len(rest) > 0 && rest[0].ConsolidationType() == EmptyConsolidationType.Name {
-		moves, err := p.generate(ctx, rest[0], plannedBy(p.plan), nil)
+	if len(firstRound) > unbudgeted {
+		m := firstRound[unbudgeted]
+		moves, err := p.generate(ctx, m, plannedBy(p.plan), listings[unbudgeted])
 		if err != nil {
-			return generationFailed(rest[0], err)
+			return generationFailed(m, err)
 		}
-		p.add(rest[0], moves)
-		firstRound = p.order[:unbudgeted+1]
+		p.add(m, moves)
 	}
 	// What the first round takes is read before it executes: executing a move rewrites it.
 	first := p.plan
