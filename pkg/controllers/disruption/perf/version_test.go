@@ -39,6 +39,8 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/awslabs/operatorpkg/option"
+
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
@@ -99,7 +101,12 @@ func plannerOptions() planner.Options {
 func newDisruptionPass(w *world, st *stats) func(context.Context) error {
 	pl := planner.New(w.env.Clock, w.c, w.cluster, w.prov, w.cp, w.recorder, w.queue, w.clusterCost, plannerOptions())
 	passPlanner = pl
-	methods := disruption.NewMethods(w.ctx, w.env.Clock, w.cluster, w.c, w.prov, w.cp, w.recorder, w.queue, w.clusterCost, disruption.WithDelay(0))
+	// The timeline (PERF_TIMELINE) keeps the real 15s delay; a single pass measures compute only.
+	var methodOpts []option.Function[disruption.MethodOptions]
+	if os.Getenv("PERF_TIMELINE") == "" {
+		methodOpts = append(methodOpts, disruption.WithDelay(0))
+	}
+	methods := disruption.NewMethods(w.ctx, w.env.Clock, w.cluster, w.c, w.prov, w.cp, w.recorder, w.queue, w.clusterCost, methodOpts...)
 	ph := &phases{}
 	methods = lo.Map(methods, func(m disruption.Method, _ int) disruption.Method { return &timedMethod{Method: m, st: st, phases: ph} })
 	ctrl := disruption.NewController(w.ctx, w.env.Clock, w.c, w.prov, w.cp, w.recorder, w.cluster, w.queue, w.clusterCost, pl.Install(w.ctx, methods...)...)
@@ -118,9 +125,27 @@ func newDisruptionPass(w *world, st *stats) func(context.Context) error {
 		if os.Getenv("PERF_REEVAL_PROBE") == "1" {
 			reevaluationProbe(ctx, w, st)
 		}
+		// PERF_CPUPROFILE_FIRST=<file> writes a CPU profile of the pass until the first node is marked for deletion
+		// (or 10s).
+		if f := os.Getenv("PERF_CPUPROFILE_FIRST"); f != "" {
+			out := lo.Must(os.Create(f))
+			lo.Must0(pprof.StartCPUProfile(out))
+			go func() {
+				defer out.Close()
+				defer pprof.StopCPUProfile()
+				for start := time.Now(); time.Since(start) < 10*time.Second; time.Sleep(5 * time.Millisecond) {
+					for n := range w.cluster.Nodes() {
+						if n.MarkedForDeletion() {
+							return
+						}
+					}
+				}
+			}()
+		}
 		ph.start = time.Now()
 		ph.lastEnd = ph.start
-		_, err := ctrl.Reconcile(ctx)
+		res, err := ctrl.Reconcile(ctx)
+		w.requeueAfter = res.RequeueAfter
 		end := time.Now()
 		if g := ctrl.LastGeneration(); g.BudgetHit {
 			st.count("generation-budget-hit", 1)

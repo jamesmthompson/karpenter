@@ -117,6 +117,163 @@ type world struct {
 	backoff     *nodepoolbackoff.State
 
 	shape map[string]int
+	// initialNodeClaims are the NodeClaims before the measurement.
+	initialNodeClaims map[string]bool
+	// requeueAfter is how long the version's controller asked to wait after its last pass (PERF_TIMELINE).
+	requeueAfter time.Duration
+}
+
+// timeline is PERF_TIMELINE=<duration>: the disruption controller runs pass after pass, waiting what each pass
+// returns (RequeueAfter, 10s when nothing was done), with the methods' real 15s delay. The fake clock follows the
+// real clock, so compute time counts as well as the waits. A node marked for deletion is gone at once: its pods are
+// bound again, first fit by requests onto the initialized nodes not marked, and its Node and NodeClaim are deleted.
+// It records the nodes gone and their savings at each of PERF_TIMELINE_AT (20s,40s,60s,90s), and when the first
+// node was marked.
+func timeline(enabled string) (time.Duration, []time.Duration, bool) {
+	if enabled == "" {
+		return 0, nil, false
+	}
+	var at []time.Duration
+	for _, s := range strings.Split(lo.CoalesceOrEmpty(os.Getenv("PERF_TIMELINE_AT"), "20s,40s,60s,90s"), ",") {
+		at = append(at, lo.Must(time.ParseDuration(s)))
+	}
+	return lo.Must(time.ParseDuration(enabled)), at, true
+}
+
+func (w *world) runTimeline(ctx context.Context, run func(context.Context) error, until time.Duration, at []time.Duration, st *stats) error {
+	// A pass that never returns (waiting for something the harness doesn't do) ends the run a minute after its end.
+	ctx, cancel := context.WithTimeout(ctx, until+time.Minute)
+	defer cancel()
+	start := w.env.Clock.Now()
+	elapsed := func() time.Duration { return w.env.Clock.Since(start) }
+	done := make(chan struct{})
+	defer close(done)
+	// The fake clock follows the real clock.
+	go func() {
+		last := time.Now()
+		for {
+			select {
+			case <-done:
+				return
+			case <-time.After(2 * time.Millisecond):
+			}
+			now := time.Now()
+			w.env.Clock.Step(now.Sub(last))
+			last = now
+		}
+	}()
+	var mu sync.Mutex
+	gone, saved := 0, 0.0
+	handled := map[string]bool{}
+	// Nodes marked for deletion are gone at once.
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+			var marked []*state.StateNode
+			for n := range w.cluster.Nodes() {
+				if n.MarkedForDeletion() && n.Node != nil && !handled[n.Node.Name] {
+					marked = append(marked, n.DeepCopy())
+				}
+			}
+			for _, n := range marked {
+				handled[n.Node.Name] = true
+				if gone == 0 {
+					st.add("timeline/first-delete", elapsed())
+				}
+				l := n.Labels()
+				price := w.cheapest([]string{l[corev1.LabelInstanceTypeStable]}, scheduling.NewLabelRequirements(map[string]string{
+					v1.CapacityTypeLabelKey: l[v1.CapacityTypeLabelKey], corev1.LabelTopologyZone: l[corev1.LabelTopologyZone]}))
+				w.removeNode(ctx, n)
+				mu.Lock()
+				gone++
+				saved += price
+				mu.Unlock()
+			}
+		}
+	}()
+	next := 0
+	sample := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for ; next < len(at) && elapsed() >= at[next]; next++ {
+			st.count(fmt.Sprintf("timeline/gone-at-%s", at[next]), gone)
+			st.count(fmt.Sprintf("timeline/saved-milli-at-%s", at[next]), int(saved*1000))
+		}
+	}
+	passes := 0
+	for elapsed() < until {
+		w.requeueAfter = 0
+		if err := run(ctx); err != nil {
+			return err
+		}
+		passes++
+		sample()
+		for wait := w.env.Clock.Now().Add(w.requeueAfter); w.env.Clock.Now().Before(wait) && elapsed() < until; {
+			time.Sleep(10 * time.Millisecond)
+			sample()
+		}
+	}
+	// Let the last marks be handled.
+	time.Sleep(200 * time.Millisecond)
+	sample()
+	st.count("timeline/passes", passes)
+	created := lo.CountBy(lo.Keys(w.nodeClaimNames()), func(name string) bool { return !w.initialNodeClaims[name] })
+	st.count("timeline/nodeclaims-created", created)
+	return nil
+}
+
+// removeNode binds the node's pods again, first fit by requests onto initialized nodes not marked for deletion, and
+// deletes the node and its NodeClaim, finalizers and all.
+func (w *world) removeNode(ctx context.Context, n *state.StateNode) {
+	pods := &corev1.PodList{}
+	lo.Must0(w.direct.List(ctx, pods, client.MatchingFields{"spec.nodeName": n.Node.Name}))
+	if len(pods.Items) > 0 {
+		var targets []*state.StateNode
+		for o := range w.cluster.Nodes() {
+			if o.Node != nil && o.Node.Name != n.Node.Name && !o.MarkedForDeletion() && o.Initialized() {
+				targets = append(targets, o.DeepCopy())
+			}
+		}
+		sort.Slice(targets, func(i, j int) bool { return targets[i].Node.Name < targets[j].Node.Name })
+		room := lo.Map(targets, func(t *state.StateNode, _ int) corev1.ResourceList { return t.Available() })
+		for i := range pods.Items {
+			p := &pods.Items[i]
+			req := p.Spec.Containers[0].Resources.Requests
+			for j := range targets {
+				if req.Cpu().Cmp(*room[j].Cpu()) <= 0 && req.Memory().Cmp(*room[j].Memory()) <= 0 {
+					c, m := room[j][corev1.ResourceCPU], room[j][corev1.ResourceMemory]
+					c.Sub(*req.Cpu())
+					m.Sub(*req.Memory())
+					room[j][corev1.ResourceCPU], room[j][corev1.ResourceMemory] = c, m
+					moved := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: p.Name + "-m", Namespace: p.Namespace, Labels: p.Labels,
+						OwnerReferences: p.OwnerReferences}, Spec: *p.Spec.DeepCopy()}
+					moved.Spec.NodeName = targets[j].Node.Name
+					lo.Must0(w.direct.Create(ctx, moved))
+					moved.Status.Phase = corev1.PodRunning
+					lo.Must0(w.direct.Status().Update(ctx, moved))
+					break
+				}
+			}
+			lo.Must0(client.IgnoreNotFound(w.direct.Delete(ctx, p, client.GracePeriodSeconds(0))))
+		}
+	}
+	var objs []client.Object
+	objs = append(objs, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: n.Node.Name}})
+	if n.NodeClaim != nil {
+		objs = append(objs, &v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: n.NodeClaim.Name}})
+	}
+	for _, o := range objs {
+		if w.direct.Get(ctx, client.ObjectKeyFromObject(o), o) != nil {
+			continue
+		}
+		o.SetFinalizers(nil)
+		_ = w.direct.Update(ctx, o)
+		_ = client.IgnoreNotFound(w.direct.Delete(ctx, o, client.GracePeriodSeconds(0)))
+	}
 }
 
 func newWorld(b *testing.B, nodes int, largePending bool) *world {
@@ -665,7 +822,10 @@ func benchmark(b *testing.B, pass string, build func(*world, *stats) func(contex
 		}()
 	}
 	var err error
-	if os.Getenv("PERF_SKIP_PASS") == "" {
+	w.initialNodeClaims = before
+	if until, at, ok := timeline(os.Getenv("PERF_TIMELINE")); ok {
+		err = w.runTimeline(w.ctx, run, until, at, st)
+	} else if os.Getenv("PERF_SKIP_PASS") == "" {
 		err = run(w.ctx)
 	}
 	passDone.Store(true)
