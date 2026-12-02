@@ -751,6 +751,9 @@ type result struct {
 	Counts   map[string]int     `json:"counts"`
 	WaitsMs  map[string]float64 `json:"lock_waits_ms,omitempty"`
 	MaxProcs int                `json:"gomaxprocs"`
+	// Mallocs and AllocMB are the heap objects and megabytes allocated during the pass (runtime.MemStats).
+	Mallocs uint64  `json:"mallocs"`
+	AllocMB float64 `json:"alloc_mb"`
 }
 
 func cpuTime() time.Duration {
@@ -795,6 +798,8 @@ func benchmark(b *testing.B, pass string, build func(*world, *stats) func(contex
 	}
 	b.StartTimer()
 	events0 := w.stateEvents.Load()
+	var mem0, mem1 runtime.MemStats
+	runtime.ReadMemStats(&mem0)
 	cpu0, t0 := cpuTime(), time.Now()
 	var passDone atomic.Bool
 	if provBatch != nil {
@@ -836,6 +841,7 @@ func benchmark(b *testing.B, pass string, build func(*world, *stats) func(contex
 	}
 	passDone.Store(true)
 	wall, cpu := time.Since(t0), cpuTime()-cpu0
+	runtime.ReadMemStats(&mem1)
 	st.count("state-events-during-pass", int(w.stateEvents.Load()-events0))
 	b.StopTimer()
 	if os.Getenv("PERF_CPUPROFILE") != "" {
@@ -856,7 +862,8 @@ func benchmark(b *testing.B, pass string, build func(*world, *stats) func(contex
 	}
 
 	r := result{Version: versionName, Pass: pass, Nodes: nodes, Shape: w.shape, WallMs: ms(wall), CPUMs: ms(cpu),
-		Outcome: w.outcome(before), TimesMs: map[string]float64{}, Counts: st.counts, WaitsMs: waits, MaxProcs: runtime.GOMAXPROCS(0)}
+		Outcome: w.outcome(before), TimesMs: map[string]float64{}, Counts: st.counts, WaitsMs: waits, MaxProcs: runtime.GOMAXPROCS(0),
+		Mallocs: mem1.Mallocs - mem0.Mallocs, AllocMB: float64(mem1.TotalAlloc-mem0.TotalAlloc) / (1 << 20)}
 	if err != nil {
 		r.Err = err.Error()
 	}
@@ -882,7 +889,7 @@ func benchmark(b *testing.B, pass string, build func(*world, *stats) func(contex
 			fmt.Fprintf(os.Stderr, "EVENT x%d %s\n", n, k)
 		}
 	}
-	fmt.Fprintf(os.Stderr, "RESULT %s %s nodes=%d wall=%.0fms cpu=%.0fms %s err=%v\n", versionName, pass, nodes, r.WallMs, r.CPUMs, r.Outcome, err)
+	fmt.Fprintf(os.Stderr, "RESULT %s %s nodes=%d wall=%.0fms cpu=%.0fms %s err=%v mallocs=%d alloc=%.0fMB\n", versionName, pass, nodes, r.WallMs, r.CPUMs, r.Outcome, err, r.Mallocs, r.AllocMB)
 }
 
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
