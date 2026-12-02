@@ -257,6 +257,107 @@ var _ = Describe("Replaying the destinations check's record", func() {
 		})
 	})
 
+	Context("topology", func() {
+		// Nodes 0 and 1 are in zone 1, 2 in zone 2 and 3 in zone 3. Only node 1 has room for node 0's pods; nodes 2 and 3
+		// are full. Each case replaces node 0's pods with two pods with one kind of topology constraint.
+		zone := func(i int) string { return fmt.Sprintf("test-zone-%d", i) }
+		spread := map[string]string{"app": "spread"}
+		BeforeEach(func() {
+			for i, n := range nodes {
+				update(n, func(n *corev1.Node) { n.Labels[corev1.LabelTopologyZone] = zone(max(i, 1)) })
+			}
+			for _, n := range nodes[2:] {
+				bind(n, test.PodOptions{ResourceRequirements: cpu("1900m"), ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{v1.DoNotDisruptAnnotationKey: "true"}}})
+			}
+			for _, p := range sourcePods {
+				ExpectDeleted(ctx, env.Client, p)
+				ExpectPodsStateUpdated(p)
+			}
+		})
+		// moving replaces node 0's pods with two of opts, and plans and checks the move again.
+		moving := func(opts test.PodOptions) {
+			GinkgoHelper()
+			opts.ResourceRequirements = cpu("500m")
+			for range 2 {
+				bind(nodes[0], opts)
+			}
+			move = regenerate(nodePool)
+			resetCounters()
+			Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		}
+		// matching binds a pod with labels to node i, which no move disrupts.
+		matching := func(i int, labels map[string]string) *corev1.Pod {
+			return bind(nodes[i], test.PodOptions{ResourceRequirements: cpu("10m"), ObjectMeta: metav1.ObjectMeta{Labels: labels,
+				Annotations: map[string]string{v1.DoNotDisruptAnnotationKey: "true"}}})
+		}
+		Context("spread", func() {
+			var zone2 []*corev1.Pod
+			BeforeEach(func() {
+				// Zone 1 has no matching pod, zones 2 and 3 two each, so both moved pods fit in zone 1 with a skew of 1.
+				zone2 = []*corev1.Pod{matching(2, spread), matching(2, spread)}
+				matching(3, spread)
+				matching(3, spread)
+				moving(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: spread}, TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{
+					MaxSkew: 1, TopologyKey: corev1.LabelTopologyZone, WhenUnsatisfiable: corev1.DoNotSchedule,
+					LabelSelector: &metav1.LabelSelector{MatchLabels: spread}}}})
+			})
+			It("keeps the record when nothing changed", func() {
+				Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+				expectKept()
+			})
+			It("keeps the record when a zone-2 pod leaves, and the skew still allows zone 1", func() {
+				ExpectDeleted(ctx, env.Client, zone2[0])
+				ExpectPodsStateUpdated(zone2[0])
+				Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+				expectKept()
+			})
+			It("simulates when both zone-2 pods leave, and the skew no longer allows both pods in zone 1", func() {
+				for _, p := range zone2 {
+					ExpectDeleted(ctx, env.Client, p)
+					ExpectPodsStateUpdated(p)
+				}
+				Expect(move.Check(ctx, nil, disruption.StepLaunch)).ToNot(Succeed())
+				expectCounter("destinations/kept", 0)
+			})
+			It("simulates when a pending pod the spread counts appears", func() {
+				pend(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: spread}, NodeSelector: map[string]string{corev1.LabelTopologyZone: zone(3)}})
+				_ = move.Check(ctx, nil, disruption.StepLaunch)
+				expectCounter("destinations/kept", 0)
+				expectCounter("destinations/fallback/competing pod", 1)
+			})
+		})
+		// randomly makes many changes to the pods a topology counts, checking after each; shadow mode checks every kept
+		// record.
+		randomly := func(labels map[string]string) {
+			r := rand.New(rand.NewSource(GinkgoRandomSeed()))
+			var added []*corev1.Pod
+			for i := 0; i < 30; i++ {
+				switch r.Intn(4) {
+				case 0, 1:
+					added = append(added, matching(1+r.Intn(3), labels))
+				case 2:
+					if len(added) > 0 {
+						k := r.Intn(len(added))
+						ExpectDeleted(ctx, env.Client, added[k])
+						ExpectPodsStateUpdated(added[k])
+						added = append(added[:k], added[k+1:]...)
+					}
+				case 3:
+					update(nodes[1+r.Intn(3)], func(n *corev1.Node) { n.Labels[corev1.LabelTopologyZone] = zone(1 + r.Intn(3)) })
+				}
+				_ = move.Check(ctx, nil, disruption.StepLaunch)
+			}
+		}
+		It("agrees with shadow mode through random changes to the spread's pods and zones", func() {
+			matching(2, spread)
+			moving(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: spread}, TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{
+				MaxSkew: 1, TopologyKey: corev1.LabelTopologyZone, WhenUnsatisfiable: corev1.DoNotSchedule,
+				LabelSelector: &metav1.LabelSelector{MatchLabels: spread}}}})
+			randomly(spread)
+		})
+		// moreReplayCases adds the affinity cases (step 6).
+	})
+
 	// The random spec: many changes of the kinds above, each followed by the check before step 2. Shadow mode checks
 	// every kept record.
 	It("agrees with shadow mode through random changes", func() {
@@ -291,11 +392,11 @@ var _ = Describe("Replaying the destinations check's record", func() {
 			case 6:
 				// A pod on another destination is resized.
 				if len(added) > 0 {
-					p := ExpectExists(ctx, env.Client, added[r.Intn(len(added))])
-					if p.Spec.NodeName != "" {
+					k := r.Intn(len(added))
+					if p := ExpectExists(ctx, env.Client, added[k]); p.Spec.NodeName != "" {
 						ExpectDeleted(ctx, env.Client, p)
 						ExpectPodsStateUpdated(p)
-						added = append(added, bind(d, test.PodOptions{ResourceRequirements: cpu(lo.Sample([]string{"500m", "1"}))}))
+						added[k] = bind(d, test.PodOptions{ResourceRequirements: cpu(lo.Sample([]string{"500m", "1"}))})
 					}
 				}
 			case 7:

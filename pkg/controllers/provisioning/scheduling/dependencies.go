@@ -78,24 +78,21 @@ func replayAlternatives(p placed) Replay {
 	switch {
 	case len(p.podData.VolumeRequirements) > 0:
 		return NotReplayed("replaying a pod with volume topology isn't implemented yet")
-	case p.topology.touches(p.pod):
-		return NotReplayed("replaying a pod a topology owns or counts isn't implemented yet")
+	case p.topology.touches(p.pod, TopologyTypePodAffinity, TopologyTypePodAntiAffinity):
+		return NotReplayed("replaying a pod an affinity or anti-affinity owns or counts isn't implemented yet")
 	case p.podData.HasResourceClaimRequests:
 		return NotReplayed("dynamic resource allocation searches devices shared across pods and nodes, so it always simulates")
 	}
 	return Replayed()
 }
 
-// touches reports whether a topology owns the pod or counts it.
-func (t *Topology) touches(p *corev1.Pod) bool {
-	for _, tg := range t.topologyGroups {
-		if tg.IsOwnedBy(p.UID) || tg.selects(p) {
-			return true
-		}
-	}
-	for _, tg := range t.inverseTopologyGroups {
-		if tg.IsOwnedBy(p.UID) || tg.selects(p) {
-			return true
+// touches reports whether a topology of one of the types owns the pod or counts it.
+func (t *Topology) touches(p *corev1.Pod, types ...TopologyType) bool {
+	for _, groups := range []map[uint64]*TopologyGroup{t.topologyGroups, t.inverseTopologyGroups} {
+		for _, tg := range groups {
+			if lo.Contains(types, tg.Type) && (tg.IsOwnedBy(p.UID) || tg.selects(p)) {
+				return true
+			}
 		}
 	}
 	return false
