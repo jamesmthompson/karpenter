@@ -960,15 +960,22 @@ func (s *Scheduler) sortExistingNodes() {
 	// Order the existing nodes for scheduling with initialized nodes first
 	// This is done specifically for consolidation where we want to make sure we schedule to initialized nodes
 	// before we attempt to schedule uninitialized ones
-	sort.SliceStable(s.existingNodes, func(i, j int) bool {
-		if s.existingNodes[i].Initialized() && !s.existingNodes[j].Initialized() {
-			return true
+	// Each node's key is read once: reading Initialized and Name in the comparison read the labels O(n log n) times.
+	type keyed struct {
+		node        *ExistingNode
+		initialized bool
+		name        string
+	}
+	nodes := lo.Map(s.existingNodes, func(n *ExistingNode, _ int) keyed { return keyed{n, n.Initialized(), n.Name()} })
+	sort.SliceStable(nodes, func(i, j int) bool {
+		if nodes[i].initialized != nodes[j].initialized {
+			return nodes[i].initialized
 		}
-		if !s.existingNodes[i].Initialized() && s.existingNodes[j].Initialized() {
-			return false
-		}
-		return s.existingNodes[i].Name() < s.existingNodes[j].Name()
+		return nodes[i].name < nodes[j].name
 	})
+	for i := range nodes {
+		s.existingNodes[i] = nodes[i].node
+	}
 }
 
 // computeEffectiveZoneFromPod calculates the effective zone constraint by intersecting
