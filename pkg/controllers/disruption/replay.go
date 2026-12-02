@@ -32,17 +32,21 @@ import (
 // placementRecord is where a simulation for a move placed the move's pods, kept so that the next destinations check
 // can replay it rather than simulate (scheduling.Record).
 //
-// A replay tries again, against the cluster as it is then, the recorded pods on the destinations of the move's pods:
-// the existing nodes and the new NodeClaims the simulation placed a move's pod on, and every pod it placed with them.
-// The other pods the simulation would place now (pending, from deleting nodes) aren't replayed: they compete, and each
-// counts against the room of every destination it could go to (scheduling.ReplayPlacements). A replay that places
+// A replay tries again, against the cluster as it is then, every recorded pod on an existing node, and the recorded
+// pods on the new NodeClaims that hold a move's pod. The other pods the simulation would place now (new pending pods,
+// pods from newly deleting nodes, and recorded pods left unplaced or on other new NodeClaims) aren't replayed: they
+// compete, and each counts against the room of every destination it could go to (scheduling.ReplayPlacements).
+// Replaying the pending pods the record placed elsewhere, rather than counting them against every destination,
+// keeps a record whose every placement still holds: with a few hundred pending pods, counting each against every
+// destination made every replay fail. A replay that places
 // every replayed pod where it was recorded passes the destinations check without a simulation. One that doesn't, or
 // can't decide, never fails the move: the check then simulates, as it would have without a record.
 type placementRecord struct {
 	*scheduling.Record
 	// pods are the pods the simulation placed or failed to place.
 	pods sets.Set[types.UID]
-	// nodes and claims are the existing nodes and the new NodeClaims (by hostname placeholder) it placed a move's pod on.
+	// nodes are the existing nodes it placed any pod on, and claims the new NodeClaims (by hostname placeholder) it
+	// placed a move's pod on.
 	nodes, claims sets.Set[string]
 }
 
@@ -54,12 +58,9 @@ func newPlacementRecord(results scheduling.Results, moving sets.Set[types.UID]) 
 	r := &placementRecord{Record: results.Recorded, pods: sets.New[types.UID](), nodes: sets.New[string](), claims: sets.New[string]()}
 	for _, p := range r.Placements {
 		r.pods.Insert(p.Pod.UID)
-		if !moving.Has(p.Pod.UID) {
-			continue
-		}
 		if p.Node != "" {
 			r.nodes.Insert(p.Node)
-		} else {
+		} else if moving.Has(p.Pod.UID) {
 			r.claims.Insert(p.NodeClaim)
 		}
 	}
@@ -69,7 +70,8 @@ func newPlacementRecord(results scheduling.Results, moving sets.Set[types.UID]) 
 	return r
 }
 
-// replayed reports whether a replay tries the placement again: one on a destination of the move's pods.
+// replayed reports whether a replay tries the placement again: one on an existing node, or on a new NodeClaim that holds
+// a move's pod.
 func (r *placementRecord) replayed(p scheduling.Placement) bool {
 	return r.nodes.Has(p.Node) || r.claims.Has(p.NodeClaim)
 }

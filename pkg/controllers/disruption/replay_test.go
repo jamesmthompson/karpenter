@@ -179,6 +179,16 @@ var _ = Describe("Replaying the destinations check's record", func() {
 		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 		expectKept()
 	})
+	It("keeps the record when the pending pods it placed are still pending", func() {
+		for range 2 {
+			pend(test.PodOptions{ResourceRequirements: cpu("1")})
+		}
+		move = regenerate(nodePool)
+		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		resetCounters()
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		expectKept()
+	})
 	It("simulates when pending pods could take all of every destination's room", func() {
 		for range 2 {
 			pend(test.PodOptions{ResourceRequirements: cpu("1")})
