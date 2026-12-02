@@ -264,7 +264,11 @@ var _ = Describe("Replaying the destinations check's record", func() {
 		spread := map[string]string{"app": "spread"}
 		BeforeEach(func() {
 			for i, n := range nodes {
-				update(n, func(n *corev1.Node) { n.Labels[corev1.LabelTopologyZone] = zone(max(i, 1)) })
+				// The kubelet sets the hostname label, which inverse anti-affinity reads.
+				update(n, func(n *corev1.Node) {
+					n.Labels[corev1.LabelTopologyZone] = zone(max(i, 1))
+					n.Labels[corev1.LabelHostname] = n.Name
+				})
 			}
 			for _, n := range nodes[2:] {
 				bind(n, test.PodOptions{ResourceRequirements: cpu("1900m"), ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{v1.DoNotDisruptAnnotationKey: "true"}}})
@@ -355,7 +359,56 @@ var _ = Describe("Replaying the destinations check's record", func() {
 				LabelSelector: &metav1.LabelSelector{MatchLabels: spread}}}})
 			randomly(spread)
 		})
-		// moreReplayCases adds the affinity cases (step 6).
+		Context("affinity and anti-affinity", func() {
+			anchor := map[string]string{"app": "anchor"}
+			mover := map[string]string{"app": "mover"}
+			It("keeps a zone affinity while the pod it needs stays in the zone, and simulates when it leaves", func() {
+				a := matching(1, anchor)
+				moving(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: mover}, PodRequirements: []corev1.PodAffinityTerm{{
+					TopologyKey: corev1.LabelTopologyZone, LabelSelector: &metav1.LabelSelector{MatchLabels: anchor}}}})
+				matching(2, anchor)
+				Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+				expectKept()
+				ExpectDeleted(ctx, env.Client, a)
+				ExpectPodsStateUpdated(a)
+				resetCounters()
+				_ = move.Check(ctx, nil, disruption.StepLaunch)
+				expectCounter("destinations/kept", 0)
+			})
+			It("simulates when a pod the moved pods' anti-affinity selects lands on the destination", func() {
+				moving(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: mover}, PodAntiRequirements: []corev1.PodAffinityTerm{{
+					TopologyKey: corev1.LabelHostname, LabelSelector: &metav1.LabelSelector{MatchLabels: anchor}}}})
+				matching(2, anchor)
+				Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+				expectKept()
+				matching(1, anchor)
+				resetCounters()
+				_ = move.Check(ctx, nil, disruption.StepLaunch)
+				expectCounter("destinations/kept", 0)
+			})
+			It("simulates when a pod with anti-affinity to the moved pods lands on the destination", func() {
+				moving(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: mover}})
+				bind(nodes[1], test.PodOptions{ResourceRequirements: cpu("10m"), ObjectMeta: metav1.ObjectMeta{Labels: anchor,
+					Annotations: map[string]string{v1.DoNotDisruptAnnotationKey: "true"}},
+					PodAntiRequirements: []corev1.PodAffinityTerm{{TopologyKey: corev1.LabelHostname, LabelSelector: &metav1.LabelSelector{MatchLabels: mover}}}})
+				_ = move.Check(ctx, nil, disruption.StepLaunch)
+				expectCounter("destinations/kept", 0)
+			})
+			It("simulates when a pending pod with anti-affinity to the moved pods appears", func() {
+				moving(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: mover}})
+				pend(test.PodOptions{ResourceRequirements: cpu("10m"), PodAntiRequirements: []corev1.PodAffinityTerm{{TopologyKey: corev1.LabelHostname,
+					LabelSelector: &metav1.LabelSelector{MatchLabels: mover}}}})
+				_ = move.Check(ctx, nil, disruption.StepLaunch)
+				expectCounter("destinations/fallback/competing pod", 1)
+			})
+			It("agrees with shadow mode through random changes to the affinity's pods and zones", func() {
+				matching(1, anchor)
+				moving(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: mover}, PodRequirements: []corev1.PodAffinityTerm{{
+					TopologyKey: corev1.LabelTopologyZone, LabelSelector: &metav1.LabelSelector{MatchLabels: anchor}}},
+					PodAntiRequirements: []corev1.PodAffinityTerm{{TopologyKey: corev1.LabelHostname, LabelSelector: &metav1.LabelSelector{MatchLabels: mover}}}})
+				randomly(anchor)
+			})
+		})
 	})
 
 	// The random spec: many changes of the kinds above, each followed by the check before step 2. Shadow mode checks
