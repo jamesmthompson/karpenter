@@ -160,7 +160,7 @@ func reject(format string, a ...any) error {
 // evaluate simulates deleting sources, the in-flight NodeClaim first, and returns the joint move, or a rejection.
 func (j *Joint) evaluate(ctx context.Context, sources []*Candidate) (*Move, error) {
 	results, err := j.planningReader().Simulate(ctx, nil,
-		[]pscheduling.Options{pscheduling.IsConsolidationSimulation}, SimulationOptions{}, sources...)
+		[]pscheduling.Options{pscheduling.IsConsolidationSimulation}, SimulationOptions{Record: true}, sources...)
 	if err != nil {
 		return nil, reject("simulation failed, %s", err)
 	}
@@ -199,8 +199,10 @@ func (j *Joint) evaluate(ctx context.Context, sources []*Candidate) (*Move, erro
 		return nil, reject("%s", err)
 	}
 	m := j.newMove(sources, replacementsFromNodeClaims(results.NewNodeClaims...), results)
-	// The move also binds the pending pods its new nodes take.
+	// The move also binds the pending pods its new nodes take, and keeps the simulation's record for its first
+	// destinations check.
 	m.Actions = append(m.Actions, BindActions(results, func(p *corev1.Pod) bool { return pending.Has(p.UID) })...)
+	recordPlanning(m, results)
 	if m.Savings() <= 0 {
 		return nil, reject("saves %.4f/h after capping instance types", m.Savings())
 	}

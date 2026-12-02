@@ -82,11 +82,11 @@ var _ = Describe("Destinations before each step", func() {
 		expectCounter("check-runs/destinations", 1)
 	})
 
-	It("keeps the simulation's record before step 1, and replays it before step 2", func() {
-		expectCounter("destinations/fallback/no record", 1)
-		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
-		expectCounter("destinations/simulations", 1)
+	It("replays the planning simulation's record before step 1 and before step 2, simulating neither time", func() {
 		expectCounter("destinations/kept", 1)
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		expectCounter("destinations/simulations", 0)
+		expectCounter("destinations/kept", 2)
 	})
 	It("passes again when an unrelated pending pod appears, simulating again", func() {
 		pod := test.UnschedulablePod(test.PodOptions{NodeSelector: map[string]string{corev1.LabelTopologyZone: "no-such-zone"}})

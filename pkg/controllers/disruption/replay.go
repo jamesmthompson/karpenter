@@ -132,3 +132,19 @@ func reasonKind(why string) string {
 	kind, _, _ := strings.Cut(why, ":")
 	return kind
 }
+
+// recordPlanning keeps the record of the planning simulation a move was made from (results), so that the move's first
+// destinations check can replay it rather than simulate. It returns the move.
+func recordPlanning(m *Move, results scheduling.Results) *Move {
+	if m == nil {
+		return nil
+	}
+	moving := m.PendingPods()
+	for _, c := range m.Sources() {
+		for _, p := range c.ReschedulablePods() {
+			moving.Insert(p.UID)
+		}
+	}
+	m.setPlacementRecord(newPlacementRecord(results, moving))
+	return m
+}

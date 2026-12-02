@@ -158,7 +158,7 @@ type moveBuilder func(sources []*Candidate, launches []*Replacement, results psc
 func (c *consolidation) computeConsolidation(ctx context.Context, newMove moveBuilder, candidates ...*Candidate) (*Move, error) {
 	var err error
 	// Run scheduling simulation to compute consolidation option
-	results, err := c.planningReader().Simulate(ctx, nil, []pscheduling.Options{pscheduling.IsConsolidationSimulation}, SimulationOptions{}, candidates...)
+	results, err := c.planningReader().Simulate(ctx, nil, []pscheduling.Options{pscheduling.IsConsolidationSimulation}, SimulationOptions{Record: true}, candidates...)
 	if err != nil {
 		// if a candidate node is now deleting, just retry
 		if errors.Is(err, errCandidateDeleting) {
@@ -176,6 +176,12 @@ func (c *consolidation) computeConsolidation(ctx context.Context, newMove moveBu
 		return nil, nil
 	}
 
+	// The move keeps the simulation's record for its first destinations check.
+	newMove = func(build moveBuilder) moveBuilder {
+		return func(sources []*Candidate, launches []*Replacement, results pscheduling.Results) *Move {
+			return recordPlanning(build(sources, launches, results), results)
+		}
+	}(newMove)
 	// were we able to schedule all the pods on the inflight candidates?
 	if len(results.NewNodeClaims) == 0 {
 		return newMove(candidates, nil, results), nil

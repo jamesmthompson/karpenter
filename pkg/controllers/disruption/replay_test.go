@@ -122,21 +122,22 @@ var _ = Describe("Replaying the destinations check's record", func() {
 		}
 
 		move = regenerate(nodePool)
-		resetCounters()
 		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		resetCounters()
 	})
 
-	// kept and simulated say whether the check before step 2 kept the record or simulated.
+	// The move keeps its planning simulation's record, so the check before step 1 replays it; the counters are reset
+	// after that check. expectKept and expectSimulated say whether the check before step 2 kept the record or simulated.
 	expectKept := func() {
 		GinkgoHelper()
 		expectCounter("destinations/kept", 1)
-		expectCounter("destinations/simulations", 1)
+		expectCounter("destinations/simulations", 0)
 	}
 	// A failing check also runs again in shadow mode, simulating once more.
 	expectSimulated := func() {
 		GinkgoHelper()
 		expectCounter("destinations/kept", 0)
-		expectCounterAtLeast("destinations/simulations", 2)
+		expectCounterAtLeast("destinations/simulations", 1)
 	}
 
 	It("keeps the record when nothing changed", func() {
@@ -230,8 +231,8 @@ var _ = Describe("Replaying the destinations check's record", func() {
 					HostPorts: []int32{int32(8080 + i)}})
 			}
 			move = regenerate(nodePool)
-			resetCounters()
 			Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+			resetCounters()
 		})
 		It("keeps the record when nothing changed", func() {
 			Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
@@ -286,8 +287,8 @@ var _ = Describe("Replaying the destinations check's record", func() {
 				bind(nodes[0], opts)
 			}
 			move = regenerate(nodePool)
-			resetCounters()
 			Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+			resetCounters()
 		}
 		// matching binds a pod with labels to node i, which no move disrupts.
 		matching := func(i int, labels map[string]string) *corev1.Pod {
@@ -524,8 +525,8 @@ var _ = Describe("Replaying the record of a move that launches a NodeClaim", fun
 		Expect(moves).To(HaveLen(1))
 		move = moves[0]
 		Expect(move.Launches()).To(HaveLen(1))
-		resetCounters()
 		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		resetCounters()
 	})
 	It("keeps the record when nothing changed", func() {
 		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
