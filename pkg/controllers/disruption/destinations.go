@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
+	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
 // Destinations: the move's pods still have somewhere to go. It runs the scheduling simulation every method plans
@@ -153,7 +154,44 @@ func (ch Checks) replay(ctx context.Context, s *Reader, m *Move, pdbs *pdb.Limit
 	if err != nil {
 		return pscheduling.Results{}, nil, fmt.Sprintf("judged: %s", err)
 	}
+	if why := ch.mightFitExistingNodes(results, moving, sources); why != "" {
+		return pscheduling.Results{}, nil, why
+	}
 	return results, used, ""
+}
+
+// mightFitExistingNodes says why a moved pod the replay placed on a new NodeClaim might now fit on an existing node,
+// or is "". The judge fails a move whose pods fit with no new node, but a replay tries the pods only on their
+// recorded NodeClaims, so it can't see that; a node with less room than a pod requests can't take it, so while no
+// node has the room, every node still rejects the pods, and otherwise the check simulates.
+func (ch Checks) mightFitExistingNodes(results pscheduling.Results, moving sets.Set[types.UID], sources []*Candidate) string {
+	var requests []corev1.ResourceList
+	for _, nc := range results.NewNodeClaims {
+		for _, p := range nc.Pods {
+			if moving.Has(p.UID) {
+				requests = append(requests, resources.RequestsForPods(p))
+			}
+		}
+	}
+	if len(requests) == 0 {
+		return ""
+	}
+	names := sets.New(lo.Map(sources, func(c *Candidate, _ int) string { return c.Name() })...)
+	var room string
+	for n := range ch.cluster.Nodes() {
+		if n.Node == nil || n.MarkedForDeletion() || !n.Initialized() || names.Has(n.Name()) {
+			continue
+		}
+		available := n.Available()
+		if lo.SomeBy(requests, func(r corev1.ResourceList) bool { return resources.Fits(r, available) }) {
+			room = n.Name()
+			break
+		}
+	}
+	if room != "" {
+		return fmt.Sprintf("might fit an existing node: node %s has room for a pod the move puts on a new node", room)
+	}
+	return ""
 }
 
 // claimedSinceError says another move claimed some of the nodes after the check that would claim them began.

@@ -524,6 +524,9 @@ func (s *Scheduler) Solve(ctx context.Context, pods []*corev1.Pod) (Results, err
 		if why == "" {
 			why = s.topology.affectedBy(s.replay.competing, pods)
 		}
+		if why == "" {
+			why = s.claimCompetition()
+		}
 		if why != "" {
 			return Results{PodErrors: podErrors, Undecided: why}, nil
 		}

@@ -73,7 +73,9 @@ type placed struct {
 func replayed(placed) Replay { return Replayed() }
 
 // replayAlternatives is how a replay re-evaluates a pod's volume topology alternatives, its topology, and its DRA
-// allocation, which the alternatives step checks together.
+// allocation, which the alternatives step checks together; on a new NodeClaim also its instance types, offerings and
+// reservations, which the replay reads again from the cloud provider, and NodePool limits, which it computes again from
+// every node.
 func replayAlternatives(p placed) Replay {
 	switch {
 	case len(p.podData.VolumeRequirements) > 0:
@@ -249,6 +251,29 @@ func (n *ExistingNode) reserveFor(ctx context.Context, kubeClient client.Client,
 		resources.SubtractFrom(n.remainingResources, resources.RequestsForPods(p))
 		n.HostPortUsage().Add(p, scheduling.GetHostPorts(p))
 		n.VolumeUsage().Add(p, volumes)
+	}
+	return ""
+}
+
+// claimCompetition says how a pod left out of a replay could take what a replayed new NodeClaim needs, or is "": it
+// tolerates the template's taints and its required node affinity accepts the template, so a simulation could put it on
+// the NodeClaim, or on another of the NodePool's, which takes from the NodePool's limits and reservations.
+func (s *Scheduler) claimCompetition() string {
+	pools := sets.New[string]()
+	for _, at := range s.replay.at {
+		if at.NodeClaim != "" {
+			pools.Insert(at.NodePool)
+		}
+	}
+	for _, t := range s.nodeClaimTemplates {
+		if !pools.Has(t.NodePoolName) {
+			continue
+		}
+		for _, q := range s.replay.competing {
+			if scheduling.Taints(t.Spec.Taints).ToleratesPod(q) == nil && t.Requirements.Compatible(scheduling.NewStrictPodRequirements(q), scheduling.AllowUndefinedWellKnownLabels) == nil {
+				return fmt.Sprintf("competing pod: pod %s, which isn't replayed, could go on a new NodeClaim of NodePool %s", klog.KObj(q), t.NodePoolName)
+			}
+		}
 	}
 	return ""
 }

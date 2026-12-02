@@ -463,3 +463,87 @@ var _ = Describe("Replaying the destinations check's record", func() {
 		expectCounterAtLeast("destinations/kept", 1)
 	})
 })
+
+// A move that launches a NodeClaim: its pods are replayed on a new NodeClaim of the recorded NodePool, with the
+// NodePool's template, limits, instance types and prices as they are then.
+var _ = Describe("Replaying the record of a move that launches a NodeClaim", func() {
+	var nodePool *v1.NodePool
+	var move *disruption.Move
+	cpu := func(q string) corev1.ResourceRequirements {
+		return corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(q)}}
+	}
+	BeforeEach(func() {
+		nodePool = test.NodePool(v1.NodePool{Spec: v1.NodePoolSpec{Disruption: v1.Disruption{
+			ConsolidateAfter:    v1.MustParseNillableDuration("0s"),
+			ConsolidationPolicy: v1.ConsolidationPolicyWhenEmptyOrUnderutilized,
+			Budgets:             []v1.Budget{{Nodes: "100%"}},
+		}}})
+		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+				v1.NodePoolLabelKey:            nodePool.Name,
+				corev1.LabelInstanceTypeStable: mostExpensiveInstance.Name,
+				v1.CapacityTypeLabelKey:        mostExpensiveOffering.Requirements.Get(v1.CapacityTypeLabelKey).Any(),
+				corev1.LabelTopologyZone:       mostExpensiveOffering.Requirements.Get(corev1.LabelTopologyZone).Any(),
+			}},
+			Status: v1.NodeClaimStatus{Allocatable: map[corev1.ResourceName]resource.Quantity{corev1.ResourceCPU: resource.MustParse("32"), corev1.ResourcePods: resource.MustParse("100")}},
+		})
+		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
+		rs := test.ReplicaSet()
+		ExpectApplied(ctx, env.Client, rs, nodePool, nodeClaim, node)
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+		p := test.Pod(test.PodOptions{ResourceRequirements: cpu("1"), ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: new(true), BlockOwnerDeletion: new(true)}}}})
+		ExpectApplied(ctx, env.Client, p)
+		ExpectManualBinding(ctx, env.Client, p, node)
+		ExpectPodsStateUpdated(p)
+
+		single := disruption.NewSingleNodeConsolidation(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
+		candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, single.ShouldDisrupt, single.Class(), queue)
+		Expect(err).ToNot(HaveOccurred())
+		moves, err := single.Generate(ctx, map[string]int{nodePool.Name: 10}, candidates...)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(moves).To(HaveLen(1))
+		move = moves[0]
+		Expect(move.Launches()).To(HaveLen(1))
+		resetCounters()
+		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+	})
+	It("keeps the record when nothing changed", func() {
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		expectCounter("destinations/kept", 1)
+	})
+	It("simulates when the NodePool gets a taint the pods don't tolerate", func() {
+		nodePool.Spec.Template.Spec.Taints = []corev1.Taint{{Key: "example.com/dedicated", Value: "x", Effect: corev1.TaintEffectNoSchedule}}
+		ExpectApplied(ctx, env.Client, nodePool)
+		_ = move.Check(ctx, nil, disruption.StepLaunch)
+		expectCounter("destinations/kept", 0)
+	})
+	It("simulates when the NodePool's limits leave no room for the NodeClaim", func() {
+		nodePool.Spec.Limits = v1.Limits(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")})
+		ExpectApplied(ctx, env.Client, nodePool)
+		_ = move.Check(ctx, nil, disruption.StepLaunch)
+		expectCounter("destinations/kept", 0)
+	})
+	It("simulates when a pending pod could go on a new NodeClaim of the NodePool", func() {
+		p := test.UnschedulablePod(test.PodOptions{ResourceRequirements: cpu("1")})
+		ExpectApplied(ctx, env.Client, p)
+		ExpectPodsStateUpdated(p)
+		_ = move.Check(ctx, nil, disruption.StepLaunch)
+		expectCounterAtLeast("destinations/fallback/competing pod", 1)
+	})
+	It("simulates when an existing node with room for the pods appears", func() {
+		nc, n := test.NodeClaimAndNode(v1.NodeClaim{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+				v1.NodePoolLabelKey:            nodePool.Name,
+				corev1.LabelInstanceTypeStable: leastExpensiveInstance.Name,
+				v1.CapacityTypeLabelKey:        leastExpensiveOffering.Requirements.Get(v1.CapacityTypeLabelKey).Any(),
+				corev1.LabelTopologyZone:       leastExpensiveOffering.Requirements.Get(corev1.LabelTopologyZone).Any(),
+			}},
+			Status: v1.NodeClaimStatus{Allocatable: map[corev1.ResourceName]resource.Quantity{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourcePods: resource.MustParse("100")}},
+		})
+		ExpectApplied(ctx, env.Client, nc, n)
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{n}, []*v1.NodeClaim{nc})
+		_ = move.Check(ctx, nil, disruption.StepLaunch)
+		expectCounterAtLeast("destinations/fallback/might fit an existing node", 1)
+	})
+})

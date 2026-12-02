@@ -154,10 +154,10 @@ type nodeClaimStep struct {
 // nodeClaimSteps are the steps of NodeClaim.CanAdd, in order. A new constraint is a new step here, with its replay;
 // TestPlacementSteps lists the steps and says what else adding one takes.
 var nodeClaimSteps = []nodeClaimStep{
-	{name: "taints", check: (*NodeClaim).checkTaints, replay: notYetReplayed},
-	{name: "volume-limits", check: (*NodeClaim).checkVolumeLimits, replay: notYetReplayed},
-	{name: "requirements", check: (*NodeClaim).checkRequirements, replay: notYetReplayed},
-	{name: "volume-topology-topology-and-instance-types", check: (*NodeClaim).checkAlternatives, replay: notYetReplayed},
+	{name: "taints", check: (*NodeClaim).checkTaints, replay: replayed},
+	{name: "volume-limits", check: (*NodeClaim).checkVolumeLimits, replay: replayed},
+	{name: "requirements", check: (*NodeClaim).checkRequirements, replay: replayed},
+	{name: "volume-topology-topology-and-instance-types", check: (*NodeClaim).checkAlternatives, replay: replayAlternatives},
 }
 
 // CanAdd returns whether the pod can be added to the NodeClaim
