@@ -78,46 +78,121 @@ func NewExistingNode(n *state.StateNode, topology *Topology, taints []v1.Taint, 
 	return node
 }
 
-// CanAdd returns whether the pod can be added to the ExistingNode
-// based on the taints/tolerations, volume requirements, host port compatibility,
-// requirements, resources, and topology requirements
+// existingNodeInput is what a placement check on an existing node is given: CanAdd's arguments.
+type existingNodeInput struct {
+	ctx       context.Context
+	pod       *v1.Pod
+	podData   *PodData
+	volumes   scheduling.Volumes
+	allocator *dynamicresources.Allocator
+}
+
+// existingNodeFit is what the steps of a placement check have found so far: the node's requirements with the pod
+// placed, and the pod's DRA allocation.
+type existingNodeFit struct {
+	requirements scheduling.Requirements
+	allocation   *dynamicresources.AllocationResult
+}
+
+// existingNodeStep is one step of the check whether a pod fits on an existing node. check fails if the pod doesn't
+// fit, or adds to what the steps before found. replay says how a replay re-evaluates the step (Replay).
+type existingNodeStep struct {
+	name   string
+	check  func(*ExistingNode, existingNodeInput, existingNodeFit) (existingNodeFit, error)
+	replay func(placed) Replay
+}
+
+// existingNodeSteps are the steps of ExistingNode.CanAdd, in order. A new constraint is a new step here, with its
+// replay; TestPlacementSteps lists the steps and says what else adding one takes.
+var existingNodeSteps = []existingNodeStep{
+	{name: "consolidate-after", check: (*ExistingNode).checkConsolidateAfter, replay: notYetReplayed},
+	{name: "taints", check: (*ExistingNode).checkTaints, replay: notYetReplayed},
+	{name: "volume-limits", check: (*ExistingNode).checkVolumeLimits, replay: notYetReplayed},
+	{name: "host-ports", check: (*ExistingNode).checkHostPorts, replay: notYetReplayed},
+	{name: "resources", check: (*ExistingNode).checkResources, replay: notYetReplayed},
+	{name: "requirements", check: (*ExistingNode).checkRequirements, replay: notYetReplayed},
+	{name: "volume-topology-and-topology", check: (*ExistingNode).checkAlternatives, replay: notYetReplayed},
+}
+
+// CanAdd returns whether the pod can be added to the ExistingNode: whether it passes every step of existingNodeSteps.
+// It returns the node's requirements with the pod placed, and the pod's DRA allocation.
 func (n *ExistingNode) CanAdd(ctx context.Context, pod *v1.Pod, podData *PodData, volumes scheduling.Volumes, allocator *dynamicresources.Allocator) (updatedRequirements scheduling.Requirements, allocationResult *dynamicresources.AllocationResult, err error) {
-	// Check Taints
-	if err := scheduling.Taints(n.cachedTaints).ToleratesPod(pod); err != nil {
-		return nil, nil, err
+	in := existingNodeInput{ctx: ctx, pod: pod, podData: podData, volumes: volumes, allocator: allocator}
+	var fit existingNodeFit
+	for _, step := range existingNodeSteps {
+		if fit, err = step.check(n, in, fit); err != nil {
+			return nil, nil, err
+		}
 	}
-	// determine the host ports that will be used if the pod schedules
-	hostPorts := scheduling.GetHostPorts(pod)
-	if err = n.VolumeUsage().ExceedsLimits(volumes); err != nil {
-		return nil, nil, fmt.Errorf("checking volume usage, %w", err)
+	return fit.requirements, fit.allocation, nil
+}
+
+// unreplayable says why a replay can't re-evaluate the pod's placement on the node, or is "" (existingNodeSteps).
+func (n *ExistingNode) unreplayable(_ context.Context, pod *v1.Pod, podData *PodData, volumes scheduling.Volumes) string {
+	p := placed{pod: pod, podData: podData, volumes: volumes, topology: n.topology}
+	for _, step := range existingNodeSteps {
+		if why := step.replay(p).unreplayable(step.name); why != "" {
+			return why
+		}
 	}
-	if err = n.HostPortUsage().Conflicts(pod, hostPorts); err != nil {
-		return nil, nil, fmt.Errorf("checking host port usage, %w", err)
+	return ""
+}
+
+// checkConsolidateAfter: a pod moving off a consolidation candidate doesn't go to a node under consolidateAfter.
+// Pending pods and pods from deleting nodes may.
+func (n *ExistingNode) checkConsolidateAfter(in existingNodeInput, fit existingNodeFit) (existingNodeFit, error) {
+	if n.isUnderConsolidateAfter && !in.podData.ConsolidateAfterExempt {
+		return fit, fmt.Errorf("node is under consolidateAfter")
 	}
-	// check resource requests first since that's a pretty likely reason the pod won't schedule on an in-flight
-	// node, which at this point can't be increased in size
-	if !resources.Fits(podData.Requests, n.remainingResources) {
-		return nil, nil, fmt.Errorf("exceeds node resources")
+	return fit, nil
+}
+
+func (n *ExistingNode) checkTaints(in existingNodeInput, fit existingNodeFit) (existingNodeFit, error) {
+	return fit, scheduling.Taints(n.cachedTaints).ToleratesPod(in.pod)
+}
+
+func (n *ExistingNode) checkVolumeLimits(in existingNodeInput, fit existingNodeFit) (existingNodeFit, error) {
+	if err := n.VolumeUsage().ExceedsLimits(in.volumes); err != nil {
+		return fit, fmt.Errorf("checking volume usage, %w", err)
 	}
-	// Check NodeClaim Affinity Requirements
-	if err = n.requirements.Compatible(podData.Requirements); err != nil {
-		return nil, nil, err
+	return fit, nil
+}
+
+func (n *ExistingNode) checkHostPorts(in existingNodeInput, fit existingNodeFit) (existingNodeFit, error) {
+	if err := n.HostPortUsage().Conflicts(in.pod, scheduling.GetHostPorts(in.pod)); err != nil {
+		return fit, fmt.Errorf("checking host port usage, %w", err)
 	}
+	return fit, nil
+}
+
+// checkResources comes before the requirements since it's a likely reason a pod won't schedule on an in-flight node,
+// which at this point can't be increased in size.
+func (n *ExistingNode) checkResources(in existingNodeInput, fit existingNodeFit) (existingNodeFit, error) {
+	if !resources.Fits(in.podData.Requests, n.remainingResources) {
+		return fit, fmt.Errorf("exceeds node resources")
+	}
+	return fit, nil
+}
+
+func (n *ExistingNode) checkRequirements(in existingNodeInput, fit existingNodeFit) (existingNodeFit, error) {
+	return fit, n.requirements.Compatible(in.podData.Requirements)
+}
+
+// checkAlternatives tries each of the pod's volume topology alternatives, and takes the first that the topology and
+// DRA accept. The selected constraints affect topology checks.
+func (n *ExistingNode) checkAlternatives(in existingNodeInput, fit existingNodeFit) (existingNodeFit, error) {
 	// avoid creating our temp set of requirements until after we've ensured that at least
 	// the pod is compatible
 	baseRequirements := scheduling.NewRequirements(n.requirements.Values()...)
-	baseRequirements.Add(podData.Requirements.Values()...)
+	baseRequirements.Add(in.podData.Requirements.Values()...)
 
-	// Build the list of volume requirement alternatives to try.
-	volumeAlternatives := podData.VolumeRequirements
+	volumeAlternatives := in.podData.VolumeRequirements
 	if len(volumeAlternatives) == 0 {
 		volumeAlternatives = []scheduling.Requirements{nil}
 	}
-
-	// Try each volume topology alternative. The selected constraints affect topology checks.
 	var lastErr error
 	for _, volReqs := range volumeAlternatives {
-		reqs, err := n.tryVolumeAlternative(pod, podData, baseRequirements, volReqs)
+		reqs, err := n.tryVolumeAlternative(in.pod, in.podData, baseRequirements, volReqs)
 		if err != nil {
 			lastErr = err
 			continue
@@ -125,20 +200,20 @@ func (n *ExistingNode) CanAdd(ctx context.Context, pod *v1.Pod, podData *PodData
 		// Simulate DRA device allocation against this existing node. The node's requirements are immutable, so we don't
 		// merge the result's requirements back in (the allocator validates topology compatibility internally); we only
 		// need to confirm the claims can be satisfied and carry the allocation handle to commit on Add.
-		if podData.HasResourceClaimRequests && allocator != nil {
-			if podData.ResourceClaimErr != nil {
-				return nil, nil, podData.ResourceClaimErr
+		if in.podData.HasResourceClaimRequests && in.allocator != nil {
+			if in.podData.ResourceClaimErr != nil {
+				return fit, in.podData.ResourceClaimErr
 			}
-			result, err := allocator.Allocate(ctx, &draExistingNode{en: n, instanceType: n.instanceType}, podData.ResourceClaims)
+			result, err := in.allocator.Allocate(in.ctx, &draExistingNode{en: n, instanceType: n.instanceType}, in.podData.ResourceClaims)
 			if err != nil {
 				lastErr = fmt.Errorf("allocating dynamic resources, %w", err)
 				continue
 			}
-			return reqs, result, nil
+			return existingNodeFit{requirements: reqs, allocation: result}, nil
 		}
-		return reqs, nil, nil
+		return existingNodeFit{requirements: reqs}, nil
 	}
-	return nil, nil, lastErr
+	return fit, lastErr
 }
 
 // tryVolumeAlternative attempts to add a pod with a specific set of volume requirements,

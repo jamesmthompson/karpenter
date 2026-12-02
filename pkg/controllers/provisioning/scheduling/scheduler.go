@@ -272,6 +272,8 @@ type PodData struct {
 	StrictRequirements       scheduling.Requirements
 	HasResourceClaimRequests bool
 	VolumeRequirements       []scheduling.Requirements // Volume topology requirement alternatives
+	// ConsolidateAfterExempt: the pod may go to a node under consolidateAfter, being pending or on a deleting node.
+	ConsolidateAfterExempt bool
 
 	// ResourceClaims are the resolved ResourceClaim objects referenced by the pod, populated for DRA pods when the
 	// allocator is enabled. ResourceClaimErr records a resolution failure (e.g. a claim that hasn't been created yet),
@@ -658,6 +660,9 @@ func (s *Scheduler) updateCachedPodData(ctx context.Context, p *corev1.Pod) {
 		StrictRequirements:       strictRequirements,
 		HasResourceClaimRequests: pod.HasDRARequirements(p),
 		VolumeRequirements:       s.volumeReqsByPod[p.UID], // Volume requirements
+		// We shouldn't try to schedule candidate pods onto nodes that are under consolidate after.
+		// Pending pods and pods from deleting nodes are exempt.
+		ConsolidateAfterExempt: pod.IsPending(p) || s.deletingNodeNames.Has(p.Spec.NodeName),
 	}
 	// Resolve the pod's ResourceClaims once, in the sequential path, so the parallel candidate evaluation can reuse them
 	// without per-candidate API lookups. A resolution failure is recorded and surfaced as a scheduling error in add().
@@ -717,11 +722,6 @@ func (s *Scheduler) addToExistingNode(ctx context.Context, p *corev1.Pod, volume
 
 	nodes := s.existingNodesFor(p)
 	parallelizeUntil(s.numConcurrentReconciles, len(nodes), func(i int) bool {
-		if nodes[i].isUnderConsolidateAfter && (!pod.IsPending(p) && !s.deletingNodeNames.Has(p.Spec.NodeName)) {
-			// We shouldn't try to schedule candidate pods onto nodes that are under consolidate after.
-			// Pending pods and pods from deleting nodes are exempt.
-			return true
-		}
 		r, result, err := nodes[i].CanAdd(ctx, p, s.cachedPodData[p.UID], volumes, s.allocator)
 		if err == nil {
 			mu.Lock()

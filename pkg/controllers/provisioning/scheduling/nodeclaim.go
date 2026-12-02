@@ -125,53 +125,112 @@ func NewNodeClaim(
 	}
 }
 
+// nodeClaimInput is what a placement check on a planned NodeClaim is given: CanAdd's arguments.
+type nodeClaimInput struct {
+	ctx            context.Context
+	pod            *corev1.Pod
+	podData        *PodData
+	volumes        scheduling.Volumes
+	relaxMinValues bool
+	allocator      *dynamicresources.Allocator
+}
+
+// nodeClaimFit is what the steps of a placement check have found so far: the NodeClaim's requirements and instance
+// types with the pod placed, the offerings to reserve, and the pod's DRA allocation.
+type nodeClaimFit struct {
+	requirements  scheduling.Requirements
+	instanceTypes []*cloudprovider.InstanceType
+	offerings     []*cloudprovider.Offering
+	allocation    *dynamicresources.AllocationResult
+}
+
+// nodeClaimStep is one step of the check whether a pod fits on a planned NodeClaim (as existingNodeStep).
+type nodeClaimStep struct {
+	name   string
+	check  func(*NodeClaim, nodeClaimInput, nodeClaimFit) (nodeClaimFit, error)
+	replay func(placed) Replay
+}
+
+// nodeClaimSteps are the steps of NodeClaim.CanAdd, in order. A new constraint is a new step here, with its replay;
+// TestPlacementSteps lists the steps and says what else adding one takes.
+var nodeClaimSteps = []nodeClaimStep{
+	{name: "taints", check: (*NodeClaim).checkTaints, replay: notYetReplayed},
+	{name: "volume-limits", check: (*NodeClaim).checkVolumeLimits, replay: notYetReplayed},
+	{name: "requirements", check: (*NodeClaim).checkRequirements, replay: notYetReplayed},
+	{name: "volume-topology-topology-and-instance-types", check: (*NodeClaim).checkAlternatives, replay: notYetReplayed},
+}
+
 // CanAdd returns whether the pod can be added to the NodeClaim
 // based on the taints/tolerations, volume limits, host port compatibility,
 // requirements, resources, reserved capacity reservations, and topology requirements
 func (n *NodeClaim) CanAdd(ctx context.Context, pod *corev1.Pod, podData *PodData, volumes scheduling.Volumes, relaxMinValues bool, allocator *dynamicresources.Allocator) (updatedRequirements scheduling.Requirements, updatedInstanceTypes []*cloudprovider.InstanceType, offeringsToReserve []*cloudprovider.Offering, allocationResult *dynamicresources.AllocationResult, err error) {
-	// Check Taints
-	if err := scheduling.Taints(n.Spec.Taints).ToleratesPod(pod); err != nil {
-		return nil, nil, nil, nil, err
-	}
-	// Filter out instance types which can't support the pod's volumes in addition to those of pods already
-	// scheduled to this NodeClaim
-	instanceTypes := n.InstanceTypeOptions
-	if len(volumes) != 0 {
-		prospectiveVolumes := n.volumes.Union(volumes)
-		instanceTypes = filterInstanceTypesByVolumeAttachmentLimits(instanceTypes, prospectiveVolumes)
-		if len(instanceTypes) == 0 {
-			return nil, nil, nil, nil, volumeAttachmentLimitError(n.InstanceTypeOptions, prospectiveVolumes)
+	in := nodeClaimInput{ctx: ctx, pod: pod, podData: podData, volumes: volumes, relaxMinValues: relaxMinValues, allocator: allocator}
+	fit := nodeClaimFit{instanceTypes: n.InstanceTypeOptions}
+	for _, step := range nodeClaimSteps {
+		if fit, err = step.check(n, in, fit); err != nil {
+			return nil, nil, nil, nil, err
 		}
 	}
+	return fit.requirements, fit.instanceTypes, fit.offerings, fit.allocation, nil
+}
 
-	baseRequirements := scheduling.NewRequirements(n.Requirements.Values()...)
-
-	// Check NodeClaim Affinity Requirements
-	if err := baseRequirements.Compatible(podData.Requirements, scheduling.AllowUndefinedWellKnownLabels); err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("incompatible requirements, %w", err)
+// unreplayable says why a replay can't re-evaluate the pod's placement on the NodeClaim, or is "" (nodeClaimSteps).
+func (n *NodeClaim) unreplayable(_ context.Context, pod *corev1.Pod, podData *PodData, volumes scheduling.Volumes) string {
+	p := placed{pod: pod, podData: podData, volumes: volumes, topology: n.topology}
+	for _, step := range nodeClaimSteps {
+		if why := step.replay(p).unreplayable(step.name); why != "" {
+			return why
+		}
 	}
-	baseRequirements.Add(podData.Requirements.Values()...)
+	return ""
+}
 
-	// Build the list of volume requirement alternatives to try.
-	// Each alternative represents one valid combination of topology requirements for the pod's volumes.
-	// If there are no volume requirements, use a single nil entry with no additional topology constraint.
-	volumeAlternatives := podData.VolumeRequirements
+func (n *NodeClaim) checkTaints(in nodeClaimInput, fit nodeClaimFit) (nodeClaimFit, error) {
+	return fit, scheduling.Taints(n.Spec.Taints).ToleratesPod(in.pod)
+}
+
+// checkVolumeLimits filters out instance types which can't support the pod's volumes in addition to those of pods
+// already scheduled to this NodeClaim.
+func (n *NodeClaim) checkVolumeLimits(in nodeClaimInput, fit nodeClaimFit) (nodeClaimFit, error) {
+	if len(in.volumes) != 0 {
+		prospectiveVolumes := n.volumes.Union(in.volumes)
+		fit.instanceTypes = filterInstanceTypesByVolumeAttachmentLimits(fit.instanceTypes, prospectiveVolumes)
+		if len(fit.instanceTypes) == 0 {
+			return fit, volumeAttachmentLimitError(n.InstanceTypeOptions, prospectiveVolumes)
+		}
+	}
+	return fit, nil
+}
+
+func (n *NodeClaim) checkRequirements(in nodeClaimInput, fit nodeClaimFit) (nodeClaimFit, error) {
+	baseRequirements := scheduling.NewRequirements(n.Requirements.Values()...)
+	if err := baseRequirements.Compatible(in.podData.Requirements, scheduling.AllowUndefinedWellKnownLabels); err != nil {
+		return fit, fmt.Errorf("incompatible requirements, %w", err)
+	}
+	baseRequirements.Add(in.podData.Requirements.Values()...)
+	fit.requirements = baseRequirements
+	return fit, nil
+}
+
+// checkAlternatives tries each of the pod's volume topology alternatives, each one valid combination of topology
+// requirements for the pod's volumes, and takes the first whose DRA allocation, topology, instance types and
+// offerings fit. We need to iterate here because the selected volume topology constraints affect downstream topology
+// checks (e.g., pod anti-affinity).
+func (n *NodeClaim) checkAlternatives(in nodeClaimInput, fit nodeClaimFit) (nodeClaimFit, error) {
+	volumeAlternatives := in.podData.VolumeRequirements
 	if len(volumeAlternatives) == 0 {
 		volumeAlternatives = []scheduling.Requirements{nil}
 	}
-
-	// Try each volume topology alternative. We need to iterate here because the selected
-	// volume topology constraints affect downstream topology checks (e.g., pod anti-affinity).
 	var lastErr error
 	for _, volReqs := range volumeAlternatives {
-		reqs, its, ofs, result, err := n.tryVolumeAlternative(ctx, pod, podData, instanceTypes, baseRequirements, volReqs, relaxMinValues, allocator)
+		reqs, its, ofs, result, err := n.tryVolumeAlternative(in.ctx, in.pod, in.podData, fit.instanceTypes, fit.requirements, volReqs, in.relaxMinValues, in.allocator)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		return reqs, its, ofs, result, nil
+		return nodeClaimFit{requirements: reqs, instanceTypes: its, offerings: ofs, allocation: result}, nil
 	}
-	return nil, nil, nil, nil, lastErr
+	return fit, lastErr
 }
 
 // tryVolumeAlternative attempts to add a pod with a specific set of volume requirements,

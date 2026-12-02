@@ -60,8 +60,20 @@ func Replayed() Replay { return Replay{ok: true} }
 // NotReplayed says that running the step again in a replay wouldn't re-evaluate what it depended on, and why.
 func NotReplayed(why string) Replay { return Replay{why: why} }
 
-// replayed is a step's replay function for steps that are always Replayed.
-func replayed[N, I any](N, I) Replay { return Replayed() }
+// placed is what a step's replay function is asked about: a pod placed on an existing node or a new NodeClaim, with
+// the scheduler's data for it, and the simulation's topology.
+type placed struct {
+	pod      *corev1.Pod
+	podData  *PodData
+	volumes  scheduling.Volumes
+	topology *Topology
+}
+
+// replayed is the replay function of a step that a replay always re-evaluates.
+func replayed(placed) Replay { return Replayed() }
+
+// notYetReplayed is a step's replay function until replaying the step is implemented.
+func notYetReplayed(placed) Replay { return NotReplayed("replaying it isn't implemented yet") }
 
 // unreplayable is why a step's placement can't be replayed, or "".
 func (r Replay) unreplayable(step string) string {
@@ -253,16 +265,6 @@ func (t *Topology) affectedBy(out []*corev1.Pod, in []*corev1.Pod) string {
 		}
 	}
 	return ""
-}
-
-// unreplayable says why the pod's placement on the node can't be replayed, or is "".
-func (n *ExistingNode) unreplayable(_ context.Context, _ *corev1.Pod, _ *PodData, _ scheduling.Volumes) string {
-	return NotReplayed("placement checks on existing nodes record nothing yet").unreplayable("all")
-}
-
-// unreplayable says why the pod's placement on the NodeClaim can't be replayed, or is "".
-func (n *NodeClaim) unreplayable(_ context.Context, _ *corev1.Pod, _ *PodData, _ scheduling.Volumes) string {
-	return NotReplayed("placement checks on new NodeClaims record nothing yet").unreplayable("all")
 }
 
 // Hostname is the NodeClaim's hostname placeholder, which names it in a Record.
