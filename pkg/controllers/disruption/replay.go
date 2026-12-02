@@ -78,7 +78,7 @@ func (r *placementRecord) replayed(p scheduling.Placement) bool {
 
 // replayInput is what a replay simulates (simulateScheduling with SimulationOptions.Replay): the replayed pods, as they
 // are now, where they were recorded, and the pods that compete with them. destinationsOnly is false for shadow mode's
-// check, which places the competing pods as any simulation does, against copies of every node.
+// check, which places the competing pods as any simulation does, against every node.
 type replayInput struct {
 	record           *placementRecord
 	destinationsOnly bool

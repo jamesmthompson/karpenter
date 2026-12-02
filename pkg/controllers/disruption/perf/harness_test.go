@@ -658,7 +658,7 @@ func (w *world) outcome(before map[string]bool) string {
 	created := lo.CountBy(ncs.Items, func(nc v1.NodeClaim) bool { return !before[nc.Name] })
 	now := lo.SliceToMap(ncs.Items, func(nc v1.NodeClaim) (string, bool) { return nc.Name, nc.DeletionTimestamp.IsZero() })
 	deleted := lo.CountBy(lo.Keys(before), func(name string) bool { alive, ok := now[name]; return !ok || !alive })
-	markedNodes := lo.Filter(w.cluster.DeepCopyNodes(), func(n *state.StateNode, _ int) bool { return n.MarkedForDeletion() })
+	markedNodes := lo.Filter(w.cluster.ListNodes(), func(n *state.StateNode, _ int) bool { return n.MarkedForDeletion() })
 	// Planned savings, priced the same way for both versions: the marked nodes' offerings, less each created
 	// NodeClaim's cheapest compatible offering.
 	removed := lo.SumBy(markedNodes, func(n *state.StateNode) float64 {
@@ -871,7 +871,7 @@ func benchmark(b *testing.B, pass string, build func(*world, *stats) func(contex
 		lo.Must0(json.NewEncoder(f).Encode(r))
 	}
 	if os.Getenv("PERF_DEBUG") != "" {
-		for _, sn := range w.cluster.DeepCopyNodes()[:3] {
+		for _, sn := range w.cluster.ListNodes()[:3] {
 			fmt.Fprintf(os.Stderr, "NODE %s init=%v taints=%v alloc=%v req=%v\n", sn.Name(), sn.Initialized(), sn.Taints(), sn.Allocatable(), sn.PodRequests())
 		}
 		reasons := map[string]int{}

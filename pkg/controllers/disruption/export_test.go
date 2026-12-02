@@ -49,7 +49,7 @@ func BuildDisruptionBudgetMapping(ctx context.Context, cluster *state.Cluster, c
 
 // NodePoolStats recounts every node of cluster state towards its NodePool's disruption budgets (state.CountBudgets).
 func NodePoolStats(cluster *state.Cluster, reason v1.DisruptionReason) (numNodes, disrupting map[string]int) {
-	counts := state.CountBudgets(slices.Values(cluster.DeepCopyNodes()))
+	counts := state.CountBudgets(slices.Values(cluster.ListNodes()))
 	return lo.MapValues(counts, func(c state.BudgetCount, _ string) int { return c.Nodes }),
 		lo.MapValues(counts, func(c state.BudgetCount, _ string) int { return c.DisruptingFor(reason) })
 }

@@ -305,7 +305,7 @@ simulation would choose it; a higher-weight NodePool or a cheaper replacement th
 **Shadow mode** (built only with `-tags test_instrument`, instrument.go; with the tag the disruption and planner suites turn it on and fail a spec that recorded a mismatch). Every check that fails is run again with a fresh reader, writing nothing, and a fresh pass is a mismatch. A destinations failure that comes from the claim
 (another move holds the nodes) is not compared. Every budget read also recounts every NodePool's nodes and compares the
 kept counts, which covers the passing direction for the one stored value. Every destinations check that keeps its
-record is checked too: the record is replayed against copies of every node with the pods it left out placed as any
+record is checked too: the record is replayed against every node with the pods it left out placed as any
 simulation places them, and a replayed pod that doesn't fit there is a mismatch; a fresh simulation the judge rejects
 is counted as a divergence (`shadow/divergence`), not a mismatch, since a different valid placement may exist. The
 specs in `disruption/replay_test.go` make each kind of change a placement step reads, with the expected outcome, and
@@ -315,7 +315,7 @@ random sequences of them.
 destinations, a simulation ran), `claim-reruns`, `generation-skipped/<consolidation type>`, `generation-budget-hit`,
 `generation-stopped-in/<consolidation type>`, `generation-not-reached/<consolidation type>`, `destinations/kept`
 (a replay kept the record), `destinations/fallback/<reason>` (the check simulated, and why), `destinations/simulations`,
-`shadow/divergence`, and the simulation timers `us/simulate/<caller>[/copy|/pending]`, `us/simulate/new-scheduler`,
+`shadow/divergence`, and the simulation timers `us/simulate/<caller>[/pending]`, `us/simulate/new-scheduler`,
 `us/simulate/solve` (microseconds; `n/...` counts them).
 
 ## Planning writes nothing

@@ -149,7 +149,7 @@ func shadowBudgetRead(s *Reader) {
 	}
 }
 
-// shadowReplayKept checks a destinations check that kept its record (Checks.replay) against fresh copies of every
+// shadowReplayKept checks a destinations check that kept its record (Checks.replay) against every
 // node: it replays the record there with the pods the replay left out placed as any simulation places them, and
 // records a mismatch if a replayed pod doesn't fit where it was recorded. A fresh simulation whose judgement differs is
 // counted (shadow/divergence) but isn't a mismatch: a different, valid placement may exist.

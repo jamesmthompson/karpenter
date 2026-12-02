@@ -5696,7 +5696,8 @@ func nominatedNodes(nodes []*corev1.Node, nodeClaims []*v1.NodeClaim, _ *v1.Node
 
 // invalidateStateNodes applies invalidate to every node in cluster state.
 func invalidateStateNodes(invalidate func([]*corev1.Node, []*v1.NodeClaim, *v1.NodePool), nodePool *v1.NodePool) {
-	stateNodes := cluster.DeepCopyNodes()
-	invalidate(lo.Map(stateNodes, func(n *state.StateNode, _ int) *corev1.Node { return n.Node }),
-		lo.Map(stateNodes, func(n *state.StateNode, _ int) *v1.NodeClaim { return n.NodeClaim }), nodePool)
+	stateNodes := cluster.ListNodes()
+	// The records' objects are cluster state's, which no one edits: invalidate changes copies of them.
+	invalidate(lo.Map(stateNodes, func(n *state.StateNode, _ int) *corev1.Node { return n.Node.DeepCopy() }),
+		lo.Map(stateNodes, func(n *state.StateNode, _ int) *v1.NodeClaim { return n.NodeClaim.DeepCopy() }), nodePool)
 }

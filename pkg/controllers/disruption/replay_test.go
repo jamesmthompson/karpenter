@@ -38,7 +38,7 @@ import (
 // The destinations check replays the record of its last simulation before simulating again (placementRecord). These
 // specs make one kind of change to the cluster between a move's checks and compare what the replay decides with what
 // is expected; the random ones make many changes, and shadow mode (instrumented builds) replays every kept record
-// against copies of every node, failing the spec on a replayed pod that doesn't fit there. Each kind of change a
+// against every node, failing the spec on a replayed pod that doesn't fit there. Each kind of change a
 // placement step reads has a case here (TestPlacementSteps in the scheduling package lists the steps).
 var _ = Describe("Replaying the destinations check's record", func() {
 	var nodePool *v1.NodePool

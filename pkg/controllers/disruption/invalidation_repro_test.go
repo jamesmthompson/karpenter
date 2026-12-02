@@ -127,7 +127,7 @@ var _ = Describe("Invalidation repro", func() {
 			// Launched but not yet registered: a NodeClaim in cluster state with no Node.
 			ExpectApplied(ctx, env.Client, ciNodeClaim)
 			ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(ciNodeClaim))
-			sn, ok := lo.Find(cluster.DeepCopyNodes(), func(n *state.StateNode) bool { return n.NodeClaim != nil && n.NodeClaim.Name == ciNodeClaim.Name })
+			sn, ok := lo.Find(cluster.ListNodes(), func(n *state.StateNode) bool { return n.NodeClaim != nil && n.NodeClaim.Name == ciNodeClaim.Name })
 			Expect(ok).To(BeTrue(), "in-flight CI NodeClaim should be in cluster state")
 			Expect(sn.Node).To(BeNil(), "in-flight CI NodeClaim should have no Node")
 		}

@@ -291,7 +291,12 @@ func (q *Queue) waitOrTerminate(ctx context.Context, m *Move) (err error) {
 				if err := nodeclaimutils.TightenTerminationTimestampAnnotation(ctx, q.kubeClient, stored, deadline); err != nil {
 					return err
 				}
-				sources[i].NodeClaim = stored
+				// The candidate's record is cluster state's, which no one edits (state.StateNode): the source
+				// becomes a copy of the candidate with a copy of its record holding the stored NodeClaim.
+				source, record := *sources[i], *sources[i].StateNode
+				record.NodeClaim = stored
+				source.StateNode = &record
+				sources[i] = &source
 				return nil
 			}); err != nil {
 				errs[i] = err

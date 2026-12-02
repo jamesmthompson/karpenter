@@ -79,23 +79,18 @@ type discardEvents struct{}
 
 func (discardEvents) Publish(...events.Event) {}
 
-// node returns a copy of the node with a provider ID, or false if there is none.
+// node returns the record of the node with a provider ID, or false if there is none. Records never change
+// (state.StateNode), so nothing is copied.
 func (s *Reader) node(key string) (*state.StateNode, bool) {
-	n := s.ch.cluster.DeepCopyNode(key)
+	n := s.ch.cluster.Node(key)
 	return n, n != nil
 }
 
-// nodes returns a copy of every node, by provider ID. The caller owns the copies: a simulation may write into them.
+// nodes returns every node's record, by provider ID.
 func (s *Reader) nodes() state.StateNodes {
-	nodes := s.ch.cluster.DeepCopyNodes()
+	nodes := s.ch.cluster.ListNodes()
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].ProviderID() < nodes[j].ProviderID() })
 	return nodes
-}
-
-// unorderedNodes is nodes in no particular order, for a simulation: the scheduler orders the nodes it is given itself
-// (initialized first, then by name), and its result doesn't depend on the order it gets them in.
-func (s *Reader) unorderedNodes() state.StateNodes {
-	return s.ch.cluster.DeepCopyNodes()
 }
 
 // poolUsage returns a NodePool's resources and the nodes counting against its node limit, read from cluster state.

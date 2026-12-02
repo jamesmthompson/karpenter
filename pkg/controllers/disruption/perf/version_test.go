@@ -203,8 +203,8 @@ func duringPass(w *world, _ *stats) func(context.Context) error {
 // reevaluationProbe times, before the pass (PERF_REEVAL_PROBE=1), the reads a re-evaluation of recorded placement
 // conditions makes, each the median of 21 runs: one pass over every node without copying, reading what room, deletion
 // and labels need; the pending pods; the bound pods with required anti-affinity, each term matched against 60 pods'
-// labels; copies of 20 nodes; the pods of 5 label selectors; one NodePool's instance types; and, for comparison, the
-// copy of every node a simulation makes.
+// labels; the records of 20 nodes; the pods of 5 label selectors; one NodePool's instance types; and, for comparison,
+// the list of every node's record a simulation takes.
 func reevaluationProbe(ctx context.Context, w *world, st *stats) {
 	median := func(name string, f func()) {
 		var ds []time.Duration
@@ -253,9 +253,9 @@ func reevaluationProbe(ctx context.Context, w *world, st *stats) {
 			return true
 		})
 	})
-	median("copy-20-nodes", func() {
+	median("read-20-nodes", func() {
 		for _, k := range keys {
-			w.cluster.DeepCopyNode(k)
+			w.cluster.Node(k)
 		}
 	})
 	median("pods-of-5-selectors", func() {
@@ -266,5 +266,5 @@ func reevaluationProbe(ctx context.Context, w *world, st *stats) {
 	median("instance-types", func() {
 		lo.Must(w.cp.GetInstanceTypes(ctx, w.nodePool("np-on-demand", "on-demand")))
 	})
-	median("copy-all-nodes", func() { w.cluster.DeepCopyNodes() })
+	median("list-all-nodes", func() { w.cluster.ListNodes() })
 }
