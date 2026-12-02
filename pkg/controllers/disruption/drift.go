@@ -23,6 +23,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/awslabs/operatorpkg/status"
 	"github.com/samber/lo"
 	"k8s.io/apimachinery/pkg/util/sets"
 
@@ -57,7 +58,7 @@ func (d *Drift) newMove(c *Candidate, launches []*Replacement, results schedulin
 
 // ShouldDisrupt is a predicate used to filter candidates
 func (d *Drift) ShouldDisrupt(ctx context.Context, c *Candidate) bool {
-	return !c.OwnedByStaticNodePool() && c.NodeClaim.StatusConditions().Get(string(d.Reason())).IsTrue()
+	return !c.OwnedByStaticNodePool() && c.NodeClaim.StatusConditions(status.WithObservedOnly()).Get(string(d.Reason())).IsTrue()
 }
 
 // Generate returns at most one move: for the candidate that drifted first, among those whose NodePool has budget.
@@ -65,8 +66,8 @@ func (d *Drift) Generate(ctx context.Context, disruptionBudgetMapping map[string
 	initDriftBackoffMetrics(ctx, d.backoff(), lo.Uniq(lo.Map(candidates, func(c *Candidate, _ int) string { return c.NodePool.Name }))...)
 
 	sort.Slice(candidates, func(i int, j int) bool {
-		return candidates[i].NodeClaim.StatusConditions().Get(string(d.Reason())).LastTransitionTime.Time.Before(
-			candidates[j].NodeClaim.StatusConditions().Get(string(d.Reason())).LastTransitionTime.Time)
+		return candidates[i].NodeClaim.StatusConditions(status.WithObservedOnly()).Get(string(d.Reason())).LastTransitionTime.Time.Before(
+			candidates[j].NodeClaim.StatusConditions(status.WithObservedOnly()).Get(string(d.Reason())).LastTransitionTime.Time)
 	})
 
 	emptyCandidates, nonEmptyCandidates := lo.FilterReject(candidates, func(c *Candidate, _ int) bool {
@@ -142,7 +143,7 @@ func clearUndriftedNodePoolBackoffs(ctx context.Context, cluster *state.Cluster,
 	}
 	driftedNodePools := sets.New[string]()
 	for n := range cluster.Nodes() {
-		if n.NodeClaim != nil && !n.Deleted() && n.NodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).IsTrue() {
+		if n.NodeClaim != nil && !n.Deleted() && n.NodeClaim.StatusConditions(status.WithObservedOnly()).Get(v1.ConditionTypeDrifted).IsTrue() {
 			driftedNodePools.Insert(n.Labels()[v1.NodePoolLabelKey])
 		}
 	}

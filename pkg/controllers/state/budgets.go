@@ -17,6 +17,8 @@ limitations under the License.
 package state
 
 import (
+	"github.com/awslabs/operatorpkg/status"
+
 	"fmt"
 	"iter"
 	"maps"
@@ -63,7 +65,7 @@ func (in *StateNode) BudgetFacts() BudgetFacts {
 	// Additionally, don't consider nodeclaims that have the terminating condition. A nodeclaim should have
 	// the Terminating condition only when the node is drained and cloudprovider.Delete() was successful
 	// on the underlying cloud provider machine.
-	if in.NodeClaim.StatusConditions().Get(v1.ConditionTypeInstanceTerminating).IsTrue() {
+	if in.NodeClaim.StatusConditions(status.WithObservedOnly()).Get(v1.ConditionTypeInstanceTerminating).IsTrue() {
 		return BudgetFacts{}
 	}
 

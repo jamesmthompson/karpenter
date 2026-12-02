@@ -21,6 +21,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/awslabs/operatorpkg/status"
 	"github.com/samber/lo"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -52,7 +53,7 @@ func (d *StaticDrift) newMove(c *Candidate, launches []*Replacement, results sch
 
 // ShouldDisrupt is a predicate used to filter candidates
 func (d *StaticDrift) ShouldDisrupt(_ context.Context, c *Candidate) bool {
-	return c.OwnedByStaticNodePool() && c.NodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).IsTrue()
+	return c.OwnedByStaticNodePool() && c.NodeClaim.StatusConditions(status.WithObservedOnly()).Get(v1.ConditionTypeDrifted).IsTrue()
 }
 
 // Generate returns a move for each drifted candidate the NodePool's budget allows: a replacement while the NodePool has
@@ -145,7 +146,7 @@ func (d *StaticDrift) unreplaceableCommands(ctx context.Context, np *v1.NodePool
 	reason TerminateFirstReason, blockedReason string) []*Move {
 	// Static provisioning refuses NotReady or deleting NodePools, so terminating first there would strand the workload
 	// with no replacement.
-	terminateFirst := options.FromContext(ctx).FeatureGates.TerminateFirstDrift && np.StatusConditions().Root().IsTrue() && np.DeletionTimestamp.IsZero()
+	terminateFirst := options.FromContext(ctx).FeatureGates.TerminateFirstDrift && np.StatusConditions(status.WithObservedOnly()).Root().IsTrue() && np.DeletionTimestamp.IsZero()
 	var cmds []*Move
 	for _, c := range candidates {
 		if terminateFirst && canTerminateFirst(c) {

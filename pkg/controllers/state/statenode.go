@@ -251,7 +251,7 @@ func (in *StateNode) GetRepairResult(now time.Time) health.RepairResult {
 	}
 	var rebootFinishedAt time.Time
 	if in.NodeClaim != nil {
-		if rebooting := in.NodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting); rebooting != nil && rebooting.IsFalse() {
+		if rebooting := in.NodeClaim.StatusConditions(status.WithObservedOnly()).Get(v1.ConditionTypeRebooting); rebooting != nil && rebooting.IsFalse() {
 			rebootFinishedAt = rebooting.LastTransitionTime.Time
 		}
 	}
@@ -406,7 +406,7 @@ func (in *StateNode) RebootInProgress() bool {
 	if in.NodeClaim == nil {
 		return false
 	}
-	cond := in.NodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting)
+	cond := in.NodeClaim.StatusConditions(status.WithObservedOnly()).Get(v1.ConditionTypeRebooting)
 	return cond != nil && cond.IsTrue()
 }
 
@@ -419,7 +419,7 @@ func (in *StateNode) RebootReinitializing() bool {
 	if in.NodeClaim == nil || in.Initialized() {
 		return false
 	}
-	cond := in.NodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting)
+	cond := in.NodeClaim.StatusConditions(status.WithObservedOnly()).Get(v1.ConditionTypeRebooting)
 	return cond != nil && cond.IsFalse() && cond.Reason == v1.RebootReasonSucceeded
 }
 
@@ -566,7 +566,7 @@ func (in *StateNode) Deleted() bool {
 		(in.Node != nil && in.NodeClaim == nil && !in.Node.DeletionTimestamp.IsZero())
 }
 
-// instanceTerminating is NodeClaim.StatusConditions().Get(ConditionTypeInstanceTerminating).IsTrue(), without building
+// instanceTerminating is NodeClaim.StatusConditions(status.WithObservedOnly()).Get(ConditionTypeInstanceTerminating).IsTrue(), without building
 // the condition set: every simulation asks it of every node.
 func instanceTerminating(nodeClaim *v1.NodeClaim) bool {
 	c, ok := lo.Find(nodeClaim.Status.Conditions, func(c status.Condition) bool { return c.Type == v1.ConditionTypeInstanceTerminating })

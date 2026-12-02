@@ -234,7 +234,7 @@ func (r *Repair) generate(ctx context.Context, disruptionBudgetMapping map[strin
 			if reservationsFull || r.cluster.NodePoolState.RemainingNodeCount(np.Name, nodeLimit) == 0 {
 				// Static provisioning refuses NotReady or deleting NodePools, so terminating first there would strand
 				// the workload with no replacement.
-				refillable := np.StatusConditions().Root().IsTrue() && np.DeletionTimestamp.IsZero()
+				refillable := np.StatusConditions(status.WithObservedOnly()).Root().IsTrue() && np.DeletionTimestamp.IsZero()
 				if !terminateFirstEnabled || !refillable {
 					r.recorder.Publish(disruptionevents.Blocked(candidate.Node, candidate.NodeClaim, lo.Ternary(reservationsFull,
 						"static NodePool's capacity reservations are full and cannot stage a replacement",
@@ -282,7 +282,7 @@ func rebootable(ctx context.Context, kubeClient client.Client, candidate *Candid
 // rebootingOrDeleting reports whether a NodeClaim can't be handed to the reboot controller: it is already rebooting
 // or deleting.
 func rebootingOrDeleting(nodeClaim *v1.NodeClaim) bool {
-	return nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting).IsTrue() || !nodeClaim.DeletionTimestamp.IsZero()
+	return nodeClaim.StatusConditions(status.WithObservedOnly()).Get(v1.ConditionTypeRebooting).IsTrue() || !nodeClaim.DeletionTimestamp.IsZero()
 }
 
 // commitReboot hands the candidate to the reboot controller. The queue calls it when it executes a reboot move, after
