@@ -22,3 +22,5 @@ package disruption_test
 
 func resetCounters()            {}
 func expectCounter(string, int) {}
+
+func expectCounterAtLeast(string, int) {}

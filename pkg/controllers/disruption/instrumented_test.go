@@ -54,3 +54,7 @@ func resetCounters() { disruption.ResetCounters() }
 func expectCounter(name string, n int) {
 	ExpectWithOffset(1, disruption.Counters()[name]).To(BeEquivalentTo(n), "%v", disruption.Counters())
 }
+
+func expectCounterAtLeast(name string, n int) {
+	ExpectWithOffset(1, disruption.Counters()[name]).To(BeNumerically(">=", n), "%v", disruption.Counters())
+}

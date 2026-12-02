@@ -72,6 +72,51 @@ type placed struct {
 // replayed is the replay function of a step that a replay always re-evaluates.
 func replayed(placed) Replay { return Replayed() }
 
+// replayedWithoutVolumes and replayedWithoutHostPorts re-evaluate the volume limits and host ports of a pod that has
+// none: the check passes whatever the node's state.
+func replayedWithoutVolumes(p placed) Replay {
+	if len(p.volumes) > 0 {
+		return NotReplayed("replaying a pod with volumes isn't implemented yet")
+	}
+	return Replayed()
+}
+
+func replayedWithoutHostPorts(p placed) Replay {
+	if len(scheduling.GetHostPorts(p.pod)) > 0 {
+		return NotReplayed("replaying a pod with host ports isn't implemented yet")
+	}
+	return Replayed()
+}
+
+// replayAlternatives is how a replay re-evaluates a pod's volume topology alternatives, its topology, and its DRA
+// allocation, which the alternatives step checks together.
+func replayAlternatives(p placed) Replay {
+	switch {
+	case len(p.podData.VolumeRequirements) > 0:
+		return NotReplayed("replaying a pod with volume topology isn't implemented yet")
+	case p.topology.touches(p.pod):
+		return NotReplayed("replaying a pod a topology owns or counts isn't implemented yet")
+	case p.podData.HasResourceClaimRequests:
+		return NotReplayed("dynamic resource allocation searches devices shared across pods and nodes, so it always simulates")
+	}
+	return Replayed()
+}
+
+// touches reports whether a topology owns the pod or counts it.
+func (t *Topology) touches(p *corev1.Pod) bool {
+	for _, tg := range t.topologyGroups {
+		if tg.IsOwnedBy(p.UID) || tg.selects(p) {
+			return true
+		}
+	}
+	for _, tg := range t.inverseTopologyGroups {
+		if tg.IsOwnedBy(p.UID) || tg.selects(p) {
+			return true
+		}
+	}
+	return false
+}
+
 // notYetReplayed is a step's replay function until replaying the step is implemented.
 func notYetReplayed(placed) Replay { return NotReplayed("replaying it isn't implemented yet") }
 
@@ -232,7 +277,7 @@ func (n *ExistingNode) reserveFor(ctx context.Context, kubeClient client.Client,
 		}
 		volumes, err := scheduling.GetVolumes(ctx, kubeClient, p)
 		if err != nil {
-			return fmt.Sprintf("the volumes of pod %s, which isn't replayed, can't be read, %s", klog.KObj(p), err)
+			return fmt.Sprintf("competing pod: the volumes of pod %s, which isn't replayed, can't be read, %s", klog.KObj(p), err)
 		}
 		resources.SubtractFrom(n.remainingResources, resources.RequestsForPods(p))
 		n.HostPortUsage().Add(p, scheduling.GetHostPorts(p))
@@ -247,7 +292,7 @@ func (t *Topology) affectedBy(out []*corev1.Pod, in []*corev1.Pod) string {
 	for _, q := range out {
 		for _, tg := range t.topologyGroups {
 			if tg.selects(q) {
-				return fmt.Sprintf("pod %s, which isn't replayed, is counted by a %s topology on %s", klog.KObj(q), tg.Type, tg.Key)
+				return fmt.Sprintf("competing pod: pod %s, which isn't replayed, is counted by a %s topology on %s", klog.KObj(q), tg.Type, tg.Key)
 			}
 		}
 		if !pod.HasRequiredPodAntiAffinity(q) {
@@ -256,11 +301,11 @@ func (t *Topology) affectedBy(out []*corev1.Pod, in []*corev1.Pod) string {
 		for _, term := range q.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
 			namespaces, err := t.buildNamespaceList(context.Background(), q.Namespace, term.Namespaces, term.NamespaceSelector)
 			if err != nil {
-				return fmt.Sprintf("pod %s, which isn't replayed, has anti-affinity whose namespaces can't be read, %s", klog.KObj(q), err)
+				return fmt.Sprintf("competing pod: pod %s, which isn't replayed, has anti-affinity whose namespaces can't be read, %s", klog.KObj(q), err)
 			}
 			tg := NewTopologyGroup(TopologyTypePodAntiAffinity, term.TopologyKey, q, namespaces, term.LabelSelector, 0, nil, nil, nil, t.domainGroups[term.TopologyKey])
 			if p, ok := lo.Find(in, tg.selects); ok {
-				return fmt.Sprintf("pod %s, which isn't replayed, has anti-affinity to replayed pod %s", klog.KObj(q), klog.KObj(p))
+				return fmt.Sprintf("competing pod: pod %s, which isn't replayed, has anti-affinity to replayed pod %s", klog.KObj(q), klog.KObj(p))
 			}
 		}
 	}

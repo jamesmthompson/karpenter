@@ -116,7 +116,7 @@ func (in *replayInput) prepare(pods, sourcePods []*corev1.Pod) ([]*corev1.Pod, s
 // longer fits where it was recorded.
 func replayFailure(results scheduling.Results, record *placementRecord) string {
 	if results.Undecided != "" {
-		return "undecided: " + results.Undecided
+		return results.Undecided
 	}
 	replayed := sets.New(lo.FilterMap(record.Placements, func(p scheduling.Placement, _ int) (types.UID, bool) { return p.Pod.UID, record.replayed(p) })...)
 	for p, err := range results.PodErrors {

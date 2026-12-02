@@ -105,13 +105,13 @@ type existingNodeStep struct {
 // existingNodeSteps are the steps of ExistingNode.CanAdd, in order. A new constraint is a new step here, with its
 // replay; TestPlacementSteps lists the steps and says what else adding one takes.
 var existingNodeSteps = []existingNodeStep{
-	{name: "consolidate-after", check: (*ExistingNode).checkConsolidateAfter, replay: notYetReplayed},
-	{name: "taints", check: (*ExistingNode).checkTaints, replay: notYetReplayed},
-	{name: "volume-limits", check: (*ExistingNode).checkVolumeLimits, replay: notYetReplayed},
-	{name: "host-ports", check: (*ExistingNode).checkHostPorts, replay: notYetReplayed},
-	{name: "resources", check: (*ExistingNode).checkResources, replay: notYetReplayed},
-	{name: "requirements", check: (*ExistingNode).checkRequirements, replay: notYetReplayed},
-	{name: "volume-topology-and-topology", check: (*ExistingNode).checkAlternatives, replay: notYetReplayed},
+	{name: "consolidate-after", check: (*ExistingNode).checkConsolidateAfter, replay: replayed},
+	{name: "taints", check: (*ExistingNode).checkTaints, replay: replayed},
+	{name: "volume-limits", check: (*ExistingNode).checkVolumeLimits, replay: replayedWithoutVolumes},
+	{name: "host-ports", check: (*ExistingNode).checkHostPorts, replay: replayedWithoutHostPorts},
+	{name: "resources", check: (*ExistingNode).checkResources, replay: replayed},
+	{name: "requirements", check: (*ExistingNode).checkRequirements, replay: replayed},
+	{name: "volume-topology-and-topology", check: (*ExistingNode).checkAlternatives, replay: replayAlternatives},
 }
 
 // CanAdd returns whether the pod can be added to the ExistingNode: whether it passes every step of existingNodeSteps.

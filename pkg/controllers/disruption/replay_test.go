@@ -1,0 +1,256 @@
+/*
+Copyright The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package disruption_test
+
+import (
+	"fmt"
+	"math/rand"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"github.com/samber/lo"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/test"
+	. "sigs.k8s.io/karpenter/pkg/test/expectations"
+)
+
+// The destinations check replays the record of its last simulation before simulating again (placementRecord). These
+// specs make one kind of change to the cluster between a move's checks and compare what the replay decides with what
+// is expected; the random ones make many changes, and shadow mode (instrumented builds) replays every kept record
+// against copies of every node, failing the spec on a replayed pod that doesn't fit there. Each kind of change a
+// placement step reads has a case here (TestPlacementSteps in the scheduling package lists the steps).
+var _ = Describe("Replaying the destinations check's record", func() {
+	var nodePool *v1.NodePool
+	var nodes []*corev1.Node
+	var nodeClaims []*v1.NodeClaim
+	var move *disruption.Move
+	var owner []metav1.OwnerReference
+
+	cpu := func(q string) corev1.ResourceRequirements {
+		return corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(q)}}
+	}
+	// destinations are the nodes other than the move's source.
+	destinations := func() []*corev1.Node {
+		return lo.Filter(nodes, func(n *corev1.Node, _ int) bool { return n.Name != move.Sources()[0].Name() })
+	}
+	update := func(n *corev1.Node, f func(*corev1.Node)) {
+		n = ExpectExists(ctx, env.Client, n)
+		f(n)
+		ExpectApplied(ctx, env.Client, n)
+		ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(n))
+	}
+	bind := func(n *corev1.Node, opts test.PodOptions) *corev1.Pod {
+		opts.OwnerReferences = owner
+		p := test.Pod(opts)
+		ExpectApplied(ctx, env.Client, p)
+		ExpectManualBinding(ctx, env.Client, p, n)
+		ExpectPodsStateUpdated(p)
+		return p
+	}
+	pend := func(opts test.PodOptions) *corev1.Pod {
+		p := test.UnschedulablePod(opts)
+		ExpectApplied(ctx, env.Client, p)
+		ExpectPodsStateUpdated(p)
+		return p
+	}
+
+	BeforeEach(func() {
+		nodePool = test.NodePool(v1.NodePool{Spec: v1.NodePoolSpec{Disruption: v1.Disruption{
+			ConsolidateAfter:    v1.MustParseNillableDuration("0s"),
+			ConsolidationPolicy: v1.ConsolidationPolicyWhenEmptyOrUnderutilized,
+			Budgets:             []v1.Budget{{Nodes: "100%"}},
+		}}})
+		nodeClaims, nodes = test.NodeClaimsAndNodes(4, v1.NodeClaim{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+				v1.NodePoolLabelKey:            nodePool.Name,
+				corev1.LabelInstanceTypeStable: mostExpensiveInstance.Name,
+				v1.CapacityTypeLabelKey:        mostExpensiveOffering.Requirements.Get(v1.CapacityTypeLabelKey).Any(),
+				corev1.LabelTopologyZone:       mostExpensiveOffering.Requirements.Get(corev1.LabelTopologyZone).Any(),
+			}},
+			Status: v1.NodeClaimStatus{Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourcePods: resource.MustParse("100")}},
+		})
+		for _, nc := range nodeClaims {
+			nc.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
+		}
+		set := test.ReplicaSet()
+		ExpectApplied(ctx, env.Client, set)
+		owner = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: set.Name, UID: set.UID, Controller: new(true), BlockOwnerDeletion: new(true)}}
+		ExpectApplied(ctx, env.Client, nodePool)
+		for i := range nodes {
+			ExpectApplied(ctx, env.Client, nodeClaims[i], nodes[i])
+		}
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
+		// Node 0 is the one to consolidate (1 cpu used); the others are three quarters full, with room for node 0's pods.
+		bind(nodes[0], test.PodOptions{ResourceRequirements: cpu("500m")})
+		bind(nodes[0], test.PodOptions{ResourceRequirements: cpu("500m")})
+		for _, n := range nodes[1:] {
+			// Their pods can't be disrupted, so node 0 is the only candidate.
+			bind(n, test.PodOptions{ResourceRequirements: cpu("6"), ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{v1.DoNotDisruptAnnotationKey: "true"}}})
+		}
+
+		single := disruption.NewSingleNodeConsolidation(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
+		candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, single.ShouldDisrupt, single.Class(), queue)
+		Expect(err).ToNot(HaveOccurred())
+		moves, err := single.Generate(ctx, map[string]int{nodePool.Name: 10}, candidates...)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(moves).ToNot(BeEmpty())
+		move = moves[0]
+		Expect(move.Sources()[0].Name()).To(Equal(nodes[0].Name))
+		resetCounters()
+		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+	})
+
+	// kept and simulated say whether the check before step 2 kept the record or simulated.
+	expectKept := func() {
+		GinkgoHelper()
+		expectCounter("destinations/kept", 1)
+		expectCounter("destinations/simulations", 1)
+	}
+	// A failing check also runs again in shadow mode, simulating once more.
+	expectSimulated := func() {
+		GinkgoHelper()
+		expectCounter("destinations/kept", 0)
+		expectCounterAtLeast("destinations/simulations", 2)
+	}
+
+	It("keeps the record when nothing changed", func() {
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		expectKept()
+	})
+	It("keeps the record when a pod binds to a destination and leaves room", func() {
+		for _, n := range destinations() {
+			bind(n, test.PodOptions{ResourceRequirements: cpu("500m")})
+		}
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		expectKept()
+	})
+	It("simulates when pods fill the destinations, and the simulation fails the move", func() {
+		for _, n := range destinations() {
+			bind(n, test.PodOptions{ResourceRequirements: cpu("1900m")})
+		}
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).ToNot(Succeed())
+		expectSimulated()
+	})
+	It("simulates when a destination gets a taint the pods don't tolerate", func() {
+		for _, n := range destinations() {
+			update(n, func(n *corev1.Node) {
+				n.Spec.Taints = append(n.Spec.Taints, corev1.Taint{Key: "example.com/dedicated", Value: "x", Effect: corev1.TaintEffectNoSchedule})
+			})
+		}
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).ToNot(Succeed())
+		expectSimulated()
+	})
+	It("keeps the record when a destination's unrelated label changes", func() {
+		for _, n := range destinations() {
+			update(n, func(n *corev1.Node) { n.Labels["example.com/unrelated"] = "yes" })
+		}
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		expectKept()
+	})
+	It("keeps the record when a small pending pod could take a destination's room", func() {
+		pend(test.PodOptions{ResourceRequirements: cpu("1")})
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		expectKept()
+	})
+	It("simulates when pending pods could take all of every destination's room", func() {
+		for range 2 {
+			pend(test.PodOptions{ResourceRequirements: cpu("1")})
+		}
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		expectSimulated()
+	})
+	It("simulates when a destination is under consolidateAfter", func() {
+		nodePool.Spec.Disruption.ConsolidateAfter = v1.MustParseNillableDuration("1h")
+		ExpectApplied(ctx, env.Client, nodePool)
+		for _, nc := range nodeClaims {
+			nc = ExpectExists(ctx, env.Client, nc)
+			nc.Status.LastPodEventTime = metav1.Now()
+			ExpectApplied(ctx, env.Client, nc)
+			ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nc))
+		}
+		_ = move.Check(ctx, nil, disruption.StepLaunch)
+		expectCounter("destinations/kept", 0)
+	})
+	It("simulates when a DaemonSet that needs most of each node is added", func() {
+		ExpectApplied(ctx, env.Client, test.DaemonSet(test.DaemonSetOptions{PodOptions: test.PodOptions{ResourceRequirements: cpu("1900m")}}))
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).ToNot(Succeed())
+		expectSimulated()
+	})
+	It("simulates when a new pod appears on the source", func() {
+		bind(nodes[0], test.PodOptions{ResourceRequirements: cpu("100m")})
+		_ = move.Check(ctx, nil, disruption.StepLaunch)
+		expectCounter("destinations/fallback/new source pod", 1)
+	})
+
+	// The random spec: many changes of the kinds above, each followed by the check before step 2. Shadow mode checks
+	// every kept record.
+	It("agrees with shadow mode through random changes", func() {
+		r := rand.New(rand.NewSource(GinkgoRandomSeed()))
+		var added []*corev1.Pod
+		for i := 0; i < 40; i++ {
+			dests := destinations()
+			d := dests[r.Intn(len(dests))]
+			switch r.Intn(9) {
+			case 0, 1:
+				added = append(added, bind(d, test.PodOptions{ResourceRequirements: cpu(lo.Sample([]string{"100m", "500m", "1"}))}))
+			case 2:
+				if len(added) > 0 {
+					k := r.Intn(len(added))
+					ExpectDeleted(ctx, env.Client, added[k])
+					ExpectPodsStateUpdated(added[k])
+					added = append(added[:k], added[k+1:]...)
+				}
+			case 3:
+				opts := test.PodOptions{ResourceRequirements: cpu(lo.Sample([]string{"100m", "1"}))}
+				if r.Intn(2) == 0 {
+					opts.NodeSelector = map[string]string{corev1.LabelTopologyZone: "no-such-zone"}
+				}
+				added = append(added, pend(opts))
+			case 4:
+				update(d, func(n *corev1.Node) { n.Labels[fmt.Sprintf("example.com/label-%d", r.Intn(3))] = fmt.Sprint(i) })
+			case 5:
+				update(d, func(n *corev1.Node) {
+					n.Spec.Taints = lo.Ternary(len(n.Spec.Taints) > 0, nil,
+						[]corev1.Taint{{Key: "example.com/dedicated", Value: "x", Effect: corev1.TaintEffectNoSchedule}})
+				})
+			case 6:
+				// A pod on another destination is resized.
+				if len(added) > 0 {
+					p := ExpectExists(ctx, env.Client, added[r.Intn(len(added))])
+					if p.Spec.NodeName != "" {
+						ExpectDeleted(ctx, env.Client, p)
+						ExpectPodsStateUpdated(p)
+						added = append(added, bind(d, test.PodOptions{ResourceRequirements: cpu(lo.Sample([]string{"500m", "1"}))}))
+					}
+				}
+			case 7:
+				// A pending pod the move's pods can't share a node with by its taints is irrelevant; one it can is not.
+				added = append(added, pend(test.PodOptions{ResourceRequirements: cpu("1"), Tolerations: []corev1.Toleration{{Operator: corev1.TolerationOpExists}}}))
+			case 8:
+				ExpectApplied(ctx, env.Client, test.DaemonSet(test.DaemonSetOptions{PodOptions: test.PodOptions{ResourceRequirements: cpu(lo.Sample([]string{"100m", "500m"}))}}))
+			}
+			_ = move.Check(ctx, nil, disruption.StepLaunch)
+		}
+		expectCounterAtLeast("destinations/kept", 1)
+	})
+})

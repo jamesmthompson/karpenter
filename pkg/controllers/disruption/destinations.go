@@ -97,7 +97,7 @@ func (ch Checks) destinations(ctx context.Context, s *Reader, m *Move) (sets.Set
 	results, used, why := ch.replay(ctx, s, m, pdbs, sources, moving, planned)
 	if why == "" {
 		count("destinations/kept")
-		shadowReplayKept(ctx, s, m, pdbs, sources)
+		shadowReplayKept(ctx, s, m, pdbs, sources, moving, planned)
 	} else {
 		countf("destinations/fallback/%s", reasonKind(why))
 		count("destinations/simulations")

@@ -20,15 +20,20 @@ package disruption
 import (
 	"context"
 
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
+
+	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
 )
 
 // Without the test_instrument or test_performance build tag, the counters and shadow mode (instrument.go) are
 // nothing.
 
-func count(string)                                                                {}
-func countf(string, ...any)                                                       {}
-func timed(string) func()                                                         { return func() {} }
-func shadowCheckFailed(context.Context, *Reader, *Move, Check, Step, error)       {}
-func shadowBudgetRead(*Reader)                                                    {}
-func shadowReplayKept(context.Context, *Reader, *Move, *pdb.Limits, []*Candidate) {}
+func count(string)                                                          {}
+func countf(string, ...any)                                                 {}
+func timed(string) func()                                                   { return func() {} }
+func shadowCheckFailed(context.Context, *Reader, *Move, Check, Step, error) {}
+func shadowBudgetRead(*Reader)                                              {}
+func shadowReplayKept(context.Context, *Reader, *Move, *pdb.Limits, []*Candidate, sets.Set[types.UID], []*pscheduling.NodeClaim) {
+}
