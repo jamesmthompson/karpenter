@@ -17,8 +17,11 @@ limitations under the License.
 package state_test
 
 import (
+	"fmt"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -142,6 +145,90 @@ var _ = Describe("Records", func() {
 		}),
 	)
 })
+
+// Cluster state keeps each pod's usage and the records only the totals (podUsage), so the totals must stay what a
+// count over the pods gives: after pods bind, complete and leave, the totals equal those of a record rebuilt
+// from the Node's pods.
+var _ = Describe("Record totals", func() {
+	It("equal a recount after pods bind, complete and leave", func() {
+		nc, n := test.NodeClaimAndNode(v1.NodeClaim{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+				v1.NodePoolLabelKey:            nodePool.Name,
+				corev1.LabelInstanceTypeStable: cloudProvider.InstanceTypes[0].Name,
+			}},
+			Status: v1.NodeClaimStatus{ProviderID: test.RandomProviderID()},
+		})
+		ExpectApplied(ctx, env.Client, nc, n)
+		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nc))
+		ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(n))
+		var pods []*corev1.Pod
+		for i := range 8 {
+			opts := test.PodOptions{
+				ResourceRequirements: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(fmt.Sprintf("%dm", 100*(i+1)))},
+					Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse(fmt.Sprintf("%dMi", 64*(i+1)))},
+				},
+				ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{corev1.PodDeletionCost: fmt.Sprint(10 * i)}},
+			}
+			if i%3 == 0 {
+				opts.HostPorts = []int32{int32(9000 + i)}
+			}
+			if i%4 == 0 {
+				opts.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "DaemonSet", Name: "ds", UID: "ds-uid", Controller: lo.ToPtr(true)}}
+			}
+			p := test.Pod(opts)
+			ExpectApplied(ctx, env.Client, p)
+			ExpectManualBinding(ctx, env.Client, p, n)
+			ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(p))
+			pods = append(pods, p)
+		}
+		// A condition changes nothing the record holds, so it keeps the record.
+		before := currentRecord(nc.Status.ProviderID)
+		ready := pods[1].DeepCopy()
+		ready.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		Expect(cluster.UpdatePod(ctx, ready)).To(Succeed())
+		Expect(currentRecord(nc.Status.ProviderID)).To(BeIdenticalTo(before))
+		// A new pod, a completion, a deletion and an update of a NodeClaim.
+		big := test.Pod(test.PodOptions{HostPorts: []int32{9100}, ResourceRequirements: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}}})
+		ExpectApplied(ctx, env.Client, big)
+		ExpectManualBinding(ctx, env.Client, big, n)
+		ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(big))
+		done := pods[3].DeepCopy()
+		done.Status.Phase = corev1.PodSucceeded
+		ExpectApplied(ctx, env.Client, done)
+		ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(done))
+		ExpectDeleted(ctx, env.Client, pods[4])
+		ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(pods[4]))
+		nc.Labels["test-label"] = "changed"
+		ExpectApplied(ctx, env.Client, nc)
+		ExpectReconcileSucceeded(ctx, nodeClaimController, client.ObjectKeyFromObject(nc))
+
+		kept := currentRecord(nc.Status.ProviderID)
+		// A Node update rebuilds the record from the Node's pods.
+		n.Labels["test-label"] = "changed"
+		ExpectApplied(ctx, env.Client, n)
+		ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(n))
+		recounted := currentRecord(nc.Status.ProviderID)
+		Expect(recounted).ToNot(BeIdenticalTo(kept))
+		Expect(sameResources(kept.PodRequests(), recounted.PodRequests())).To(BeTrue(), "requests %v, recounted %v", kept.PodRequests(), recounted.PodRequests())
+		Expect(sameResources(kept.PodLimits(), recounted.PodLimits())).To(BeTrue())
+		Expect(sameResources(kept.DaemonSetRequests(), recounted.DaemonSetRequests())).To(BeTrue())
+		Expect(sameResources(kept.DaemonSetLimits(), recounted.DaemonSetLimits())).To(BeTrue())
+		Expect(kept.DisruptionCost()).To(BeNumerically("~", recounted.DisruptionCost(), 1e-9))
+		Expect(kept.HostPortUsage()).To(Equal(recounted.HostPortUsage()))
+	})
+})
+
+// sameResources reports whether two resource lists have the same quantities, a missing resource counting as zero.
+func sameResources(a, b corev1.ResourceList) bool {
+	for name := range lo.Assign(a, b) {
+		if q := a[name]; q.Cmp(b[name]) != 0 {
+			return false
+		}
+	}
+	return true
+}
 
 func currentRecord(providerID string) *state.StateNode {
 	for n := range cluster.Nodes() {

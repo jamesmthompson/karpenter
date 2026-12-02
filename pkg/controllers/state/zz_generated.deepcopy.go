@@ -22,8 +22,6 @@ package state
 
 import (
 	"k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
-	"k8s.io/apimachinery/pkg/types"
 	apisv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/health"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
@@ -42,83 +40,32 @@ func (in *StateNode) DeepCopyInto(out *StateNode) {
 		*out = new(apisv1.NodeClaim)
 		(*in).DeepCopyInto(*out)
 	}
-	if in.daemonSetRequests != nil {
-		in, out := &in.daemonSetRequests, &out.daemonSetRequests
-		*out = make(map[types.NamespacedName]v1.ResourceList, len(*in))
-		for key, val := range *in {
-			var outVal map[v1.ResourceName]resource.Quantity
-			if val == nil {
-				(*out)[key] = nil
-			} else {
-				inVal := (*in)[key]
-				in, out := &inVal, &outVal
-				*out = make(v1.ResourceList, len(*in))
-				for key, val := range *in {
-					(*out)[key] = val.DeepCopy()
-				}
-			}
-			(*out)[key] = outVal
-		}
-	}
-	if in.daemonSetLimits != nil {
-		in, out := &in.daemonSetLimits, &out.daemonSetLimits
-		*out = make(map[types.NamespacedName]v1.ResourceList, len(*in))
-		for key, val := range *in {
-			var outVal map[v1.ResourceName]resource.Quantity
-			if val == nil {
-				(*out)[key] = nil
-			} else {
-				inVal := (*in)[key]
-				in, out := &inVal, &outVal
-				*out = make(v1.ResourceList, len(*in))
-				for key, val := range *in {
-					(*out)[key] = val.DeepCopy()
-				}
-			}
-			(*out)[key] = outVal
-		}
-	}
 	if in.podRequests != nil {
 		in, out := &in.podRequests, &out.podRequests
-		*out = make(map[types.NamespacedName]v1.ResourceList, len(*in))
+		*out = make(v1.ResourceList, len(*in))
 		for key, val := range *in {
-			var outVal map[v1.ResourceName]resource.Quantity
-			if val == nil {
-				(*out)[key] = nil
-			} else {
-				inVal := (*in)[key]
-				in, out := &inVal, &outVal
-				*out = make(v1.ResourceList, len(*in))
-				for key, val := range *in {
-					(*out)[key] = val.DeepCopy()
-				}
-			}
-			(*out)[key] = outVal
+			(*out)[key] = val.DeepCopy()
 		}
 	}
 	if in.podLimits != nil {
 		in, out := &in.podLimits, &out.podLimits
-		*out = make(map[types.NamespacedName]v1.ResourceList, len(*in))
+		*out = make(v1.ResourceList, len(*in))
 		for key, val := range *in {
-			var outVal map[v1.ResourceName]resource.Quantity
-			if val == nil {
-				(*out)[key] = nil
-			} else {
-				inVal := (*in)[key]
-				in, out := &inVal, &outVal
-				*out = make(v1.ResourceList, len(*in))
-				for key, val := range *in {
-					(*out)[key] = val.DeepCopy()
-				}
-			}
-			(*out)[key] = outVal
+			(*out)[key] = val.DeepCopy()
 		}
 	}
-	if in.podDisruptionCosts != nil {
-		in, out := &in.podDisruptionCosts, &out.podDisruptionCosts
-		*out = make(map[types.NamespacedName]float64, len(*in))
+	if in.daemonSetRequests != nil {
+		in, out := &in.daemonSetRequests, &out.daemonSetRequests
+		*out = make(v1.ResourceList, len(*in))
 		for key, val := range *in {
-			(*out)[key] = val
+			(*out)[key] = val.DeepCopy()
+		}
+	}
+	if in.daemonSetLimits != nil {
+		in, out := &in.daemonSetLimits, &out.daemonSetLimits
+		*out = make(v1.ResourceList, len(*in))
+		for key, val := range *in {
+			(*out)[key] = val.DeepCopy()
 		}
 	}
 	if in.hostPortUsage != nil {

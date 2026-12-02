@@ -21,6 +21,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"maps"
+	"slices"
 	"time"
 
 	"github.com/awslabs/operatorpkg/serrors"
@@ -32,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
@@ -186,15 +188,14 @@ type StateNode struct {
 	Node      *corev1.Node
 	NodeClaim *v1.NodeClaim
 
-	// daemonSetRequests is the total amount of resources that have been requested by daemon sets. This allows users
-	// of the Node to identify the remaining resources that we expect future daemonsets to consume.
-	daemonSetRequests map[types.NamespacedName]corev1.ResourceList
-	daemonSetLimits   map[types.NamespacedName]corev1.ResourceList
+	// The totals over the pods bound to the node, which cluster state keeps one by one (podUsage, Cluster.nodePods):
+	// their requests and limits, and those of the daemon set pods among them, which tell users of the Node what
+	// future daemon set pods are expected to consume; and their disruption cost, without the node's base cost.
+	podRequests, podLimits             corev1.ResourceList
+	daemonSetRequests, daemonSetLimits corev1.ResourceList
+	disruptionCost                     float64
 
-	podRequests        map[types.NamespacedName]corev1.ResourceList
-	podLimits          map[types.NamespacedName]corev1.ResourceList
-	podDisruptionCosts map[types.NamespacedName]float64
-
+	// The host ports and volumes of the pods bound to the node, by pod, which a simulation checks pods against.
 	hostPortUsage *scheduling.HostPortUsage
 	volumeUsage   *scheduling.VolumeUsage
 
@@ -209,35 +210,16 @@ type StateNode struct {
 
 func NewNode() *StateNode {
 	return &StateNode{
-		daemonSetRequests:  map[types.NamespacedName]corev1.ResourceList{},
-		daemonSetLimits:    map[types.NamespacedName]corev1.ResourceList{},
-		podRequests:        map[types.NamespacedName]corev1.ResourceList{},
-		podLimits:          map[types.NamespacedName]corev1.ResourceList{},
-		podDisruptionCosts: map[types.NamespacedName]float64{},
-		hostPortUsage:      scheduling.NewHostPortUsage(),
-		volumeUsage:        scheduling.NewVolumeUsage(),
+		hostPortUsage: scheduling.NewHostPortUsage(),
+		volumeUsage:   scheduling.NewVolumeUsage(),
 	}
 }
 
-// shallowCopy is a new record with the same contents. It shares the pod usage (requests, limits, disruption costs, host
-// ports, volumes), so the caller may set the new record's Node, NodeClaim, mark and nomination, but not change its pod
-// usage (copyForPods).
+// shallowCopy is a new record with the same contents, for the caller to set its own fields (Node, NodeClaim, marks,
+// nomination, totals) on. It shares the host port and volume usage, which the caller replaces rather than changes
+// (withUsage).
 func (in *StateNode) shallowCopy() *StateNode {
 	out := *in
-	return &out
-}
-
-// copyForPods is a new record with the same contents whose pod usage the caller may change: it copies the pod usage and
-// shares the Node and NodeClaim objects, which cluster state replaces and never edits.
-func (in *StateNode) copyForPods() *StateNode {
-	out := *in
-	out.daemonSetRequests = maps.Clone(in.daemonSetRequests)
-	out.daemonSetLimits = maps.Clone(in.daemonSetLimits)
-	out.podRequests = maps.Clone(in.podRequests)
-	out.podLimits = maps.Clone(in.podLimits)
-	out.podDisruptionCosts = maps.Clone(in.podDisruptionCosts)
-	out.hostPortUsage = in.hostPortUsage.DeepCopy()
-	out.volumeUsage = in.volumeUsage.DeepCopy()
 	return &out
 }
 
@@ -512,15 +494,17 @@ func (in *StateNode) Allocatable() corev1.ResourceList {
 
 // Available is allocatable minus anything allocated to pods.
 func (in *StateNode) Available() corev1.ResourceList {
-	return resources.Subtract(in.Allocatable(), in.PodRequests())
+	return resources.Subtract(in.Allocatable(), in.podRequests)
 }
 
+// DaemonSetRequests, DaemonSetLimits, PodRequests and PodLimits return copies of the record's totals, which the
+// caller may change.
 func (in *StateNode) DaemonSetRequests() corev1.ResourceList {
-	return resources.Merge(lo.Values(in.daemonSetRequests)...)
+	return in.daemonSetRequests.DeepCopy()
 }
 
 func (in *StateNode) DaemonSetLimits() corev1.ResourceList {
-	return resources.Merge(lo.Values(in.daemonSetLimits)...)
+	return in.daemonSetLimits.DeepCopy()
 }
 
 func (in *StateNode) HostPortUsage() *scheduling.HostPortUsage {
@@ -532,25 +516,17 @@ func (in *StateNode) VolumeUsage() *scheduling.VolumeUsage {
 }
 
 func (in *StateNode) PodRequests() corev1.ResourceList {
-	var totalRequests corev1.ResourceList
-	for _, requests := range in.podRequests {
-		totalRequests = resources.MergeInto(totalRequests, requests)
-	}
-	return totalRequests
+	return in.podRequests.DeepCopy()
 }
 
 func (in *StateNode) PodLimits() corev1.ResourceList {
-	return resources.Merge(lo.Values(in.podLimits)...)
+	return in.podLimits.DeepCopy()
 }
 
-// DisruptionCost returns the exact disruption cost for this node:
-// This is maintained incrementally as pods are added/removed.
+// DisruptionCost returns the node's disruption cost: the base cost of a node, and the positive eviction costs of its
+// pods but daemon set pods.
 func (in *StateNode) DisruptionCost() float64 {
-	cost := disruptionutils.PerNodeBaseDisruptionCost
-	for _, c := range in.podDisruptionCosts {
-		cost += c
-	}
-	return cost
+	return disruptionutils.PerNodeBaseDisruptionCost + in.disruptionCost
 }
 
 func (in *StateNode) MarkedForDeletion() bool {
@@ -588,63 +564,119 @@ func (in *StateNode) Managed() bool {
 	return in.NodeClaim != nil
 }
 
-// withPod is a new record with the pod's usage added, or updated if the record has it. The record is unchanged.
-func (in *StateNode) withPod(ctx context.Context, kubeClient client.Client, pod *corev1.Pod) (*StateNode, error) {
-	out := in.copyForPods()
-	if err := out.updateForPod(ctx, kubeClient, pod); err != nil {
-		return nil, err
-	}
-	return out, nil
+// podUsage is what a pod bound to a node adds to the node's record. Cluster state keeps each bound pod's
+// (Cluster.nodePods), so that a pod's change replaces the record's totals rather than copying anything that grows with
+// the node's pods, and a change that changes nothing (a new condition, the most common pod update) replaces nothing.
+type podUsage struct {
+	requests, limits corev1.ResourceList
+	daemonSet        bool
+	// disruptionCost is the pod's eviction cost if it is positive and the pod isn't a daemon set pod, or 0.
+	disruptionCost float64
+	hostPorts      []scheduling.HostPort
+	volumes        scheduling.Volumes
 }
 
-// withoutPod is a new record without the pod's usage. The record is unchanged.
-func (in *StateNode) withoutPod(podKey types.NamespacedName) *StateNode {
-	out := in.copyForPods()
-	out.cleanupForPod(podKey)
+func newPodUsage(ctx context.Context, kubeClient client.Client, pod *corev1.Pod) (podUsage, error) {
+	volumes, err := scheduling.GetVolumes(ctx, kubeClient, pod)
+	if err != nil {
+		return podUsage{}, fmt.Errorf("tracking volume usage, %w", err)
+	}
+	u := podUsage{
+		requests:  resources.RequestsForPods(pod),
+		limits:    resources.LimitsForPods(pod),
+		daemonSet: podutils.IsOwnedByDaemonSet(pod),
+		hostPorts: scheduling.GetHostPorts(pod),
+		volumes:   volumes,
+	}
+	if !u.daemonSet {
+		u.disruptionCost = max(disruptionutils.EvictionCost(ctx, pod), 0)
+	}
+	return u, nil
+}
+
+func (u podUsage) equal(o podUsage) bool {
+	return u.daemonSet == o.daemonSet && u.disruptionCost == o.disruptionCost &&
+		sameQuantities(u.requests, o.requests) && sameQuantities(u.limits, o.limits) &&
+		slices.EqualFunc(u.hostPorts, o.hostPorts, func(a, b scheduling.HostPort) bool {
+			return a.Port == b.Port && a.Protocol == b.Protocol && a.IP.Equal(b.IP)
+		}) &&
+		maps.EqualFunc(u.volumes, o.volumes, func(a, b sets.Set[string]) bool { return a.Equal(b) })
+}
+
+// sameQuantities reports whether two resource lists name the same resources with the same quantities.
+func sameQuantities(a, b corev1.ResourceList) bool {
+	return maps.EqualFunc(a, b, func(x, y resource.Quantity) bool { return x.Cmp(y) == 0 })
+}
+
+// daemonSetRequests and daemonSetLimits are what the pod adds to the record's daemon set totals.
+func (u podUsage) daemonSetRequests() corev1.ResourceList {
+	return lo.Ternary(u.daemonSet, u.requests, nil)
+}
+
+func (u podUsage) daemonSetLimits() corev1.ResourceList {
+	return lo.Ternary(u.daemonSet, u.limits, nil)
+}
+
+// withUsage is a new record with the pod's usage changed from old to new, each nil if the record has none. pod is the
+// pod if new isn't nil. The record is unchanged: the totals are new lists, and the host port and volume usage new
+// copies if the pod has any host ports or volumes.
+func (in *StateNode) withUsage(key types.NamespacedName, pod *corev1.Pod, old, new *podUsage) *StateNode {
+	var was, now podUsage
+	if old != nil {
+		was = *old
+	}
+	if new != nil {
+		now = *new
+	}
+	out := in.shallowCopy()
+	out.podRequests = changeTotal(in.podRequests, was.requests, now.requests)
+	out.podLimits = changeTotal(in.podLimits, was.limits, now.limits)
+	out.daemonSetRequests = changeTotal(in.daemonSetRequests, was.daemonSetRequests(), now.daemonSetRequests())
+	out.daemonSetLimits = changeTotal(in.daemonSetLimits, was.daemonSetLimits(), now.daemonSetLimits())
+	out.disruptionCost += now.disruptionCost - was.disruptionCost
+	if len(was.hostPorts) > 0 || len(now.hostPorts) > 0 {
+		out.hostPortUsage = in.hostPortUsage.DeepCopy()
+		out.hostPortUsage.DeletePod(key)
+		if new != nil {
+			out.hostPortUsage.Add(pod, now.hostPorts)
+		}
+	}
+	if len(was.volumes) > 0 || len(now.volumes) > 0 {
+		out.volumeUsage = in.volumeUsage.DeepCopy()
+		out.volumeUsage.DeletePod(key)
+		if new != nil {
+			out.volumeUsage.Add(pod, now.volumes)
+		}
+	}
 	return out
 }
 
-// updateForPod adds the pod's usage to a record that cluster state hasn't published yet (newStateFromNode, withPod).
-func (in *StateNode) updateForPod(ctx context.Context, kubeClient client.Client, pod *corev1.Pod) error {
-	podKey := client.ObjectKeyFromObject(pod)
-	hostPorts := scheduling.GetHostPorts(pod)
-	volumes, err := scheduling.GetVolumes(ctx, kubeClient, pod)
-	if err != nil {
-		return fmt.Errorf("tracking volume usage, %w", err)
+// changeTotal is total less sub plus add, as a new list, or total if both are empty. A resource that comes to zero is
+// left out, as a sum over the pods leaves out a resource no pod uses.
+func changeTotal(total, sub, add corev1.ResourceList) corev1.ResourceList {
+	if len(sub) == 0 && len(add) == 0 {
+		return total
 	}
-	in.podRequests[podKey] = resources.RequestsForPods(pod)
-	in.podLimits[podKey] = resources.LimitsForPods(pod)
-	// if it's a daemonset, we track what it has requested separately
-	if podutils.IsOwnedByDaemonSet(pod) {
-		in.daemonSetRequests[podKey] = resources.RequestsForPods(pod)
-		in.daemonSetLimits[podKey] = resources.LimitsForPods(pod)
+	out := total.DeepCopy()
+	if out == nil {
+		out = corev1.ResourceList{}
 	}
-	// Maintain per-pod disruption cost for balanced scoring. Only non-daemon
-	// pods with positive eviction cost contribute to the node's disruption cost.
-	if !podutils.IsOwnedByDaemonSet(pod) {
-		if in.podDisruptionCosts == nil {
-			in.podDisruptionCosts = map[types.NamespacedName]float64{}
-		}
-		if evictionCost := disruptionutils.EvictionCost(ctx, pod); evictionCost > 0 {
-			in.podDisruptionCosts[podKey] = evictionCost
-		} else {
-			delete(in.podDisruptionCosts, podKey)
+	for name, q := range sub {
+		v := out[name]
+		v.Sub(q)
+		out[name] = v
+	}
+	for name, q := range add {
+		v := out[name]
+		v.Add(q)
+		out[name] = v
+	}
+	for name, v := range out {
+		if v.IsZero() {
+			delete(out, name)
 		}
 	}
-	in.hostPortUsage.Add(pod, hostPorts)
-	in.volumeUsage.Add(pod, volumes)
-	return nil
-}
-
-// cleanupForPod removes the pod's usage from a record that cluster state hasn't published yet (withoutPod).
-func (in *StateNode) cleanupForPod(podKey types.NamespacedName) {
-	in.hostPortUsage.DeletePod(podKey)
-	in.volumeUsage.DeletePod(podKey)
-	delete(in.podRequests, podKey)
-	delete(in.podLimits, podKey)
-	delete(in.daemonSetRequests, podKey)
-	delete(in.daemonSetLimits, podKey)
-	delete(in.podDisruptionCosts, podKey)
+	return out
 }
 
 func nominationWindow(ctx context.Context) time.Duration {

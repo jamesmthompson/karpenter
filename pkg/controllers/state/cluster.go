@@ -61,13 +61,16 @@ type Cluster struct {
 	clock         clock.Clock
 	hasSynced     atomic.Bool
 
-	mu                        sync.RWMutex
-	nodes                     map[string]*StateNode           // provider id -> cached node
-	bindings                  map[types.NamespacedName]string // pod namespaced named -> node name
-	nodeNameToProviderID      map[string]string               // node name -> provider id
-	nodeClaimNameToProviderID map[string]string               // node claim name -> provider id
-	nodePoolResources         map[string]corev1.ResourceList  // node pool name -> resource list
-	daemonSetPods             sync.Map                        // daemonSet -> existing pod
+	mu       sync.RWMutex
+	nodes    map[string]*StateNode           // provider id -> cached node
+	bindings map[types.NamespacedName]string // pod namespaced named -> node name
+	// nodePods is, for each node by provider ID, what each pod bound to it adds to its record (podUsage). Only cluster
+	// state reads it, under its lock; records hold only the totals.
+	nodePods                  map[string]map[types.NamespacedName]podUsage
+	nodeNameToProviderID      map[string]string              // node name -> provider id
+	nodeClaimNameToProviderID map[string]string              // node claim name -> provider id
+	nodePoolResources         map[string]corev1.ResourceList // node pool name -> resource list
+	daemonSetPods             sync.Map                       // daemonSet -> existing pod
 
 	repairPolicyMatcher *health.RepairPolicyMatcher // nil when node repair is disabled
 
@@ -141,6 +144,7 @@ func NewCluster(clk clock.Clock, client client.Client, cloudProvider cloudprovid
 		cloudProvider:             cloudProvider,
 		nodes:                     map[string]*StateNode{},
 		bindings:                  map[types.NamespacedName]string{},
+		nodePods:                  map[string]map[types.NamespacedName]podUsage{},
 		daemonSetPods:             sync.Map{},
 		nodeNameToProviderID:      map[string]string{},
 		nodeClaimNameToProviderID: map[string]string{},
@@ -717,6 +721,7 @@ func (c *Cluster) Reset() {
 	c.NodePoolState.Reset()
 	c.nodePoolResources = map[string]corev1.ResourceList{}
 	c.bindings = map[types.NamespacedName]string{}
+	c.nodePods = map[string]map[types.NamespacedName]podUsage{}
 	c.antiAffinityPods = sync.Map{}
 	c.daemonSetPods = sync.Map{}
 	c.podAcks = sync.Map{}
@@ -785,6 +790,7 @@ func (c *Cluster) newStateFromNodeClaim(nodeClaim *v1.NodeClaim, oldNode *StateN
 		daemonSetLimits:   oldNode.daemonSetLimits,
 		podRequests:       oldNode.podRequests,
 		podLimits:         oldNode.podLimits,
+		disruptionCost:    oldNode.disruptionCost,
 		hostPortUsage:     oldNode.hostPortUsage,
 		volumeUsage:       oldNode.volumeUsage,
 		markedForDeletion: oldNode.markedForDeletion,
@@ -808,6 +814,7 @@ func (c *Cluster) cleanupNodeClaim(name string) {
 		if c.nodes[id].Node == nil {
 			c.updateNodePoolResources(c.nodes[id], nil)
 			delete(c.nodes, id)
+			delete(c.nodePods, id)
 		} else {
 			oldNode := c.nodes[id]
 			n := oldNode.shallowCopy()
@@ -833,22 +840,17 @@ func (c *Cluster) newStateFromNode(ctx context.Context, node *corev1.Node, oldNo
 	n := &StateNode{
 		Node:              node,
 		NodeClaim:         oldNode.NodeClaim,
-		daemonSetRequests: map[types.NamespacedName]corev1.ResourceList{},
-		daemonSetLimits:   map[types.NamespacedName]corev1.ResourceList{},
-		podRequests:       map[types.NamespacedName]corev1.ResourceList{},
-		podLimits:         map[types.NamespacedName]corev1.ResourceList{},
 		hostPortUsage:     scheduling.NewHostPortUsage(),
 		volumeUsage:       scheduling.NewVolumeUsage(),
 		markedForDeletion: oldNode.markedForDeletion,
 		nominatedUntil:    oldNode.nominatedUntil,
 	}
 	n.repairPolicyMatches = c.matchRepairPolicies(ctx, node, oldNode)
-	if err := multierr.Combine(
-		c.populateResourceRequests(ctx, n),
-		c.populateVolumeLimits(ctx, n),
-	); err != nil {
+	n, pods, err := c.populateResourceRequests(ctx, n)
+	if err = multierr.Combine(err, c.populateVolumeLimits(ctx, n)); err != nil {
 		return nil, err
 	}
+	c.nodePods[node.Spec.ProviderID] = pods
 	// Cleanup the old node with its old providerID if its providerID changes
 	// This can happen since nodes don't get created with providerIDs. Rather, CCM picks up the
 	// created node and injects the providerID into the spec.providerID
@@ -865,6 +867,7 @@ func (c *Cluster) cleanupNode(name string) {
 		if c.nodes[id].NodeClaim == nil {
 			c.updateNodePoolResources(c.nodes[id], nil)
 			delete(c.nodes, id)
+			delete(c.nodePods, id)
 		} else {
 			oldNode := c.nodes[id]
 			n := oldNode.shallowCopy()
@@ -966,23 +969,31 @@ func (c *Cluster) populateVolumeLimits(ctx context.Context, n *StateNode) error 
 	return nil
 }
 
-func (c *Cluster) populateResourceRequests(ctx context.Context, n *StateNode) error {
+// populateResourceRequests returns the new record n with the usage of the pods bound to its Node added, and each pod's
+// usage (Cluster.nodePods).
+func (c *Cluster) populateResourceRequests(ctx context.Context, n *StateNode) (*StateNode, map[types.NamespacedName]podUsage, error) {
 	var pods corev1.PodList
 	if err := c.kubeClient.List(ctx, &pods, client.MatchingFields{"spec.nodeName": n.Node.Name}); err != nil {
-		return fmt.Errorf("listing pods, %w", err)
+		return n, nil, fmt.Errorf("listing pods, %w", err)
 	}
+	usage := map[types.NamespacedName]podUsage{}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		if podutils.IsTerminal(pod) {
 			continue
 		}
-		if err := n.updateForPod(ctx, c.kubeClient, pod); err != nil {
-			return err
+		u, err := newPodUsage(ctx, c.kubeClient, pod)
+		if err != nil {
+			return n, nil, err
 		}
+		key := client.ObjectKeyFromObject(pod)
+		old, had := usage[key]
+		n = n.withUsage(key, pod, lo.Ternary(had, &old, nil), &u)
+		usage[key] = u
 		c.cleanupOldBindings(pod)
-		c.bindings[client.ObjectKeyFromObject(pod)] = pod.Spec.NodeName
+		c.bindings[key] = pod.Spec.NodeName
 	}
-	return nil
+	return n, usage, nil
 }
 
 // updateNodeUsageFromPod is called every time a reconcile event occurs for the pod. If the pods binding has changed
@@ -999,11 +1010,19 @@ func (c *Cluster) updateNodeUsageFromPod(ctx context.Context, pod *corev1.Pod) e
 		// the node must exist for us to update the resource requests on the node
 		return errors.NewNotFound(schema.GroupResource{Resource: "Node"}, pod.Spec.NodeName)
 	}
-	n, err := n.withPod(ctx, c.kubeClient, pod)
+	u, err := newPodUsage(ctx, c.kubeClient, pod)
 	if err != nil {
 		return err
 	}
-	c.nodes[id] = n
+	key := client.ObjectKeyFromObject(pod)
+	if c.nodePods[id] == nil {
+		c.nodePods[id] = map[types.NamespacedName]podUsage{}
+	}
+	// A change that changes nothing the record holds (a new condition, the most common pod update) replaces nothing.
+	if old, had := c.nodePods[id][key]; !had || !old.equal(u) {
+		c.nodes[id] = n.withUsage(key, pod, lo.Ternary(had, &old, nil), &u)
+		c.nodePods[id][key] = u
+	}
 	c.cleanupOldBindings(pod)
 	c.bindings[client.ObjectKeyFromObject(pod)] = pod.Spec.NodeName
 	return nil
@@ -1017,13 +1036,17 @@ func (c *Cluster) updateNodeUsageFromPodCompletion(podKey types.NamespacedName) 
 	}
 
 	delete(c.bindings, podKey)
-	id := c.nodeNameToProviderID[nodeName]
-	n, ok := c.nodes[id]
-	if !ok {
-		// we weren't tracking the node yet, so nothing to do
+	c.removePod(c.nodeNameToProviderID[nodeName], podKey)
+}
+
+// removePod takes the pod's usage off the record of the node with the provider ID, if the record has it.
+func (c *Cluster) removePod(id string, podKey types.NamespacedName) {
+	u, ok := c.nodePods[id][podKey]
+	if !ok || c.nodes[id] == nil {
 		return
 	}
-	c.nodes[id] = n.withoutPod(podKey)
+	c.nodes[id] = c.nodes[id].withUsage(podKey, nil, &u, nil)
+	delete(c.nodePods[id], podKey)
 }
 
 func (c *Cluster) cleanupOldBindings(pod *corev1.Pod) {
@@ -1036,7 +1059,7 @@ func (c *Cluster) cleanupOldBindings(pod *corev1.Pod) {
 		// binding to a different node the second time
 		if id := c.nodeNameToProviderID[oldNodeName]; c.nodes[id] != nil {
 			// we were tracking the old node, so we need to reduce its capacity by the amount of the pod that left
-			c.nodes[id] = c.nodes[id].withoutPod(client.ObjectKeyFromObject(pod))
+			c.removePod(id, client.ObjectKeyFromObject(pod))
 			delete(c.bindings, client.ObjectKeyFromObject(pod))
 		}
 	}
