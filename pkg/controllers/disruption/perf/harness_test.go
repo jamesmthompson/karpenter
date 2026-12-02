@@ -142,12 +142,13 @@ func timeline(enabled string) (time.Duration, []time.Duration, bool) {
 
 func (w *world) runTimeline(ctx context.Context, run func(context.Context) error, until time.Duration, at []time.Duration, st *stats) error {
 	// A pass that never returns (waiting for something the harness doesn't do) ends the run a minute after its end.
-	ctx, cancel := context.WithTimeout(ctx, until+time.Minute)
+	passCtx, cancel := context.WithTimeout(ctx, until+time.Minute)
 	defer cancel()
 	start := w.env.Clock.Now()
 	elapsed := func() time.Duration { return w.env.Clock.Since(start) }
 	done := make(chan struct{})
-	defer close(done)
+	var removing sync.WaitGroup
+	defer func() { close(done); removing.Wait() }()
 	// The fake clock follows the real clock.
 	go func() {
 		last := time.Now()
@@ -166,7 +167,9 @@ func (w *world) runTimeline(ctx context.Context, run func(context.Context) error
 	gone, saved := 0, 0.0
 	handled := map[string]bool{}
 	// Nodes marked for deletion are gone at once.
+	removing.Add(1)
 	go func() {
+		defer removing.Done()
 		for {
 			select {
 			case <-done:
@@ -207,7 +210,7 @@ func (w *world) runTimeline(ctx context.Context, run func(context.Context) error
 	passes := 0
 	for elapsed() < until {
 		w.requeueAfter = 0
-		if err := run(ctx); err != nil {
+		if err := run(passCtx); err != nil {
 			return err
 		}
 		passes++
@@ -230,7 +233,9 @@ func (w *world) runTimeline(ctx context.Context, run func(context.Context) error
 // deletes the node and its NodeClaim, finalizers and all.
 func (w *world) removeNode(ctx context.Context, n *state.StateNode) {
 	pods := &corev1.PodList{}
-	lo.Must0(w.direct.List(ctx, pods, client.MatchingFields{"spec.nodeName": n.Node.Name}))
+	if w.direct.List(ctx, pods, client.MatchingFields{"spec.nodeName": n.Node.Name}) != nil {
+		return
+	}
 	if len(pods.Items) > 0 {
 		var targets []*state.StateNode
 		for o := range w.cluster.Nodes() {
@@ -252,13 +257,14 @@ func (w *world) removeNode(ctx context.Context, n *state.StateNode) {
 					moved := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: p.Name + "-m", Namespace: p.Namespace, Labels: p.Labels,
 						OwnerReferences: p.OwnerReferences}, Spec: *p.Spec.DeepCopy()}
 					moved.Spec.NodeName = targets[j].Node.Name
-					lo.Must0(w.direct.Create(ctx, moved))
-					moved.Status.Phase = corev1.PodRunning
-					lo.Must0(w.direct.Status().Update(ctx, moved))
+					if w.direct.Create(ctx, moved) == nil {
+						moved.Status.Phase = corev1.PodRunning
+						_ = w.direct.Status().Update(ctx, moved)
+					}
 					break
 				}
 			}
-			lo.Must0(client.IgnoreNotFound(w.direct.Delete(ctx, p, client.GracePeriodSeconds(0))))
+			_ = w.direct.Delete(ctx, p, client.GracePeriodSeconds(0))
 		}
 	}
 	var objs []client.Object
