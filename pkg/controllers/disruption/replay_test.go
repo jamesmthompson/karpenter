@@ -24,6 +24,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -44,6 +45,7 @@ var _ = Describe("Replaying the destinations check's record", func() {
 	var nodes []*corev1.Node
 	var nodeClaims []*v1.NodeClaim
 	var move *disruption.Move
+	var sourcePods []*corev1.Pod
 	var owner []metav1.OwnerReference
 
 	cpu := func(q string) corev1.ResourceRequirements {
@@ -66,6 +68,18 @@ var _ = Describe("Replaying the destinations check's record", func() {
 		ExpectManualBinding(ctx, env.Client, p, n)
 		ExpectPodsStateUpdated(p)
 		return p
+	}
+	// regenerate is single-node consolidation's move, of node 0.
+	regenerate := func(nodePool *v1.NodePool) *disruption.Move {
+		GinkgoHelper()
+		single := disruption.NewSingleNodeConsolidation(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
+		candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, single.ShouldDisrupt, single.Class(), queue)
+		Expect(err).ToNot(HaveOccurred())
+		moves, err := single.Generate(ctx, map[string]int{nodePool.Name: 10}, candidates...)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(moves).ToNot(BeEmpty())
+		Expect(moves[0].Sources()[0].Name()).To(Equal(nodes[0].Name))
+		return moves[0]
 	}
 	pend := func(opts test.PodOptions) *corev1.Pod {
 		p := test.UnschedulablePod(opts)
@@ -101,21 +115,13 @@ var _ = Describe("Replaying the destinations check's record", func() {
 		}
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
 		// Node 0 is the one to consolidate (1 cpu used); the others are three quarters full, with room for node 0's pods.
-		bind(nodes[0], test.PodOptions{ResourceRequirements: cpu("500m")})
-		bind(nodes[0], test.PodOptions{ResourceRequirements: cpu("500m")})
+		sourcePods = []*corev1.Pod{bind(nodes[0], test.PodOptions{ResourceRequirements: cpu("500m")}), bind(nodes[0], test.PodOptions{ResourceRequirements: cpu("500m")})}
 		for _, n := range nodes[1:] {
 			// Their pods can't be disrupted, so node 0 is the only candidate.
 			bind(n, test.PodOptions{ResourceRequirements: cpu("6"), ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{v1.DoNotDisruptAnnotationKey: "true"}}})
 		}
 
-		single := disruption.NewSingleNodeConsolidation(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
-		candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, single.ShouldDisrupt, single.Class(), queue)
-		Expect(err).ToNot(HaveOccurred())
-		moves, err := single.Generate(ctx, map[string]int{nodePool.Name: 10}, candidates...)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(moves).ToNot(BeEmpty())
-		move = moves[0]
-		Expect(move.Sources()[0].Name()).To(Equal(nodes[0].Name))
+		move = regenerate(nodePool)
 		resetCounters()
 		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
 	})
@@ -200,6 +206,55 @@ var _ = Describe("Replaying the destinations check's record", func() {
 		bind(nodes[0], test.PodOptions{ResourceRequirements: cpu("100m")})
 		_ = move.Check(ctx, nil, disruption.StepLaunch)
 		expectCounter("destinations/fallback/new source pod", 1)
+	})
+
+	Context("host ports and volume limits", func() {
+		// The move's pods are replaced by ones with a host port and a volume each.
+		BeforeEach(func() {
+			csi := "csi.example.com"
+			sc := test.StorageClass(test.StorageClassOptions{ObjectMeta: metav1.ObjectMeta{Name: "replay-sc"}, Provisioner: lo.ToPtr(csi)})
+			ExpectApplied(ctx, env.Client, sc)
+			for _, n := range nodes {
+				ExpectApplied(ctx, env.Client, &storagev1.CSINode{ObjectMeta: metav1.ObjectMeta{Name: n.Name}, Spec: storagev1.CSINodeSpec{
+					Drivers: []storagev1.CSINodeDriver{{Name: csi, NodeID: n.Name, Allocatable: &storagev1.VolumeNodeResources{Count: lo.ToPtr(int32(2))}}}}})
+				ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(n))
+			}
+			for _, p := range sourcePods {
+				ExpectDeleted(ctx, env.Client, p)
+				ExpectPodsStateUpdated(p)
+			}
+			for i := range 2 {
+				pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("replay-claim-%d", i)}, StorageClassName: lo.ToPtr(sc.Name)})
+				ExpectApplied(ctx, env.Client, pvc)
+				bind(nodes[0], test.PodOptions{ResourceRequirements: cpu("500m"), PersistentVolumeClaims: []string{pvc.Name},
+					HostPorts: []int32{int32(8080 + i)}})
+			}
+			move = regenerate(nodePool)
+			resetCounters()
+			Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		})
+		It("keeps the record when nothing changed", func() {
+			Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+			expectKept()
+		})
+		It("simulates when a pod using the same host port lands on every destination", func() {
+			for _, n := range destinations() {
+				bind(n, test.PodOptions{HostPorts: []int32{8080}})
+			}
+			_ = move.Check(ctx, nil, disruption.StepLaunch)
+			expectCounter("destinations/kept", 0)
+		})
+		It("simulates when every destination's volumes reach their limit", func() {
+			for _, n := range destinations() {
+				for i := range 2 {
+					pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("%s-%d", n.Name, i)}, StorageClassName: lo.ToPtr("replay-sc")})
+					ExpectApplied(ctx, env.Client, pvc)
+					bind(n, test.PodOptions{PersistentVolumeClaims: []string{pvc.Name}})
+				}
+			}
+			_ = move.Check(ctx, nil, disruption.StepLaunch)
+			expectCounter("destinations/kept", 0)
+		})
 	})
 
 	// The random spec: many changes of the kinds above, each followed by the check before step 2. Shadow mode checks

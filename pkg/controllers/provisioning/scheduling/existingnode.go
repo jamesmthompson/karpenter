@@ -107,8 +107,8 @@ type existingNodeStep struct {
 var existingNodeSteps = []existingNodeStep{
 	{name: "consolidate-after", check: (*ExistingNode).checkConsolidateAfter, replay: replayed},
 	{name: "taints", check: (*ExistingNode).checkTaints, replay: replayed},
-	{name: "volume-limits", check: (*ExistingNode).checkVolumeLimits, replay: replayedWithoutVolumes},
-	{name: "host-ports", check: (*ExistingNode).checkHostPorts, replay: replayedWithoutHostPorts},
+	{name: "volume-limits", check: (*ExistingNode).checkVolumeLimits, replay: replayed},
+	{name: "host-ports", check: (*ExistingNode).checkHostPorts, replay: replayed},
 	{name: "resources", check: (*ExistingNode).checkResources, replay: replayed},
 	{name: "requirements", check: (*ExistingNode).checkRequirements, replay: replayed},
 	{name: "volume-topology-and-topology", check: (*ExistingNode).checkAlternatives, replay: replayAlternatives},

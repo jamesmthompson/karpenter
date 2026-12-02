@@ -72,22 +72,6 @@ type placed struct {
 // replayed is the replay function of a step that a replay always re-evaluates.
 func replayed(placed) Replay { return Replayed() }
 
-// replayedWithoutVolumes and replayedWithoutHostPorts re-evaluate the volume limits and host ports of a pod that has
-// none: the check passes whatever the node's state.
-func replayedWithoutVolumes(p placed) Replay {
-	if len(p.volumes) > 0 {
-		return NotReplayed("replaying a pod with volumes isn't implemented yet")
-	}
-	return Replayed()
-}
-
-func replayedWithoutHostPorts(p placed) Replay {
-	if len(scheduling.GetHostPorts(p.pod)) > 0 {
-		return NotReplayed("replaying a pod with host ports isn't implemented yet")
-	}
-	return Replayed()
-}
-
 // replayAlternatives is how a replay re-evaluates a pod's volume topology alternatives, its topology, and its DRA
 // allocation, which the alternatives step checks together.
 func replayAlternatives(p placed) Replay {
