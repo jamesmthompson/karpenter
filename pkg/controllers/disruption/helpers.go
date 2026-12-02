@@ -68,7 +68,7 @@ func (s *Reader) Simulate(ctx context.Context, pdbs *pdb.Limits, schedulerOpts [
 		return scheduling.Results{}, err
 	}
 	done = timed("simulate/" + caller + "/copy")
-	nodes := ownedNodes(s.nodes())
+	nodes := ownedNodes(s.unorderedNodes())
 	done()
 	return simulateScheduling(ctx, s.ch.kubeClient, s.ch.provisioner, s.ch.clock, s.recorder, nodes, pending, pdbs, schedulerOpts, simulationOpts, candidates...)
 }

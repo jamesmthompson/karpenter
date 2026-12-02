@@ -92,6 +92,12 @@ func (s *Reader) nodes() state.StateNodes {
 	return nodes
 }
 
+// unorderedNodes is nodes in no particular order, for a simulation: the scheduler orders the nodes it is given itself
+// (initialized first, then by name), and its result doesn't depend on the order it gets them in.
+func (s *Reader) unorderedNodes() state.StateNodes {
+	return s.ch.cluster.DeepCopyNodes()
+}
+
 // poolUsage returns a NodePool's resources and the nodes counting against its node limit, read from cluster state.
 func (s *Reader) poolUsage(pool string) (corev1.ResourceList, int64) {
 	return s.ch.cluster.NodePoolResourcesFor(pool), s.ch.cluster.NodePoolState.UsedNodeCount(pool)
