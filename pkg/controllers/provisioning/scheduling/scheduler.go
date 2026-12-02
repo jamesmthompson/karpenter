@@ -240,19 +240,7 @@ func NewScheduler(
 		return np.Name, np
 	})
 
-	nodeToNodePool := lo.SliceToMap(stateNodes, func(n *state.StateNode) (string, *v1.NodePool) {
-		return n.Name(), npByName[n.Labels()[v1.NodePoolLabelKey]]
-	})
-	// Build a set of node names that are marked for deletion so we can exempt their pods
-	// from the consolidateAfter destination check
-	deletingNodeNames := sets.New[string]()
-	for n := range cluster.Nodes() {
-		if n.MarkedForDeletion() {
-			deletingNodeNames.Insert(n.Name())
-		}
-	}
-	s.deletingNodeNames = deletingNodeNames
-	s.calculateExistingNodeClaims(ctx, stateNodes, daemonSetPods, nodeToNodePool, resolved.enforceConsolidateAfter)
+	s.calculateExistingNodeClaims(ctx, stateNodes, daemonSetPods, npByName, resolved.enforceConsolidateAfter)
 	if s.replay != nil {
 		s.replayNodes = lo.SliceToMap(s.existingNodes, func(n *ExistingNode) (string, *ExistingNode) { return n.Name(), n })
 		if s.replay.destinationsOnly {
@@ -307,7 +295,6 @@ type Scheduler struct {
 	preferencePolicy          PreferencePolicy
 	minValuesPolicy           karpopts.MinValuesPolicy
 	numConcurrentReconciles   int
-	deletingNodeNames         sets.Set[string]
 
 	// allocator simulates DRA device allocation for pods with ResourceClaims. It is nil when DRA support is disabled.
 	allocator *dynamicresources.Allocator
@@ -665,7 +652,7 @@ func (s *Scheduler) updateCachedPodData(ctx context.Context, p *corev1.Pod) {
 		VolumeRequirements:       s.volumeReqsByPod[p.UID], // Volume requirements
 		// We shouldn't try to schedule candidate pods onto nodes that are under consolidate after.
 		// Pending pods and pods from deleting nodes are exempt.
-		ConsolidateAfterExempt: pod.IsPending(p) || s.deletingNodeNames.Has(p.Spec.NodeName),
+		ConsolidateAfterExempt: pod.IsPending(p) || s.onDeletingNode(p),
 	}
 	// Resolve the pod's ResourceClaims once, in the sequential path, so the parallel candidate evaluation can reuse them
 	// without per-candidate API lookups. A resolution failure is recorded and surfaced as a scheduling error in add().
@@ -893,19 +880,37 @@ func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod, volu
 	return multierr.Combine(errs...)
 }
 
-func (s *Scheduler) calculateExistingNodeClaims(ctx context.Context, stateNodes []*state.StateNode, daemonSetPods []*corev1.Pod, nodePoolMap map[string]*v1.NodePool, enforceConsolidateAfter bool) {
-	// create our existing nodes
-	for _, node := range stateNodes {
-		if s.replay != nil && s.replay.destinationsOnly && !s.replay.destinations.Has(node.Name()) {
-			// Not a destination: it counts against its NodePool's limits, and for topology domains (NewTopology), only.
-			s.updateRemainingResources(node)
-			continue
+// onDeletingNode reports whether the pod is bound to a node marked for deletion, whose pods may go to a node under
+// consolidateAfter.
+func (s *Scheduler) onDeletingNode(p *corev1.Pod) bool {
+	if p.Spec.NodeName == "" {
+		return false
+	}
+	n := s.cluster.NodeByName(p.Spec.NodeName)
+	return n != nil && n.MarkedForDeletion()
+}
+
+func (s *Scheduler) calculateExistingNodeClaims(ctx context.Context, stateNodes []*state.StateNode, daemonSetPods []*corev1.Pod, nodePools map[string]*v1.NodePool, enforceConsolidateAfter bool) {
+	nodes := stateNodes
+	onDestinations := s.replay != nil && s.replay.destinationsOnly
+	if onDestinations {
+		// A replay on its destinations builds existing nodes only for them (ReplayOnDestinations); every other node
+		// counts only for topology domains (NewTopology) and, through the NodePools' usage, their limits.
+		nodes = s.replay.nodes
+		for pool, limits := range s.remainingResources {
+			if len(limits) > 0 {
+				s.remainingResources[pool] = resources.Subtract(limits, s.replay.poolUsage(pool))
+			}
 		}
+	}
+	for _, node := range nodes {
 		taints := node.Taints()
 		daemons := s.getCompatibleDaemonPods(ctx, node, taints, daemonSetPods)
-		isUnderConsolidateAfter := enforceConsolidateAfter && disruption.IsUnderConsolidateAfter(nodePoolMap[node.Name()], node.NodeClaim, s.clock)
+		isUnderConsolidateAfter := enforceConsolidateAfter && disruption.IsUnderConsolidateAfter(nodePools[node.Labels()[v1.NodePoolLabelKey]], node.NodeClaim, s.clock)
 		s.existingNodes = append(s.existingNodes, NewExistingNode(node, s.topology, taints, resources.RequestsForPods(daemons...), s.instanceTypeForNode(node), isUnderConsolidateAfter))
-		s.updateRemainingResources(node)
+		if !onDestinations {
+			s.updateRemainingResources(node)
+		}
 	}
 	s.sortExistingNodes()
 }
@@ -945,7 +950,7 @@ func (s *Scheduler) updateRemainingResources(node *state.StateNode) {
 	// We don't use the status field and instead recompute the remaining resources to ensure we have a consistent view
 	// of the cluster during scheduling.  Depending on how node creation falls out, this will also work for cases where
 	// we don't create NodeClaim resources.
-	if _, ok := s.remainingResources[node.Labels()[v1.NodePoolLabelKey]]; ok {
+	if limits := s.remainingResources[node.Labels()[v1.NodePoolLabelKey]]; len(limits) > 0 {
 		s.remainingResources[node.Labels()[v1.NodePoolLabelKey]] = resources.Subtract(s.remainingResources[node.Labels()[v1.NodePoolLabelKey]], node.Capacity())
 	}
 }

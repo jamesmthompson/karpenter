@@ -44,6 +44,7 @@ import (
 	pkgscheduling "sigs.k8s.io/karpenter/pkg/scheduling"
 	nodepoolutils "sigs.k8s.io/karpenter/pkg/utils/nodepool"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
+	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
 var errCandidateDeleting = fmt.Errorf("candidate is deleting")
@@ -72,7 +73,36 @@ func (s *Reader) Simulate(ctx context.Context, pdbs *pdb.Limits, schedulerOpts [
 		return scheduling.Results{}, err
 	}
 	nodes := s.ch.cluster.ListNodes()
+	if r := simulationOpts.Replay; r != nil && r.destinationsOnly {
+		simulationOpts.Replay = s.onDestinations(r, candidates)
+	}
 	return simulateScheduling(ctx, s.ch.kubeClient, s.ch.provisioner, s.ch.clock, s.recorder, nodes, pending, pdbs, schedulerOpts, simulationOpts, candidates...)
+}
+
+// onDestinations is the replay with how it reads its destinations, by name, and the NodePools' usage: what cluster
+// state counts against each NodePool (Cluster.NodePoolResourcesFor, every node not marked for deletion) less the
+// sources' capacity, which is what a simulation given every node but the sources counts.
+func (s *Reader) onDestinations(r *replayInput, candidates []*Candidate) *replayInput {
+	sources := sets.New(lo.Map(candidates, func(c *Candidate, _ int) string { return c.Name() })...)
+	in := *r
+	in.destination = func(name string) *state.StateNode {
+		n := s.ch.cluster.NodeByName(name)
+		if n == nil || n.MarkedForDeletion() || sources.Has(name) {
+			return nil
+		}
+		return n
+	}
+	in.poolUsage = func(pool string) corev1.ResourceList {
+		usage := s.ch.cluster.NodePoolResourcesFor(pool)
+		shadowPoolUsage(s, pool, usage)
+		for _, c := range candidates {
+			if n := s.ch.cluster.Node(c.ProviderID()); n != nil && !n.MarkedForDeletion() && n.Labels()[v1.NodePoolLabelKey] == pool {
+				usage = resources.Subtract(usage, n.Capacity())
+			}
+		}
+		return usage
+	}
+	return &in
 }
 
 // simulateScheduling is Simulate against given nodes, pending pods and PDBs (read now if nil).

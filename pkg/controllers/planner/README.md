@@ -201,8 +201,10 @@ NodePools, instance types, daemonsets and topology itself, as every simulation d
   sources. DRA, PDBs and pending pods are handled there, in one place. But only the move's own pods are judged. They
   must all be placed, on initialized nodes or on no more new nodes than the move launches. New nodes that hold only
   other pods are ignored, so an unrelated pending pod that needs its own node no longer throws the move away. As today,
-  it fails if the pods now fit with no new node, and a single replacement's instance types must still fit. The
-  simulation runs before step 1 and again before step 2; nothing from the first run is kept.
+  a single replacement's instance types must still fit. Unlike today, it doesn't fail a move whose pods now fit with no
+  new node: that a cheaper move exists is left to the next planning simulation, which still prefers existing nodes, as
+  a cheaper replacement is. The simulation runs before step 1 and again before step 2; nothing from the first run is
+  kept but where it placed the pods (below).
 - **pods** (3): before step 3 the sources are tainted and marked deleting, so only pods that don't tolerate the
   disruption taint (they bound before the taint landed) need a destination: one the move planned, or one a
   destinations check found. Pods that tolerate the taint are evicted, as today.
@@ -297,8 +299,16 @@ simulation would choose it; a higher-weight NodePool or a cheaper replacement th
   whatever order they would bind in. (Counting the record's pending pods that way too, the simple rule first tried,
   made every replay fail in the benchmarks: 250 pending pods at 5% of a node each are more than any node's room.) One that a replayed pod's topology counts, whose required anti-affinity selects a replayed pod, or that
   could go on a NodeClaim of a replayed NodeClaim's NodePool, leaves the replay undecided. A new pod on a source, an
-  unreplayable placement, a replayed pod that doesn't fit, a replay the judge rejects, or a moved pod on a new NodeClaim
-  that an existing node now has room for: each makes the check simulate and keep the new record.
+  unreplayable placement, a replayed pod that doesn't fit, or a replay the judge rejects: each makes the check simulate
+  and keep the new record. A replay doesn't ask whether a moved pod on a new NodeClaim now fits an existing node; that
+  is an optimality question, which no check asks (above).
+- A replay reads only what it places pods on: it looks up the destinations' records by name, and the NodePools' usage
+  for their limits from cluster state's totals (`Cluster.NodePoolResourcesFor`) less the sources' capacity. The other
+  nodes are read for the pods of deleting nodes and, when a replayed pod has topology constraints, for their domains.
+- Nothing is copied: cluster state never edits a node's record (`state.StateNode`), every update replaces it, so a
+  simulation reads the records as they were when it listed them (`Cluster.ListNodes`) without holding the lock, and
+  the scheduler keeps the pods it adds to a node, with their host ports and volumes, beside the record
+  (`scheduling.ExistingNode`).
 - Pods of other executing moves never compete: until their step 2 their nodes aren't deleting, so no simulation has
   them; the executor's claim keeps two moves off the same destination.
 

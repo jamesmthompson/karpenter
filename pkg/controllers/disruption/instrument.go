@@ -26,11 +26,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 
+	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
+	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
 // This file is built only for tests (-tags test_instrument) and the benchmark (-tags test_performance). Without
@@ -146,6 +149,27 @@ func shadowBudgetRead(s *Reader) {
 	shadowCompared.Add(1)
 	if err := s.ch.cluster.VerifyBudgetCounts(); err != nil {
 		shadowMismatch("budget counts: %v", err)
+	}
+}
+
+// shadowPoolUsage recounts, at a replay's read of a NodePool's usage (Reader.onDestinations), the capacity of the
+// NodePool's nodes not marked for deletion, and records a mismatch with the total cluster state keeps (usage, read just
+// before).
+func shadowPoolUsage(s *Reader, pool string, usage corev1.ResourceList) {
+	if !shadowOn.Load() {
+		return
+	}
+	shadowCompared.Add(1)
+	var recount corev1.ResourceList
+	for _, n := range s.ch.cluster.ListNodes() {
+		if !n.MarkedForDeletion() && n.Labels()[v1.NodePoolLabelKey] == pool {
+			recount = resources.MergeInto(recount, n.Capacity())
+		}
+	}
+	for _, name := range sets.List(sets.KeySet(usage).Union(sets.KeySet(recount))) {
+		if kept, fresh := usage[name], recount[name]; kept.Cmp(fresh) != 0 {
+			shadowMismatch("NodePool %q usage of %s: cluster state keeps %s, recounted %s", pool, name, kept.String(), fresh.String())
+		}
 	}
 }
 

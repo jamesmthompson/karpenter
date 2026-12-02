@@ -27,6 +27,7 @@ import (
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/utils/pod"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
@@ -135,29 +136,34 @@ var RecordPlacements = func(opts *options) { opts.record = true }
 
 // ReplayPlacements makes the scheduler try each pod of placements only where it was placed. Pods the placements don't
 // name are scheduled as usual.
-//
-// With destinationsOnly, the scheduler builds existing nodes only for the nodes the placements name; the other nodes
-// it is given count for topology domains and NodePool limits only. Then competing are the pods that could take the
-// destinations' room but aren't replayed: each counts against the room, host ports and volume limits of every
-// destination it tolerates and whose labels its required node affinity accepts, whatever the order they would bind in.
-// A competing pod that a replayed pod's topology counts, or whose required anti-affinity selects a replayed pod, makes
-// the replay undecided (Results.Undecided), since where it would go is unknown.
-func ReplayPlacements(placements []Placement, destinationsOnly bool, competing []*corev1.Pod) Options {
+func ReplayPlacements(placements []Placement) Options {
 	return func(opts *options) {
-		opts.replay = &replay{at: map[types.UID]Placement{}, destinations: sets.New[string](), destinationsOnly: destinationsOnly, competing: competing}
+		opts.replay = &replay{at: map[types.UID]Placement{}}
 		for _, p := range placements {
 			opts.replay.at[p.Pod.UID] = p
-			if p.Node != "" {
-				opts.replay.destinations.Insert(p.Node)
-			}
 		}
+	}
+}
+
+// ReplayOnDestinations is ReplayPlacements where the only existing nodes are the destinations: the records, looked up
+// by name, of the existing nodes the placements name. The other nodes the scheduler is given count for topology domains
+// only, and poolUsage is the capacity the nodes it is given use of each NodePool, for its limits. Competing are the pods
+// that could take the destinations' room but aren't replayed: each counts against the room, host ports and volume
+// limits of every destination it tolerates and whose labels its required node affinity accepts, whatever the order they
+// would bind in. A competing pod that a replayed pod's topology counts, or whose required anti-affinity selects a
+// replayed pod, makes the replay undecided (Results.Undecided), since where it would go is unknown.
+func ReplayOnDestinations(placements []Placement, destinations []*state.StateNode, poolUsage func(nodePool string) corev1.ResourceList, competing []*corev1.Pod) Options {
+	return func(opts *options) {
+		ReplayPlacements(placements)(opts)
+		opts.replay.destinationsOnly, opts.replay.nodes, opts.replay.poolUsage, opts.replay.competing = true, destinations, poolUsage, competing
 	}
 }
 
 type replay struct {
 	at               map[types.UID]Placement
-	destinations     sets.Set[string]
 	destinationsOnly bool
+	nodes            []*state.StateNode
+	poolUsage        func(nodePool string) corev1.ResourceList
 	competing        []*corev1.Pod
 	// undecided says why the replay can't decide, or is "" (Results.Undecided).
 	undecided string

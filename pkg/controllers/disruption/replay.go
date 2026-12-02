@@ -27,6 +27,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
+	"sigs.k8s.io/karpenter/pkg/controllers/state"
 )
 
 // placementRecord is where a simulation for a move placed the move's pods, kept so that the next destinations check
@@ -82,6 +83,11 @@ func (r *placementRecord) replayed(p scheduling.Placement) bool {
 type replayInput struct {
 	record           *placementRecord
 	destinationsOnly bool
+	// With destinationsOnly, Reader.Simulate sets destination, which returns the record of a destination by name, or
+	// nil if it is gone, marked for deletion or a source, and poolUsage, the capacity the nodes left after the sources
+	// use of a NodePool (scheduling.ReplayOnDestinations).
+	destination func(name string) *state.StateNode
+	poolUsage   func(nodePool string) corev1.ResourceList
 }
 
 // prepare returns the pods to simulate and the scheduler option that replays them, from the pods a simulation would
@@ -106,12 +112,18 @@ func (in *replayInput) prepare(pods, sourcePods []*corev1.Pod) ([]*corev1.Pod, s
 		placements = append(placements, p)
 		replayed.Insert(p.Pod.UID)
 	}
-	competing := lo.Reject(pods, func(p *corev1.Pod, _ int) bool { return replayed.Has(p.UID) })
-	if in.destinationsOnly {
-		pods = lo.Filter(pods, func(p *corev1.Pod, _ int) bool { return replayed.Has(p.UID) })
-		return pods, scheduling.ReplayPlacements(placements, true, competing), ""
+	if !in.destinationsOnly {
+		return pods, scheduling.ReplayPlacements(placements), ""
 	}
-	return pods, scheduling.ReplayPlacements(placements, false, nil), ""
+	competing := lo.Reject(pods, func(p *corev1.Pod, _ int) bool { return replayed.Has(p.UID) })
+	pods = lo.Filter(pods, func(p *corev1.Pod, _ int) bool { return replayed.Has(p.UID) })
+	var destinations []*state.StateNode
+	for name := range sets.New(lo.FilterMap(placements, func(p scheduling.Placement, _ int) (string, bool) { return p.Node, p.Node != "" })...) {
+		if n := in.destination(name); n != nil {
+			destinations = append(destinations, n)
+		}
+	}
+	return pods, scheduling.ReplayOnDestinations(placements, destinations, in.poolUsage, competing), ""
 }
 
 // replayFailure says why a replay's results don't keep the record, or is "": it couldn't decide, or a replayed pod no

@@ -20,6 +20,7 @@ package disruption
 import (
 	"context"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 
@@ -35,5 +36,6 @@ func countf(string, ...any)                                                 {}
 func timed(string) func()                                                   { return func() {} }
 func shadowCheckFailed(context.Context, *Reader, *Move, Check, Step, error) {}
 func shadowBudgetRead(*Reader)                                              {}
+func shadowPoolUsage(*Reader, string, corev1.ResourceList)                  {}
 func shadowReplayKept(context.Context, *Reader, *Move, *pdb.Limits, []*Candidate, sets.Set[types.UID], []*pscheduling.NodeClaim) {
 }

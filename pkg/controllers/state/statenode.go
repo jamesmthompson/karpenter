@@ -562,8 +562,15 @@ func (in *StateNode) MarkedForDeletion() bool {
 }
 
 func (in *StateNode) Deleted() bool {
-	return (in.NodeClaim != nil && (!in.NodeClaim.DeletionTimestamp.IsZero() || in.NodeClaim.StatusConditions().Get(v1.ConditionTypeInstanceTerminating).IsTrue())) ||
+	return (in.NodeClaim != nil && (!in.NodeClaim.DeletionTimestamp.IsZero() || instanceTerminating(in.NodeClaim))) ||
 		(in.Node != nil && in.NodeClaim == nil && !in.Node.DeletionTimestamp.IsZero())
+}
+
+// instanceTerminating is NodeClaim.StatusConditions().Get(ConditionTypeInstanceTerminating).IsTrue(), without building
+// the condition set: every simulation asks it of every node.
+func instanceTerminating(nodeClaim *v1.NodeClaim) bool {
+	c, ok := lo.Find(nodeClaim.Status.Conditions, func(c status.Condition) bool { return c.Type == v1.ConditionTypeInstanceTerminating })
+	return ok && c.Status == metav1.ConditionTrue
 }
 
 // nominated is a new record nominated until the nomination window from now ends.

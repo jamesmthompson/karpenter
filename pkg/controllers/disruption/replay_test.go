@@ -561,7 +561,9 @@ var _ = Describe("Replaying the record of a move that launches a NodeClaim", fun
 		_ = move.Check(ctx, nil, disruption.StepLaunch)
 		expectCounterAtLeast("destinations/fallback/competing pod", 1)
 	})
-	It("simulates when an existing node with room for the pods appears", func() {
+	It("keeps the record when an existing node with room for the pods appears", func() {
+		// Whether the pods now fit with no new node is a question of a cheaper move, which the checks leave to the next
+		// planning simulation (README, "How a predicate is evaluated again").
 		nc, n := test.NodeClaimAndNode(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
 				v1.NodePoolLabelKey:            nodePool.Name,
@@ -573,7 +575,7 @@ var _ = Describe("Replaying the record of a move that launches a NodeClaim", fun
 		})
 		ExpectApplied(ctx, env.Client, nc, n)
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{n}, []*v1.NodeClaim{nc})
-		_ = move.Check(ctx, nil, disruption.StepLaunch)
-		expectCounterAtLeast("destinations/fallback/might fit an existing node", 1)
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		expectCounter("destinations/kept", 1)
 	})
 })

@@ -293,6 +293,18 @@ func (c *Cluster) Nodes() iter.Seq[*StateNode] {
 	}
 }
 
+// NodeByName returns the record of the node named name, or nil if cluster state has none. Records never change
+// (StateNode), so the caller may keep it.
+func (c *Cluster) NodeByName(name string) *StateNode {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	id, ok := c.nodeNameToProviderID[name]
+	if !ok {
+		return nil
+	}
+	return c.nodes[id]
+}
+
 // ListNodes returns every node's record, read together under the lock, so they are the cluster's nodes as they were at
 // one moment. Records never change (StateNode): the caller may keep them and read them without the lock, and nothing
 // is copied.
