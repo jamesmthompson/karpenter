@@ -528,7 +528,8 @@ func (q *Queue) Start(ctx context.Context, m *Move, exec *Executor) error {
 		if m.Reason() == v1.DisruptionReasonDrifted {
 			q.observeDriftOutcome(ctx, m, false)
 		}
-		return serrors.Wrap(fmt.Errorf("launching replacement nodeclaim, %w", err), "command-id", m.ID)
+		// As for the other step-2 failures, the sources' taints and DisruptionReason conditions come off now.
+		return q.unmarkDisrupted(ctx, m, fmt.Errorf("launching replacement nodeclaim, %w", err))
 	}
 	waiting := m.waiting()
 	// IMPORTANT
