@@ -75,9 +75,12 @@ func NewRepair(c consolidation) *Repair {
 // uninitialized or NotReady nodes; a move that launches a static replacement is also rechecked for the NodePool's room
 // under its node limit, which the queue reserves when it launches the replacement.
 func (r *Repair) newMove(c *Candidate, launches []*Replacement, results pscheduling.Results, terminateFirst TerminateFirstReason) *Move {
-	checks := []Check{r.Sources(r.recheckFilter), r.Budget()}
+	checks := []Check{r.Sources(r.recheckFilter), r.Budget(), r.breaker()}
 	if lo.SomeBy(launches, func(l *Replacement) bool { return l.IsStaticNodeClaim }) {
 		checks = append(checks, r.Limits())
+	}
+	if c.OwnedByStaticNodePool() {
+		checks = append(checks, r.Static())
 	}
 	m := NewMove(r, checks, []*Candidate{c}, launches, results)
 	m.TerminateFirstReason = terminateFirst
@@ -87,7 +90,7 @@ func (r *Repair) newMove(c *Candidate, launches []*Replacement, results pschedul
 // newRebootMove builds a move that hands the node to the reboot controller when it executes. It is rechecked for its
 // source, its Unhealthy budget, and that its NodeClaim isn't already rebooting or deleting.
 func (r *Repair) newRebootMove(c *Candidate) *Move {
-	return NewRebootMove(r, []Check{r.Sources(r.recheckFilter), r.Budget(), r.Rebootable()}, c)
+	return NewRebootMove(r, []Check{r.Sources(r.recheckFilter), r.Budget(), r.breaker(), r.Rebootable()}, c)
 }
 
 // ShouldDisrupt is a predicate that filters candidates to nodes that have an unhealthy condition matching a
@@ -301,6 +304,23 @@ func (q *Queue) commitReboot(ctx context.Context, candidate *Candidate) error {
 // breakerTrippedPools returns the NodePools whose unhealthy-node fraction exceeds repairUnhealthyThreshold. A node
 // counts as unhealthy as soon as one of its current conditions matches the provider policy set, regardless of policy
 // toleration. The threshold rounds up so one unhealthy node does not halt repair in small pools.
+// breaker: none of the move's NodePools has more than repairUnhealthyThreshold of its nodes unhealthy now
+// (breakerTrippedPools), the cutoff repair applied at generation.
+func (r *Repair) breaker() Check {
+	return r.check(CheckBreaker, beforeSteps1And2, func(ctx context.Context, _ *Reader, m *Move, _ Step) error {
+		tripped, err := r.breakerTrippedPools(ctx)
+		if err != nil {
+			return err
+		}
+		for pool := range poolShares(m.Sources()) {
+			if tripped[pool] {
+				return fail("more than %s of nodes in NodePool %s are unhealthy", repairUnhealthyThreshold, pool)
+			}
+		}
+		return nil
+	})
+}
+
 func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, error) {
 	// TODO: cache unhealthy node counts by NodePool from Node updates instead of recalculating them on every repair pass.
 	nodeList := &corev1.NodeList{}

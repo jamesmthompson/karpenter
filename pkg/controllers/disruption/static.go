@@ -84,10 +84,38 @@ func readStaticPool(ctx context.Context, cp cloudprovider.CloudProvider, cluster
 }
 
 // staticScalingDown reports whether a static NodePool has more nodes than its replicas: a replacement would be surplus
-// the scale-down deletes, so its nodes aren't replaced until the scale-down completes.
+// the scale-down deletes, so its nodes aren't replaced until the scale-down completes. A move's replacement doesn't
+// count as surplus once it starts: step 2 marks its source deleting as it creates the replacement, and deleting nodes
+// don't count.
 func staticScalingDown(cluster *state.Cluster, np *v1.NodePool) bool {
 	active, _, pendingDisruption := cluster.NodePoolState.GetNodeCount(np.Name)
 	return int64(active+pendingDisruption) > lo.FromPtr(np.Spec.Replicas)
+}
+
+// Static: each static NodePool the move deletes from is not scaling down (staticScalingDown), and, for a
+// terminate-first move, static provisioning can still refill it (staticRefillable): the rules the static replacement
+// rule applied at generation, with the NodePool as it is now.
+func (ch Checks) Static() Check {
+	return ch.check(CheckStatic, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
+		for name, p := range poolShares(m.Sources()) {
+			if p.nodePool.Spec.Replicas != nil {
+				np, err := s.NodePool(ctx, name)
+				if err != nil {
+					return err
+				}
+				if np == nil {
+					return fail("NodePool %s was deleted", name)
+				}
+				if staticScalingDown(ch.cluster, np) {
+					return fail("static NodePool %s is scaling down", name)
+				}
+				if m.TerminateFirstReason != "" && !staticRefillable(np) {
+					return fail("static NodePool %s can't be refilled: it is not ready or is deleting", name)
+				}
+			}
+		}
+		return nil
+	})
 }
 
 // staticRefillable reports whether static provisioning can refill np: it refuses NotReady or deleting NodePools, so

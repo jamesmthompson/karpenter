@@ -53,6 +53,8 @@ const (
 	CheckBackoff      = "backoff"
 	CheckRebootable   = "rebootable"
 	CheckReadyNoLater = "ready-no-later"
+	CheckStatic       = "static"
+	CheckBreaker      = "unhealthy-breaker"
 	CheckNone         = "not-rechecked"
 )
 

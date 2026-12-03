@@ -43,7 +43,7 @@ func NewStaticDrift(c consolidation) *StaticDrift {
 // newMove builds a static drift move. It is rechecked for its source, budget, the NodePool's room under its node limit
 // for its replacement, and the NodePool's drift back-off. The queue reserves the room when it launches the replacement.
 func (d *StaticDrift) newMove(c *Candidate, launches []*Replacement, results scheduling.Results, terminateFirst TerminateFirstReason) *Move {
-	m := NewMove(d, []Check{d.Sources(d.ShouldDisrupt), d.Budget(), d.Limits(), d.Backoff()}, []*Candidate{c}, launches, results)
+	m := NewMove(d, []Check{d.Sources(d.ShouldDisrupt), d.Budget(), d.Limits(), d.Backoff(), d.Static()}, []*Candidate{c}, launches, results)
 	m.TerminateFirstReason = terminateFirst
 	return m
 }

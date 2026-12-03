@@ -681,6 +681,25 @@ var _ = Describe("Repair", func() {
 		Expect(queue.GetMoves()).To(HaveLen(1))
 	})
 
+	It("rechecks the unhealthy cutoff before the move starts", func() {
+		nodeClaims, nodes := test.NodeClaimsAndNodes(3, v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: labels()}})
+		for i := range nodes {
+			initNode(nodeClaims[i], nodes[i])
+		}
+		markUnhealthy(nodes[0], "BadNode")
+		env.Clock.Step(31 * time.Minute)
+		candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, repair.ShouldDisrupt, disruption.RepairDisruptionClass, queue)
+		Expect(err).NotTo(HaveOccurred())
+		commands, err := repair.Generate(ctx, map[string]int{nodePool.Name: 1}, candidates...)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(commands).To(HaveLen(1))
+		Expect(commands[0].Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		// A second unhealthy node of three trips the cutoff the move was generated under.
+		markUnhealthy(nodes[1], "BadNode")
+		err = commands[0].Check(ctx, nil, disruption.StepTaint)
+		Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckBreaker), "%v", err)
+	})
+
 	// Ordering is prioritizable — a higher-priority fault repairs before a lower-priority one in the same pass.
 	It("should repair the higher-priority condition first", func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{

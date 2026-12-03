@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
@@ -106,6 +107,53 @@ var _ = Describe("StaticDrift", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 			Expect(queue.GetMoves()).To(HaveLen(1))
 			Expect(queue.GetMoves()[0].Sources()[0].NodePool.Name).To(Equal(nodePool.Name))
+		})
+	})
+
+	Context("Static check", func() {
+		BeforeEach(func() {
+			nodePool.Spec.Replicas = new(int64(2))
+			nodeClaims, nodes := test.NodeClaimsAndNodes(2, v1.NodeClaim{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+					v1.NodePoolLabelKey:            nodePool.Name,
+					corev1.LabelInstanceTypeStable: mostExpensiveInstance.Name,
+					v1.CapacityTypeLabelKey:        mostExpensiveOffering.Requirements.Get(v1.CapacityTypeLabelKey).Any(),
+					corev1.LabelTopologyZone:       mostExpensiveOffering.Requirements.Get(corev1.LabelTopologyZone).Any(),
+				}},
+				Status: v1.NodeClaimStatus{Allocatable: map[corev1.ResourceName]resource.Quantity{corev1.ResourceCPU: resource.MustParse("32")}},
+			})
+			ExpectApplied(ctx, env.Client, nodePool)
+			for i := range nodes {
+				nodeClaims[i].StatusConditions().SetTrue(v1.ConditionTypeDrifted)
+				ExpectApplied(ctx, env.Client, nodeClaims[i], nodes[i])
+			}
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
+		})
+		generate := func() []*disruption.Move {
+			GinkgoHelper()
+			d := disruption.NewStaticDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
+			candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, d.ShouldDisrupt, d.Class(), queue)
+			Expect(err).ToNot(HaveOccurred())
+			moves, err := d.Generate(ctx, map[string]int{nodePool.Name: 2}, candidates...)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(moves).To(HaveLen(2))
+			return moves
+		}
+		It("stops a move whose NodePool started scaling down since it was generated", func() {
+			moves := generate()
+			nodePool.Spec.Replicas = new(int64(1))
+			ExpectApplied(ctx, env.Client, nodePool)
+			err := moves[0].Check(ctx, nil, disruption.StepTaint)
+			Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckStatic), "%v", err)
+		})
+		// The first move's source is marked deleting as its replacement is created, so the second isn't stopped.
+		It("doesn't count another started move's replacement as a scale-down", func() {
+			moves := generate()
+			Expect(startCommand(queue, moves[0])).To(BeNil())
+			replacement := &v1.NodeClaim{}
+			Expect(env.Client.Get(ctx, types.NamespacedName{Name: moves[0].Launches()[0].Name}, replacement)).To(Succeed())
+			ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(replacement))
+			Expect(moves[1].Check(ctx, nil, disruption.StepTaint)).To(Succeed())
 		})
 	})
 
