@@ -153,18 +153,9 @@ func (e *Executor) withLock(f func()) {
 	f()
 }
 
-// order scores the moves with the cost bit that tie in savings against the NodePools' totals now, puts them in ExecutionOrder, and
-// records each move's rank. Budget goes to moves in rank order: a move that will ask for budget awaits admission until
+// order puts the moves in ExecutionOrder, by the scores their generators computed, and records each move's rank. Budget goes to moves in rank order: a move that will ask for budget awaits admission until
 // it is admitted or gives up, and lower-ranked moves leave room for it (admit).
 func (e *Executor) order(ctx context.Context, moves []*Move) []*Move {
-	// ExecutionOrder reads a move's score only to break a tie in savings, so only moves that tie are scored, against
-	// the totals of the NodePools they delete from: the order is the one scoring every move gives.
-	if tied := tiedOnSavings(moves); len(tied) > 0 {
-		pools := sets.New(lo.FlatMap(tied, func(m *Move, _ int) []string { return lo.Keys(poolShares(m.Sources())) })...)
-		if totals, err := e.reader().Totals(ctx, EveryPool, pools.UnsortedList()...); err == nil {
-			score(tied, totals)
-		}
-	}
 	ordered := ExecutionOrder(moves)
 	e.mu.Lock()
 	defer e.mu.Unlock()

@@ -143,10 +143,9 @@ type Move struct {
 	Actions              []Action
 	TerminateFirstReason TerminateFirstReason
 
-	// Score is what moves with the cost bit are ordered by: the lowest Balanced score (ScorePools) across the NodePools
-	// the move deletes from, whatever their consolidation policy. Execute sets it, against the NodePools' totals then, for
-	// moves tied on savings.
-	// A provisioning move deletes nothing and scores 0.
+	// Score breaks ties in ExecutionOrder: the lowest score BalancedVerdict gave the move when its generator approved
+	// it, in the NodePools the generator's scope judges. A move no Balanced score judged (emptiness, drift, repair,
+	// provisioning, consolidation in other NodePools) scores 0.
 	Score float64
 
 	// Predicate is checked before each of the move's steps. A failing check stops the move, and the queue cleans up

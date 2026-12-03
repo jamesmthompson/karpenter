@@ -18,8 +18,6 @@ package disruption
 
 import (
 	"sort"
-
-	"github.com/samber/lo"
 )
 
 // Priority is a move's priority as a bit vector. ExecutionOrder compares it before anything else: the higher vector
@@ -49,8 +47,8 @@ const (
 //  1. By priority vector, higher first.
 //  2. Within an equal vector, moves that place pending pods come first, as the paper's stage 4 says.
 //  3. Then by savings (highest first), whichever generator made the move.
-//  4. Ties break by score (highest first; Execute scores the moves with the cost bit that tie, other moves score 0),
-//     then disruption cost (lowest first), then ID.
+//  4. Ties break by score (highest first: the lowest BalancedVerdict score its generator computed, 0 for moves no
+//     Balanced score judged), then disruption cost (lowest first), then ID.
 func ExecutionOrder(moves []*Move) []*Move {
 	out := append([]*Move(nil), moves...)
 	sort.SliceStable(out, func(i, j int) bool {
@@ -77,28 +75,3 @@ func ExecutionOrder(moves []*Move) []*Move {
 	})
 	return out
 }
-
-// score sets the score each move with the cost bit and at least one source is ordered by: the lowest ScorePools score
-// across the NodePools it deletes from, whatever their consolidation policy. Only the balanced check compares a score
-// with a threshold.
-func score(moves []*Move, totals map[string]NodePoolTotals) {
-	for _, m := range lo.Filter(moves, func(m *Move, _ int) bool { return scored(m) }) {
-		m.Score = lowestScore(ScorePools(m.Savings(), m.Sources(), totals))
-	}
-}
-
-// tiedOnSavings returns the scored moves that ExecutionOrder could compare by score: those with the same priority
-// vector, the same answer to PlacesPendingPods and the same savings as another scored move.
-func tiedOnSavings(moves []*Move) []*Move {
-	type key struct {
-		p       Priority
-		pending bool
-		savings float64
-	}
-	keyOf := func(m *Move) key { return key{m.Priority(), m.PlacesPendingPods(), m.Savings()} }
-	counts := lo.CountValuesBy(lo.Filter(moves, func(m *Move, _ int) bool { return scored(m) }), keyOf)
-	return lo.Filter(moves, func(m *Move, _ int) bool { return scored(m) && counts[keyOf(m)] > 1 })
-}
-
-// scored reports whether a move is ordered by its score: it has the cost bit and deletes something.
-func scored(m *Move) bool { return m.Priority()&PriorityCost != 0 && len(m.Sources()) > 0 }

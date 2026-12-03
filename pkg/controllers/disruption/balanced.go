@@ -239,6 +239,7 @@ func ScorePools(savings float64, sources []*Candidate, totals map[string]NodePoo
 // only (not events) because rejection volume under Balanced is high enough to bury approvals.
 func approveBalanced(ctx context.Context, recorder events.Recorder, cmd *Move, totals map[string]NodePoolTotals) (bool, map[string]ScoreResult) {
 	allApproved, perPool := EvaluateBalancedMove(ctx, cmd, totals)
+	cmd.Score = lowestScore(perPool)
 	if sources := cmd.Sources(); len(sources) == 1 {
 		candidate := sources[0]
 		poolName := candidate.NodePool.Name

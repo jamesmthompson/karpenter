@@ -215,7 +215,9 @@ func (j *Joint) evaluate(ctx context.Context, sources []*Candidate) (*Move, erro
 	if err != nil {
 		return nil, err
 	}
-	if approved, scores, _ := BalancedVerdict(m.Savings(), m.Sources(), totals, jointScope); !approved {
+	approved, scores, lowest := BalancedVerdict(m.Savings(), m.Sources(), totals, jointScope)
+	m.Score = lowest
+	if !approved {
 		pool, _ := lo.FindKeyBy(scores, func(_ string, r ScoreResult) bool { return !r.Approved() })
 		r := scores[pool]
 		return nil, reject("NodePool %s scores %.3f, below the Balanced threshold %.3f", pool, r.Score(), r.Threshold())
