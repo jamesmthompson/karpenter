@@ -104,15 +104,15 @@ func NewDefaultTopologySpreadInjector(kubeClient client.Client) *DefaultTopology
 // upstream's `if selector.Empty() { return nil, nil }`. When no defaults are configured this is a no-op, preserving
 // today's behavior.
 //
-// The injected constraints exist only on these scheduling-time copies and are never written back to the API server.
-// NOTE: mutating the pods in place is safe because every pod reaching the scheduler is obtained from a cache-backed
-// List, which deep-copies. Callers passing pods from another source must copy them first.
+// The injected constraints go on copies, which replace the pods in the slice, and are never written back to the API
+// server. The pods passed in may be shared with the informer cache (disruption candidates' pods are), so Inject does
+// not change them; the slice itself is the caller's to give.
 func (d *DefaultTopologySpreadInjector) Inject(ctx context.Context, pods []*corev1.Pod) {
 	cfg := karpopts.FromContext(ctx).SchedulerConfig
 	if cfg == nil || cfg.PodTopologySpread == nil || len(cfg.PodTopologySpread.DefaultConstraints) == 0 {
 		return
 	}
-	for _, p := range pods {
+	for i, p := range pods {
 		if len(p.Spec.TopologySpreadConstraints) != 0 {
 			continue
 		}
@@ -127,7 +127,11 @@ func (d *DefaultTopologySpreadInjector) Inject(ctx context.Context, pods []*core
 			defaults[i] = *tsc.DeepCopy()
 			defaults[i].LabelSelector = selector.DeepCopy()
 		}
-		p.Spec.TopologySpreadConstraints = defaults
+		// The pod may be shared with the informer cache (a disruption candidate's), so the constraints go on a copy
+		// that takes its place in pods.
+		p = p.DeepCopy()
+		p.Spec.TopologySpreadConstraints = defaults // owned: the copy above
+		pods[i] = p
 	}
 }
 

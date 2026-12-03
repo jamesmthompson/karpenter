@@ -57,7 +57,9 @@ var _ = Describe("DefaultTopologySpreadInjector", func() {
 	// inject runs the injector over the pod and returns the selector it deduced, or nil if the pod wasn't defaulted.
 	inject := func(pod *corev1.Pod) *metav1.LabelSelector {
 		GinkgoHelper()
-		scheduling.NewDefaultTopologySpreadInjector(env.Client).Inject(ctx, []*corev1.Pod{pod})
+		pods := []*corev1.Pod{pod}
+		scheduling.NewDefaultTopologySpreadInjector(env.Client).Inject(ctx, pods)
+		pod = pods[0]
 		if len(pod.Spec.TopologySpreadConstraints) == 0 {
 			return nil
 		}
@@ -306,7 +308,9 @@ var _ = Describe("DefaultTopologySpreadInjector", func() {
 			frontend := ownedPod(map[string]string{"app": "web", "tier": "frontend"}, owner)
 			plain := ownedPod(map[string]string{"app": "web"}, owner)
 			// Inject both in a single pass, so they share one injector and therefore one cache.
-			scheduling.NewDefaultTopologySpreadInjector(env.Client).Inject(ctx, []*corev1.Pod{frontend, plain})
+			pods := []*corev1.Pod{frontend, plain}
+			scheduling.NewDefaultTopologySpreadInjector(env.Client).Inject(ctx, pods)
+			frontend, plain = pods[0], pods[1]
 
 			Expect(frontend.Spec.TopologySpreadConstraints[0].LabelSelector.MatchLabels).To(Equal(map[string]string{"tier": "frontend"}))
 			Expect(plain.Spec.TopologySpreadConstraints[0].LabelSelector.MatchLabels).To(BeEmpty())
@@ -320,7 +324,9 @@ var _ = Describe("DefaultTopologySpreadInjector", func() {
 			selected := ownedPod(map[string]string{"app": "web"})
 			other := ownedPod(map[string]string{"app": "web"})
 			other.Namespace = namespace.Name
-			scheduling.NewDefaultTopologySpreadInjector(env.Client).Inject(ctx, []*corev1.Pod{selected, other})
+			pods := []*corev1.Pod{selected, other}
+			scheduling.NewDefaultTopologySpreadInjector(env.Client).Inject(ctx, pods)
+			selected, other = pods[0], pods[1]
 
 			Expect(selected.Spec.TopologySpreadConstraints).To(HaveLen(1))
 			Expect(other.Spec.TopologySpreadConstraints).To(BeEmpty())
@@ -347,6 +353,17 @@ var _ = Describe("DefaultTopologySpreadInjector", func() {
 			})
 			scheduling.NewDefaultTopologySpreadInjector(env.Client).Inject(ctx, []*corev1.Pod{pod})
 			Expect(pod.Spec.TopologySpreadConstraints).To(Equal(own))
+		})
+		It("should put the constraints on a copy and leave the pod it was given unchanged", func() {
+			replicaSet := test.ReplicaSet(test.ReplicaSetOptions{Selector: map[string]string{"app": "web"}})
+			ExpectApplied(ctx, env.Client, replicaSet)
+			shared := ownedPod(map[string]string{"app": "web"}, controllerRef("apps/v1", "ReplicaSet", replicaSet.Name, replicaSet.UID))
+			before := shared.DeepCopy()
+			pods := []*corev1.Pod{shared}
+			scheduling.NewDefaultTopologySpreadInjector(env.Client).Inject(ctx, pods)
+			Expect(pods[0].Spec.TopologySpreadConstraints).To(HaveLen(1))
+			Expect(pods[0]).ToNot(BeIdenticalTo(shared))
+			Expect(shared).To(Equal(before))
 		})
 		It("should be a no-op when no defaults are configured", func() {
 			ctx = options.ToContext(ctx, test.Options())

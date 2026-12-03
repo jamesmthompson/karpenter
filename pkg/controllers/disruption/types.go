@@ -111,11 +111,12 @@ type CandidateFilter func(context.Context, *Candidate) bool
 // making that determination
 type Candidate struct {
 	*state.StateNode
-	instanceType      *cloudprovider.InstanceType
-	NodePool          *v1.NodePool
-	zone              string
-	capacityType      string
-	DisruptionCost    float64
+	instanceType   *cloudprovider.InstanceType
+	NodePool       *v1.NodePool
+	zone           string
+	capacityType   string
+	DisruptionCost float64
+	// reschedulablePods are shared with the informer cache (StateNode.ValidatePodsDisruptable): read them only.
 	reschedulablePods []*corev1.Pod
 	hasPodBlockers    bool
 

@@ -315,9 +315,9 @@ func (s *Reader) Totals(ctx context.Context, inPool func(string) bool) (map[stri
 	return totals, nil
 }
 
-// NodePods returns the pods bound to a node.
+// NodePods returns the pods bound to a node, shared with the informer cache (StateNode.SharedPods): read them only.
 func (s *Reader) NodePods(ctx context.Context, sn *state.StateNode) ([]*corev1.Pod, error) {
-	pods, err := sn.Pods(ctx, s.ch.kubeClient)
+	pods, err := sn.SharedPods(ctx, s.ch.kubeClient)
 	if err != nil {
 		return nil, fmt.Errorf("listing pods on %s, %w", sn.Name(), err)
 	}

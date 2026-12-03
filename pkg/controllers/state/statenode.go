@@ -271,6 +271,15 @@ func (in *StateNode) Pods(ctx context.Context, kubeClient client.Client) ([]*cor
 	return nodeutils.GetPods(ctx, kubeClient, in.Node.Name)
 }
 
+// SharedPods is Pods without the copy (nodeutils.GetSharedPods): the pods are shared with the informer cache, so the
+// caller must not change them.
+func (in *StateNode) SharedPods(ctx context.Context, kubeClient client.Client) ([]*corev1.Pod, error) {
+	if in.Node == nil {
+		return nil, nil
+	}
+	return nodeutils.GetSharedPods(ctx, kubeClient, in.Node.Name)
+}
+
 // ValidateNodeDisruptable returns an error if the StateNode cannot be disrupted
 // This checks all associated StateNode internals, node labels, and do-not-disrupt annotations on the node.
 // ValidateNodeDisruptable takes in a recorder to emit events on the nodeclaims when the state node is not a candidate
@@ -314,8 +323,9 @@ func (in *StateNode) ValidateNodeDisruptable(clk clock.Clock) error {
 // ValidatePodDisruptable returns an error if the StateNode contains a pod that cannot be disrupted
 // This checks associated PDBs and do-not-disrupt annotations for each pod on the node.
 // ValidatePodDisruptable takes in a recorder to emit events on the nodeclaims when the state node is not a candidate
+// It returns the node's pods as SharedPods does: shared with the informer cache, so the caller must not change them.
 func (in *StateNode) ValidatePodsDisruptable(ctx context.Context, kubeClient client.Client, pdbs pdb.Limits, clk clock.Clock, recorder events.Recorder) ([]*corev1.Pod, error) {
-	pods, err := in.Pods(ctx, kubeClient)
+	pods, err := in.SharedPods(ctx, kubeClient)
 	if err != nil {
 		return nil, err
 	}

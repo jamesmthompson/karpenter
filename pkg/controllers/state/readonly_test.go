@@ -26,19 +26,27 @@ import (
 )
 
 // A node's record (StateNode) shares its Node and NodeClaim objects with every reader and with the informer cache they
-// came from, so nothing may write into them. Two ways of writing into an object don't look like writes:
+// came from, so nothing may write into them. Disruption candidates' pods, and the pods the moves' checks read, are the
+// informer cache's too (StateNode.SharedPods), and they reach the scheduler. Ways of writing into an object that this
+// test catches:
 //   - StatusConditions() without WithObservedOnly() sets every missing root and dependent condition to Unknown;
-//   - a client Create, Update or Patch writes the server's answer into the object it is given.
+//   - a client Create, Update or Patch writes the server's answer into the object it is given (a Node, a NodeClaim or
+//     a pod);
+//   - an assignment to a pod's Spec, Status or metadata.
 //
-// TestSharedObjectsReadOnly fails on either in the code that reads records: cluster state, disruption, provisioning
-// (with the scheduler), the planner and the disruption helpers. A call on an object the code owns (one it just read
-// from the API server or built) may say so with a "// owned" comment on its line.
+// TestSharedObjectsReadOnly fails on any of these in the code that reads records or shared pods: cluster state,
+// disruption, provisioning (with the scheduler), the planner, the deletion-cost ranking, and the disruption, node and
+// pod helpers. A write into an object the code owns (one it just read from the API server, built or copied) may say so
+// with a "// owned" comment on its line.
 func TestSharedObjectsReadOnly(t *testing.T) {
 	writes := []*regexp.Regexp{
 		regexp.MustCompile(`StatusConditions\(\)`),
 		regexp.MustCompile(`\.(Create|Update|Patch)\(ctx, [^,)]*\.(Node|NodeClaim)[,)]`),
+		regexp.MustCompile(`[cC]lient(\(\))?\.(Status\(\)\.)?(Create|Update|Patch)\(ctx, (p|po|pod)[,)]`),
+		regexp.MustCompile(`\b(p|po|pod)\.(Spec|Status|ObjectMeta|Labels|Annotations)[][A-Za-z0-9_."]*\s*(=|\+=)[^=]`),
 	}
-	for _, dir := range []string{".", "../disruption", "../provisioning", "../planner", "../../utils/disruption"} {
+	for _, dir := range []string{".", "../disruption", "../provisioning", "../planner", "../pod/deletioncost", "../../utils/disruption",
+		"../../utils/node", "../../utils/pod"} {
 		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 				return err
