@@ -84,10 +84,8 @@ type replayInput struct {
 	record           *placementRecord
 	destinationsOnly bool
 	// With destinationsOnly, Reader.Simulate sets destination, which returns the record of a destination by name, or
-	// nil if it is gone, marked for deletion or a source, and poolUsage, the capacity the nodes left after the sources
-	// use of a NodePool (scheduling.ReplayOnDestinations).
+	// nil if it is gone, marked for deletion or a source (scheduling.ReplayOnDestinations).
 	destination func(name string) *state.StateNode
-	poolUsage   func(nodePool string) corev1.ResourceList
 }
 
 // prepare returns the pods to simulate and the scheduler option that replays them, from the pods a simulation would
@@ -123,7 +121,7 @@ func (in *replayInput) prepare(pods, sourcePods []*corev1.Pod) ([]*corev1.Pod, s
 			destinations = append(destinations, n)
 		}
 	}
-	return pods, scheduling.ReplayOnDestinations(placements, destinations, in.poolUsage, competing), ""
+	return pods, scheduling.ReplayOnDestinations(placements, destinations, competing), ""
 }
 
 // replayFailure says why a replay's results don't keep the record, or is "": it couldn't decide, or a replayed pod no

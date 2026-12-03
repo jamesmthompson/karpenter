@@ -44,7 +44,6 @@ import (
 	pkgscheduling "sigs.k8s.io/karpenter/pkg/scheduling"
 	nodepoolutils "sigs.k8s.io/karpenter/pkg/utils/nodepool"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
-	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
 var errCandidateDeleting = fmt.Errorf("candidate is deleting")
@@ -73,15 +72,14 @@ func (s *Reader) Simulate(ctx context.Context, pdbs *pdb.Limits, schedulerOpts [
 		return scheduling.Results{}, err
 	}
 	nodes := s.ch.cluster.ListNodes()
+	shadowSimulationPoolUsage(ctx, s)
 	if r := simulationOpts.Replay; r != nil && r.destinationsOnly {
 		simulationOpts.Replay = s.onDestinations(r, candidates)
 	}
 	return simulateScheduling(ctx, s.ch.kubeClient, s.ch.provisioner, s.ch.clock, s.recorder, nodes, pending, pdbs, schedulerOpts, simulationOpts, candidates...)
 }
 
-// onDestinations is the replay with how it reads its destinations, by name, and the NodePools' usage: what cluster
-// state counts against each NodePool (Cluster.NodePoolResourcesFor, every node not marked for deletion) less the
-// sources' capacity, which is what a simulation given every node but the sources counts.
+// onDestinations is the replay with how it reads its destinations, by name.
 func (s *Reader) onDestinations(r *replayInput, candidates []*Candidate) *replayInput {
 	sources := sets.New(lo.Map(candidates, func(c *Candidate, _ int) string { return c.Name() })...)
 	in := *r
@@ -91,16 +89,6 @@ func (s *Reader) onDestinations(r *replayInput, candidates []*Candidate) *replay
 			return nil
 		}
 		return n
-	}
-	in.poolUsage = func(pool string) corev1.ResourceList {
-		usage := s.ch.cluster.NodePoolResourcesFor(pool)
-		shadowPoolUsage(s, pool, usage)
-		for _, c := range candidates {
-			if n := s.ch.cluster.Node(c.ProviderID()); n != nil && !n.MarkedForDeletion() && n.Labels()[v1.NodePoolLabelKey] == pool {
-				usage = resources.Subtract(usage, n.Capacity())
-			}
-		}
-		return usage
 	}
 	return &in
 }
@@ -170,6 +158,8 @@ func simulateScheduling(ctx context.Context, kubeClient client.Client, provision
 		opts = append(opts, scheduling.IgnorePreferences)
 	}
 	opts = append(opts, scheduling.MinValuesPolicy(options.FromContext(ctx).MinValuesPolicy))
+	// The candidates don't count against their NodePools' limits.
+	opts = append(opts, scheduling.LeavingOut(lo.Map(candidates, func(c *Candidate, _ int) string { return c.ProviderID() })...))
 	opts = append(opts, schedulerOpts...)
 	if simulationOpts.Record {
 		opts = append(opts, scheduling.RecordPlacements)

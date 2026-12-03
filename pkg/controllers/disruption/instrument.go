@@ -173,6 +173,23 @@ func shadowPoolUsage(s *Reader, pool string, usage corev1.ResourceList) {
 	}
 }
 
+// shadowSimulationPoolUsage is shadowPoolUsage for every NodePool with limits, at every simulation: what each
+// simulation's NodePool limits are computed from.
+func shadowSimulationPoolUsage(ctx context.Context, s *Reader) {
+	if !shadowOn.Load() {
+		return
+	}
+	pools, err := s.managedNodePools(ctx)
+	if err != nil {
+		return
+	}
+	for name, np := range pools {
+		if len(np.Spec.Limits) > 0 {
+			shadowPoolUsage(s, name, s.ch.cluster.NodePoolResourcesFor(name))
+		}
+	}
+}
+
 // shadowReplayKept checks a destinations check that kept its record (Checks.replay) against every
 // node: it replays the record there with the pods the replay left out placed as any simulation places them, and
 // records a mismatch if a replayed pod doesn't fit where it was recorded. A fresh simulation whose judgement differs is

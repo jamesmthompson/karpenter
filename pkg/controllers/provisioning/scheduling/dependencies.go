@@ -147,15 +147,15 @@ func ReplayPlacements(placements []Placement) Options {
 
 // ReplayOnDestinations is ReplayPlacements where the only existing nodes are the destinations: the records, looked up
 // by name, of the existing nodes the placements name. The other nodes the scheduler is given count for topology domains
-// only, and poolUsage is the capacity the nodes it is given use of each NodePool, for its limits. Competing are the pods
+// only; NodePool limits come from poolUsage, as in any simulation. Competing are the pods
 // that could take the destinations' room but aren't replayed: each counts against the room, host ports and volume
 // limits of every destination it tolerates and whose labels its required node affinity accepts, whatever the order they
 // would bind in. A competing pod that a replayed pod's topology counts, or whose required anti-affinity selects a
 // replayed pod, makes the replay undecided (Results.Undecided), since where it would go is unknown.
-func ReplayOnDestinations(placements []Placement, destinations []*state.StateNode, poolUsage func(nodePool string) corev1.ResourceList, competing []*corev1.Pod) Options {
+func ReplayOnDestinations(placements []Placement, destinations []*state.StateNode, competing []*corev1.Pod) Options {
 	return func(opts *options) {
 		ReplayPlacements(placements)(opts)
-		opts.replay.destinationsOnly, opts.replay.nodes, opts.replay.poolUsage, opts.replay.competing = true, destinations, poolUsage, competing
+		opts.replay.destinationsOnly, opts.replay.nodes, opts.replay.competing = true, destinations, competing
 	}
 }
 
@@ -163,7 +163,6 @@ type replay struct {
 	at               map[types.UID]Placement
 	destinationsOnly bool
 	nodes            []*state.StateNode
-	poolUsage        func(nodePool string) corev1.ResourceList
 	competing        []*corev1.Pod
 	// undecided says why the replay can't decide, or is "" (Results.Undecided).
 	undecided string

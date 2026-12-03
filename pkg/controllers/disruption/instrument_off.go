@@ -37,5 +37,6 @@ func timed(string) func()                                                   { re
 func shadowCheckFailed(context.Context, *Reader, *Move, Check, Step, error) {}
 func shadowBudgetRead(*Reader)                                              {}
 func shadowPoolUsage(*Reader, string, corev1.ResourceList)                  {}
+func shadowSimulationPoolUsage(context.Context, *Reader)                    {}
 func shadowReplayKept(context.Context, *Reader, *Move, *pdb.Limits, []*Candidate, sets.Set[types.UID], []*pscheduling.NodeClaim) {
 }

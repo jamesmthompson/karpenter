@@ -105,6 +105,14 @@ type options struct {
 	// record and replay: see RecordPlacements and ReplayPlacements.
 	record bool
 	replay *replay
+	// leftOut are the provider IDs of the nodes the simulation removes (LeavingOut).
+	leftOut []string
+}
+
+// LeavingOut says the simulation removes the nodes with these provider IDs, a disruption's sources: they don't count
+// against their NodePools' limits (poolUsage).
+func LeavingOut(providerIDs ...string) Options {
+	return func(opts *options) { opts.leftOut = providerIDs }
 }
 
 type Options = option.Function[options]
@@ -217,6 +225,7 @@ func NewScheduler(
 		reservationManager:        reservationManager,
 		reservedOfferingMode:      resolved.reservedOfferingMode,
 		creditReservationCapacity: resolved.creditReservationCapacity,
+		leftOut:                   resolved.leftOut,
 		preferencePolicy:          resolved.preferencePolicy,
 		minValuesPolicy:           minValuesPolicy,
 		numConcurrentReconciles:   lo.Ternary(resolved.numConcurrentReconciles > 0, resolved.numConcurrentReconciles, 1),
@@ -276,6 +285,7 @@ type Scheduler struct {
 	existingNodes        []*ExistingNode
 	nodeClaimTemplates   []*NodeClaimTemplate
 	remainingResources   map[string]corev1.ResourceList // (NodePool name) -> remaining resources for that NodePool
+	leftOut              []string                       // provider IDs of the nodes the simulation removes (LeavingOut)
 	daemonOverheadGroups map[*NodeClaimTemplate][]DaemonOverheadGroup
 	cachedPodData        map[types.UID]*PodData                  // (Pod Namespace/Name) -> pre-computed data for pods to avoid re-computation and memory usage
 	volumeReqsByPod      map[types.UID][]scheduling.Requirements // Volume topology requirement alternatives per pod
@@ -892,15 +902,14 @@ func (s *Scheduler) onDeletingNode(p *corev1.Pod) bool {
 
 func (s *Scheduler) calculateExistingNodeClaims(ctx context.Context, stateNodes []*state.StateNode, daemonSetPods []*corev1.Pod, nodePools map[string]*v1.NodePool, enforceConsolidateAfter bool) {
 	nodes := stateNodes
-	onDestinations := s.replay != nil && s.replay.destinationsOnly
-	if onDestinations {
+	if s.replay != nil && s.replay.destinationsOnly {
 		// A replay on its destinations builds existing nodes only for them (ReplayOnDestinations); every other node
 		// counts only for topology domains (NewTopology) and, through the NodePools' usage, their limits.
 		nodes = s.replay.nodes
-		for pool, limits := range s.remainingResources {
-			if len(limits) > 0 {
-				s.remainingResources[pool] = resources.Subtract(limits, s.replay.poolUsage(pool))
-			}
+	}
+	for pool, limits := range s.remainingResources {
+		if len(limits) > 0 {
+			s.remainingResources[pool] = resources.Subtract(limits, s.poolUsage(pool))
 		}
 	}
 	for _, node := range nodes {
@@ -908,9 +917,6 @@ func (s *Scheduler) calculateExistingNodeClaims(ctx context.Context, stateNodes 
 		daemons := s.getCompatibleDaemonPods(ctx, node, taints, daemonSetPods)
 		isUnderConsolidateAfter := enforceConsolidateAfter && disruption.IsUnderConsolidateAfter(nodePools[node.Labels()[v1.NodePoolLabelKey]], node.NodeClaim, s.clock)
 		s.existingNodes = append(s.existingNodes, NewExistingNode(node, s.topology, taints, resources.RequestsForPods(daemons...), s.instanceTypeForNode(node), isUnderConsolidateAfter))
-		if !onDestinations {
-			s.updateRemainingResources(node)
-		}
 	}
 	s.sortExistingNodes()
 }
@@ -945,14 +951,17 @@ func (s *Scheduler) isDaemonPodCompatibleWithNode(p *corev1.Pod, taints []corev1
 	return true
 }
 
-// updateRemainingResources updates the remaining resources for the node's nodepool
-func (s *Scheduler) updateRemainingResources(node *state.StateNode) {
-	// We don't use the status field and instead recompute the remaining resources to ensure we have a consistent view
-	// of the cluster during scheduling.  Depending on how node creation falls out, this will also work for cases where
-	// we don't create NodeClaim resources.
-	if limits := s.remainingResources[node.Labels()[v1.NodePoolLabelKey]]; len(limits) > 0 {
-		s.remainingResources[node.Labels()[v1.NodePoolLabelKey]] = resources.Subtract(s.remainingResources[node.Labels()[v1.NodePoolLabelKey]], node.Capacity())
+// poolUsage is what counts against a NodePool's limits in this simulation, the one formula for it: what cluster state
+// counts against the NodePool (Cluster.NodePoolResourcesFor, the capacity of every node not marked for deletion) less
+// the nodes the simulation leaves out (LeavingOut). Provisioner.Create checks the same usage, with nothing left out.
+func (s *Scheduler) poolUsage(pool string) corev1.ResourceList {
+	usage := s.cluster.NodePoolResourcesFor(pool)
+	for _, id := range s.leftOut {
+		if n := s.cluster.Node(id); n != nil && !n.MarkedForDeletion() && n.Labels()[v1.NodePoolLabelKey] == pool {
+			usage = resources.Subtract(usage, n.Capacity())
+		}
 	}
+	return usage
 }
 
 // sortExistingNodes sorts existing nodes with initialized nodes first
