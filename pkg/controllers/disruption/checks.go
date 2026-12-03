@@ -139,28 +139,34 @@ func (ch Checks) Sources(filter CandidateFilter) Check {
 	return c
 }
 
-// Limits: the NodePools the move launches in are not over their limits, the check Provisioner.Create makes before it
-// creates each NodeClaim; and a static NodePool has room under its node limit for every static NodeClaim the move
-// launches. The queue reserves that room just before it creates them.
+// Limits: launchesWithinLimits, with the cluster as it is now. The queue reserves a static NodePool's room just before
+// it creates the move's static NodeClaims.
 func (ch Checks) Limits() Check {
-	c := ch.check(CheckLimits, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
-		for pool, launches := range lo.GroupBy(m.Launches(), func(r *Replacement) string { return r.NodePoolName }) {
-			np, err := s.NodePool(ctx, pool)
-			if err != nil {
-				return err
-			}
-			if np == nil {
-				return fail("NodePool %s was deleted", pool)
-			}
-			usage, used := s.poolUsage(pool)
-			static := int64(len(lo.Filter(launches, func(r *Replacement, _ int) bool { return r.IsStaticNodeClaim })))
-			if err := provisioning.LimitsAllow(np, usage, used, static); err != nil {
-				return fail("NodePool %s, %w", pool, err)
-			}
-		}
-		return nil
+	return ch.check(CheckLimits, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
+		return launchesWithinLimits(ctx, s, m)
 	})
-	return c
+}
+
+// launchesWithinLimits is provisioning.LimitsAllow for each NodePool the move launches in: it is not over its limits,
+// the check Provisioner.Create makes before it creates each NodeClaim, and a static NodePool has room under its node
+// limit for every static NodeClaim the move launches. It returns a check failure, or the read's error. The limits check
+// and the generators that launch (single-node, multi-node and joint) call it.
+func launchesWithinLimits(ctx context.Context, s *Reader, m *Move) error {
+	for pool, launches := range lo.GroupBy(m.Launches(), func(r *Replacement) string { return r.NodePoolName }) {
+		np, err := s.NodePool(ctx, pool)
+		if err != nil {
+			return err
+		}
+		if np == nil {
+			return fail("NodePool %s was deleted", pool)
+		}
+		usage, used := s.poolUsage(pool)
+		static := int64(len(lo.Filter(launches, func(r *Replacement, _ int) bool { return r.IsStaticNodeClaim })))
+		if err := provisioning.LimitsAllow(np, usage, used, static); err != nil {
+			return fail("NodePool %s, %w", pool, err)
+		}
+	}
+	return nil
 }
 
 // Pending: every pending pod the move binds is still pending.

@@ -215,6 +215,9 @@ func (j *Joint) evaluate(ctx context.Context, sources []*Candidate) (*Move, erro
 	if err != nil {
 		return nil, err
 	}
+	if err := launchesWithinLimits(ctx, j.planningReader(), m); isCheckFailure(err) {
+		return nil, reject("%s", err)
+	}
 	approved, scores, lowest := BalancedVerdict(m.Savings(), m.Sources(), totals, jointScope)
 	m.Score = lowest
 	if !approved {

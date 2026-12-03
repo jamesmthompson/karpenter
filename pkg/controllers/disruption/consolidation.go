@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 
@@ -260,7 +261,20 @@ func (c *consolidation) computeConsolidation(ctx context.Context, newMove moveBu
 		results.NewNodeClaims[0].Requirements.Add(scheduling.NewRequirement(v1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, v1.CapacityTypeSpot))
 	}
 
-	return emitCandidateEvents(c.recorder, newMove(candidates, replacementsFromNodeClaims(results.NewNodeClaims...), results)), nil
+	return c.withinLimits(ctx, newMove(candidates, replacementsFromNodeClaims(results.NewNodeClaims...), results)), nil
+}
+
+// withinLimits returns a replacing move if its launches are within their NodePools' limits now (launchesWithinLimits),
+// emitting its ConsolidationCandidate events, or nil. If the limits can't be read, the move's limits check decides.
+func (c *consolidation) withinLimits(ctx context.Context, m *Move) *Move {
+	if m == nil {
+		return nil
+	}
+	if err := launchesWithinLimits(ctx, c.planningReader(), m); isCheckFailure(err) {
+		log.FromContext(ctx).V(1).WithValues(m.LogValues()...).Info("not proposing consolidation, its launch would exceed NodePool limits", "reason", err)
+		return nil
+	}
+	return emitCandidateEvents(c.recorder, m)
 }
 
 // emitCandidateEvents emits ConsolidationCandidate events for a move the method made, and returns it.
@@ -317,7 +331,7 @@ func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, newM
 	// For multi-node consolidation:
 	// We don't have any requirement to check the remaining instance type flexibility, so exit early in this case.
 	if len(candidates) > 1 {
-		return emitCandidateEvents(c.recorder, newMove(candidates, replacementsFromNodeClaims(results.NewNodeClaims...), results)), nil
+		return c.withinLimits(ctx, newMove(candidates, replacementsFromNodeClaims(results.NewNodeClaims...), results)), nil
 	}
 
 	// For single-node consolidation:
@@ -348,5 +362,5 @@ func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, newM
 		results.NewNodeClaims[0].InstanceTypeOptions = lo.Slice(results.NewNodeClaims[0].InstanceTypeOptions, 0, MinInstanceTypesForSpotToSpotConsolidation)
 	}
 
-	return emitCandidateEvents(c.recorder, newMove(candidates, replacementsFromNodeClaims(results.NewNodeClaims...), results)), nil
+	return c.withinLimits(ctx, newMove(candidates, replacementsFromNodeClaims(results.NewNodeClaims...), results)), nil
 }
