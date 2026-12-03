@@ -431,10 +431,13 @@ func (q *Queue) releaseStaticNodes(reserved map[string]int64) {
 	}
 }
 
-// createReplacementNodeClaims creates the move's NodeClaims.
-func (q *Queue) createReplacementNodeClaims(ctx context.Context, m *Move) error {
+// createReplacementNodeClaims creates the move's NodeClaims, and has exec count them against their NodePools' limits
+// until cluster state does.
+func (q *Queue) createReplacementNodeClaims(ctx context.Context, m *Move, exec *Executor) error {
 	launches := m.Launches()
-	nodeClaimNames, err := q.provisioner.CreateNodeClaims(ctx, lo.Map(launches, func(r *Replacement, _ int) *pscheduling.NodeClaim { return r.NodeClaim }), provisioning.WithReason(strings.ToLower(string(m.Reason()))))
+	ncs := lo.Map(launches, func(r *Replacement, _ int) *pscheduling.NodeClaim { return r.NodeClaim })
+	nodeClaimNames, err := q.provisioner.CreateNodeClaims(ctx, ncs, provisioning.WithReason(strings.ToLower(string(m.Reason()))))
+	exec.recordLaunched(nodeClaimNames, ncs)
 	if err != nil {
 		return err
 	}
@@ -480,8 +483,9 @@ func (q *Queue) Start(ctx context.Context, m *Move, exec *Executor) error {
 		if len(results.NewNodeClaims) == 0 {
 			return nil
 		}
-		_, err := q.provisioner.CreateNodeClaims(ctx, results.NewNodeClaims,
+		names, err := q.provisioner.CreateNodeClaims(ctx, results.NewNodeClaims,
 			provisioning.WithReason(metrics.ProvisionedReason), provisioning.RecordPodNomination)
+		exec.recordLaunched(names, results.NewNodeClaims)
 		return err
 	}
 
@@ -520,7 +524,7 @@ func (q *Queue) Start(ctx context.Context, m *Move, exec *Executor) error {
 	if err := q.reserveStaticNodes(ctx, m); err != nil {
 		return q.unmarkDisrupted(ctx, m, err)
 	}
-	if err := q.createReplacementNodeClaims(ctx, m); err != nil {
+	if err := q.createReplacementNodeClaims(ctx, m, exec); err != nil {
 		// If we failed to launch the replacement, don't disrupt.  If this is some permanent failure,
 		// we don't want to disrupt workloads with no way to provision new nodes for them.
 		// The move never enters the queue, so no success/failure will be observed later; arm

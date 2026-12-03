@@ -20,13 +20,19 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/samber/lo"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
+	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
 // Executor carries out moves (stages 3 and 4): it scores and orders a plan's moves, tries them in that order, and
@@ -61,11 +67,67 @@ type Executor struct {
 	rank     map[*Move]int
 	nextRank int
 	awaiting map[*Move]bool
+	// launched are the NodeClaims the executing moves created, by name, until cluster state counts their capacity
+	// against their NodePools' limits (launchedUsage).
+	launched map[string]launchedClaim
+}
+
+// launchedClaim is a NodeClaim a move created: its NodePool, the most it can add to the NodePool's usage (one node, and
+// the largest capacity among its instance types, as the scheduler subtracts for a new NodeClaim), and when.
+type launchedClaim struct {
+	pool  string
+	usage corev1.ResourceList
+	at    time.Time
+}
+
+// launchedTTL bounds how long a created NodeClaim counts in launchedUsage if it never launches (it was deleted first).
+const launchedTTL = 5 * time.Minute
+
+// recordLaunched keeps the NodeClaims a move just created (step 2) until cluster state counts them, so that another
+// move's limits check counts them too.
+func (e *Executor) recordLaunched(names []string, ncs []*pscheduling.NodeClaim) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for i, name := range names {
+		if name == "" {
+			continue
+		}
+		usage := resources.MaxResources(lo.Map(ncs[i].InstanceTypeOptions, func(it *cloudprovider.InstanceType, _ int) corev1.ResourceList { return it.Capacity })...)
+		usage[resources.Node] = resource.MustParse("1")
+		e.launched[name] = launchedClaim{pool: ncs[i].NodePoolName, usage: usage, at: e.checks.clock.Now()}
+	}
+}
+
+// launchedUsage is what the NodeClaims executing moves created add to pool's usage that cluster state doesn't count
+// yet (counted reports whether it does), the executor's share of the NodePool limits two moves share. Cluster state
+// counts a NodeClaim's capacity only once it has launched: it knows the NodeClaim before that, with no capacity. It is
+// nil outside the executor.
+func (e *Executor) launchedUsage(pool string, counted func(nodeClaim string) bool) corev1.ResourceList {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out corev1.ResourceList
+	for name, l := range e.launched {
+		if counted(name) || e.checks.clock.Since(l.at) > launchedTTL {
+			delete(e.launched, name)
+			continue
+		}
+		if l.pool == pool {
+			out = resources.MergeInto(out, l.usage)
+		}
+	}
+	return out
 }
 
 // NewExecutor returns an executor whose checks read the cluster with checks' clients.
 func NewExecutor(checks Checks) *Executor {
-	e := &Executor{checks: checks, inflight: map[uuid.UUID]*Move{}, claimedAt: map[string]uint64{}, rank: map[*Move]int{}, awaiting: map[*Move]bool{}}
+	e := &Executor{checks: checks, inflight: map[uuid.UUID]*Move{}, claimedAt: map[string]uint64{}, rank: map[*Move]int{}, awaiting: map[*Move]bool{},
+		launched: map[string]launchedClaim{}}
 	e.cond = sync.NewCond(&e.mu)
 	return e
 }

@@ -133,8 +133,10 @@ func shadowCheckFailed(ctx context.Context, s *Reader, m *Move, c Check, step St
 	if !shadowOn.Load() || s == nil || s.dry || errors.As(err, &refused) {
 		return
 	}
+	// The fresh reader keeps the executor: the NodeClaims other moves launched (Executor.launchedUsage) are the cluster
+	// as it is, not something the move carries. A dry reader claims nothing through it.
 	fresh := s.ch.Reader()
-	fresh.dry = true
+	fresh.dry, fresh.exec = true, s.exec
 	shadowCompared.Add(1)
 	if c.Run(ctx, fresh, m, step) == nil {
 		shadowMismatch("check %s of move %s before step %s failed (%v), a fresh check passes", c.Name, m.ID, step, err)
