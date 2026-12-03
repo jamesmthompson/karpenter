@@ -125,10 +125,14 @@ type world struct {
 
 // timeline is PERF_TIMELINE=<duration>: the disruption controller runs pass after pass, waiting what each pass
 // returns (RequeueAfter, 10s when nothing was done), with the methods' real 15s delay. The fake clock follows the
-// real clock, so compute time counts as well as the waits. A node marked for deletion is gone at once: its pods are
-// bound again, first fit by requests onto the initialized nodes not marked, and its Node and NodeClaim are deleted.
-// It records the nodes gone and their savings at each of PERF_TIMELINE_AT (20s,40s,60s,90s), and when the first
-// node was marked.
+// real clock, so the benchmark's clock (elapsed below) counts compute time as well as the waits.
+//
+// The harness records, on that clock, when it first sees each node marked for deletion (it looks every 10ms) and when
+// it has removed it. Removal stands in for the termination controller: removeWorkers workers, each taking one marked
+// node at a time, bind the node's pods again, first fit by requests onto the initialized nodes not marked, and delete
+// its Node and NodeClaim. From the recorded times it counts, at every whole second, the nodes marked and the nodes
+// gone, and the hourly price of each set, and reports those counts at each of PERF_TIMELINE_AT (20s,40s,60s,90s). So
+// every count at T is taken at T, whatever the passes are doing, and the removal's speed doesn't limit the marks.
 func timeline(enabled string) (time.Duration, []time.Duration, bool) {
 	if enabled == "" {
 		return 0, nil, false
@@ -140,6 +144,16 @@ func timeline(enabled string) (time.Duration, []time.Duration, bool) {
 	return lo.Must(time.ParseDuration(enabled)), at, true
 }
 
+// removeWorkers is how many marked nodes the harness removes at once.
+const removeWorkers = 16
+
+// timelineNode is a node the timeline saw marked: its price, and when it was marked and when it was gone (-1 if not
+// yet), on the benchmark's clock.
+type timelineNode struct {
+	price          float64
+	marked, goneAt time.Duration
+}
+
 func (w *world) runTimeline(ctx context.Context, run func(context.Context) error, until time.Duration, at []time.Duration, st *stats) error {
 	// A pass that never returns (waiting for something the harness doesn't do) ends the run a minute after its end.
 	passCtx, cancel := context.WithTimeout(ctx, until+time.Minute)
@@ -147,10 +161,10 @@ func (w *world) runTimeline(ctx context.Context, run func(context.Context) error
 	start := w.env.Clock.Now()
 	elapsed := func() time.Duration { return w.env.Clock.Since(start) }
 	done := make(chan struct{})
-	var removing sync.WaitGroup
-	defer func() { close(done); removing.Wait() }()
+	var background sync.WaitGroup
+	defer func() { close(done); background.Wait() }()
 	// The fake clock follows the real clock.
-	go func() {
+	background.Go(func() {
 		last := time.Now()
 		for {
 			select {
@@ -162,50 +176,54 @@ func (w *world) runTimeline(ctx context.Context, run func(context.Context) error
 			w.env.Clock.Step(now.Sub(last))
 			last = now
 		}
-	}()
+	})
 	var mu sync.Mutex
-	gone, saved := 0, 0.0
-	handled := map[string]bool{}
-	// Nodes marked for deletion are gone at once.
-	removing.Add(1)
-	go func() {
-		defer removing.Done()
+	seen := map[string]*timelineNode{}
+	toRemove := make(chan *state.StateNode, 1<<16)
+	// Look for newly marked nodes every 10ms and hand them to the removal workers.
+	background.Go(func() {
 		for {
 			select {
 			case <-done:
 				return
-			case <-time.After(20 * time.Millisecond):
+			case <-time.After(10 * time.Millisecond):
 			}
-			var marked []*state.StateNode
+			now := elapsed()
 			for n := range w.cluster.Nodes() {
-				if n.MarkedForDeletion() && n.Node != nil && !handled[n.Node.Name] {
-					marked = append(marked, n.DeepCopy())
+				if !n.MarkedForDeletion() || n.Node == nil {
+					continue
 				}
-			}
-			for _, n := range marked {
-				handled[n.Node.Name] = true
-				if gone == 0 {
-					st.add("timeline/first-delete", elapsed())
-				}
-				l := n.Labels()
-				price := w.cheapest([]string{l[corev1.LabelInstanceTypeStable]}, scheduling.NewLabelRequirements(map[string]string{
-					v1.CapacityTypeLabelKey: l[v1.CapacityTypeLabelKey], corev1.LabelTopologyZone: l[corev1.LabelTopologyZone]}))
-				w.removeNode(ctx, n)
 				mu.Lock()
-				gone++
-				saved += price
+				_, ok := seen[n.Node.Name]
+				if !ok {
+					l := n.Labels()
+					price := w.cheapest([]string{l[corev1.LabelInstanceTypeStable]}, scheduling.NewLabelRequirements(map[string]string{
+						v1.CapacityTypeLabelKey: l[v1.CapacityTypeLabelKey], corev1.LabelTopologyZone: l[corev1.LabelTopologyZone]}))
+					seen[n.Node.Name] = &timelineNode{price: price, marked: now, goneAt: -1}
+				}
 				mu.Unlock()
+				if !ok {
+					toRemove <- n.DeepCopy()
+				}
 			}
 		}
-	}()
-	next := 0
-	sample := func() {
-		mu.Lock()
-		defer mu.Unlock()
-		for ; next < len(at) && elapsed() >= at[next]; next++ {
-			st.count(fmt.Sprintf("timeline/gone-at-%s", at[next]), gone)
-			st.count(fmt.Sprintf("timeline/saved-milli-at-%s", at[next]), int(saved*1000))
-		}
+	})
+	r := &rebinder{room: map[string]corev1.ResourceList{}}
+	for range removeWorkers {
+		background.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				case n := <-toRemove:
+					w.removeNode(ctx, n, r)
+					now := elapsed()
+					mu.Lock()
+					seen[n.Node.Name].goneAt = now
+					mu.Unlock()
+				}
+			}
+		})
 	}
 	passes := 0
 	for elapsed() < until {
@@ -214,54 +232,104 @@ func (w *world) runTimeline(ctx context.Context, run func(context.Context) error
 			return err
 		}
 		passes++
-		sample()
 		for wait := w.env.Clock.Now().Add(w.requeueAfter); w.env.Clock.Now().Before(wait) && elapsed() < until; {
 			time.Sleep(10 * time.Millisecond)
-			sample()
 		}
 	}
-	// Let the last marks be handled.
+	// Let the last marks be seen.
 	time.Sleep(200 * time.Millisecond)
-	sample()
+	mu.Lock()
+	nodes := lo.Map(lo.Values(seen), func(n *timelineNode, _ int) timelineNode { return *n })
+	mu.Unlock()
+	if len(nodes) > 0 {
+		st.add("timeline/first-delete", lo.MinBy(nodes, func(a, b timelineNode) bool { return a.marked < b.marked }).marked)
+	}
+	// The counts at every whole second; the ones at PERF_TIMELINE_AT go in the result, the rest on stderr.
+	var series []string
+	for t := time.Second; t <= until; t += time.Second {
+		marked, gone, savedMarked, savedGone := 0, 0, 0.0, 0.0
+		for _, n := range nodes {
+			if n.marked <= t {
+				marked++
+				savedMarked += n.price
+			}
+			if n.goneAt >= 0 && n.goneAt <= t {
+				gone++
+				savedGone += n.price
+			}
+		}
+		series = append(series, fmt.Sprintf("%d:%d/%d", int(t/time.Second), marked, gone))
+		if lo.Contains(at, t) {
+			st.count(fmt.Sprintf("timeline/marked-at-%s", t), marked)
+			st.count(fmt.Sprintf("timeline/gone-at-%s", t), gone)
+			st.count(fmt.Sprintf("timeline/marked-saved-milli-at-%s", t), int(savedMarked*1000))
+			st.count(fmt.Sprintf("timeline/saved-milli-at-%s", t), int(savedGone*1000))
+		}
+	}
+	fmt.Fprintf(os.Stderr, "TIMELINE seconds:marked/gone %s\n", strings.Join(series, " "))
 	st.count("timeline/passes", passes)
 	created := lo.CountBy(lo.Keys(w.nodeClaimNames()), func(name string) bool { return !w.initialNodeClaims[name] })
 	st.count("timeline/nodeclaims-created", created)
 	return nil
 }
 
-// removeNode binds the node's pods again, first fit by requests onto initialized nodes not marked for deletion, and
-// deletes the node and its NodeClaim, finalizers and all.
-func (w *world) removeNode(ctx context.Context, n *state.StateNode) {
+// rebinder is the room the timeline's removal has left on each node it binds pods to: the node's Available when the
+// rebinder first considers it, less the requests of the pods it has bound there since. Workers choose under its lock,
+// so two removals running at once don't count the same room twice (cluster state sees a bound pod only later).
+type rebinder struct {
+	mu   sync.Mutex
+	room map[string]corev1.ResourceList
+}
+
+// place chooses a node for each of the pods, first fit by requests over the initialized nodes not marked for
+// deletion, sorted by name; "" for a pod that fits nowhere.
+func (r *rebinder) place(w *world, from string, pods []corev1.Pod) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var targets []string
+	for o := range w.cluster.Nodes() {
+		if o.Node == nil || o.Node.Name == from || o.MarkedForDeletion() || !o.Initialized() {
+			continue
+		}
+		targets = append(targets, o.Node.Name)
+		if _, ok := r.room[o.Node.Name]; !ok {
+			r.room[o.Node.Name] = o.Available()
+		}
+	}
+	sort.Strings(targets)
+	return lo.Map(pods, func(p corev1.Pod, _ int) string {
+		req := p.Spec.Containers[0].Resources.Requests
+		for _, t := range targets {
+			room := r.room[t]
+			if req.Cpu().Cmp(*room.Cpu()) <= 0 && req.Memory().Cmp(*room.Memory()) <= 0 {
+				c, m := room[corev1.ResourceCPU], room[corev1.ResourceMemory]
+				c.Sub(*req.Cpu())
+				m.Sub(*req.Memory())
+				room[corev1.ResourceCPU], room[corev1.ResourceMemory] = c, m
+				return t
+			}
+		}
+		return ""
+	})
+}
+
+// removeNode binds the node's pods again where the rebinder places them, and deletes the node and its NodeClaim,
+// finalizers and all.
+func (w *world) removeNode(ctx context.Context, n *state.StateNode, r *rebinder) {
 	pods := &corev1.PodList{}
 	if w.direct.List(ctx, pods, client.MatchingFields{"spec.nodeName": n.Node.Name}) != nil {
 		return
 	}
 	if len(pods.Items) > 0 {
-		var targets []*state.StateNode
-		for o := range w.cluster.Nodes() {
-			if o.Node != nil && o.Node.Name != n.Node.Name && !o.MarkedForDeletion() && o.Initialized() {
-				targets = append(targets, o.DeepCopy())
-			}
-		}
-		sort.Slice(targets, func(i, j int) bool { return targets[i].Node.Name < targets[j].Node.Name })
-		room := lo.Map(targets, func(t *state.StateNode, _ int) corev1.ResourceList { return t.Available() })
-		for i := range pods.Items {
+		for i, target := range r.place(w, n.Node.Name, pods.Items) {
 			p := &pods.Items[i]
-			req := p.Spec.Containers[0].Resources.Requests
-			for j := range targets {
-				if req.Cpu().Cmp(*room[j].Cpu()) <= 0 && req.Memory().Cmp(*room[j].Memory()) <= 0 {
-					c, m := room[j][corev1.ResourceCPU], room[j][corev1.ResourceMemory]
-					c.Sub(*req.Cpu())
-					m.Sub(*req.Memory())
-					room[j][corev1.ResourceCPU], room[j][corev1.ResourceMemory] = c, m
-					moved := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: p.Name + "-m", Namespace: p.Namespace, Labels: p.Labels,
-						OwnerReferences: p.OwnerReferences}, Spec: *p.Spec.DeepCopy()}
-					moved.Spec.NodeName = targets[j].Node.Name
-					if w.direct.Create(ctx, moved) == nil {
-						moved.Status.Phase = corev1.PodRunning
-						_ = w.direct.Status().Update(ctx, moved)
-					}
-					break
+			if target != "" {
+				moved := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: p.Name + "-m", Namespace: p.Namespace, Labels: p.Labels,
+					OwnerReferences: p.OwnerReferences}, Spec: *p.Spec.DeepCopy()}
+				moved.Spec.NodeName = target
+				if w.direct.Create(ctx, moved) == nil {
+					moved.Status.Phase = corev1.PodRunning
+					_ = w.direct.Status().Update(ctx, moved)
 				}
 			}
 			_ = w.direct.Delete(ctx, p, client.GracePeriodSeconds(0))
