@@ -266,7 +266,10 @@ func (s *Reader) inFlight(ctx context.Context, sn *state.StateNode, pools *nodeP
 		return nil, nil
 	}
 	np := pools.byName[sn.Labels()[v1.NodePoolLabelKey]]
-	if np == nil || np.Spec.Replicas != nil || np.Spec.Disruption.ConsolidateAfter.Duration == nil {
+	if np == nil {
+		return nil, nil
+	}
+	if ok, _ := consolidationAllowed(np); !ok {
 		return nil, nil
 	}
 	pods, err := s.NodePods(ctx, sn)

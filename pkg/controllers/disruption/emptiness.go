@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/awslabs/operatorpkg/option"
-	"github.com/awslabs/operatorpkg/status"
 	"github.com/samber/lo"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
@@ -58,12 +57,8 @@ func (e *Emptiness) recheckFilter(ctx context.Context, c *Candidate) bool {
 }
 
 func (e *Emptiness) shouldDisrupt(_ context.Context, c *Candidate, recorder events.Recorder) bool {
-	if c.OwnedByStaticNodePool() {
-		return false
-	}
-	// If consolidation is disabled, don't do anything. This emptiness should run for both WhenEmpty and WhenEmptyOrUnderutilized
-	if c.NodePool.Spec.Disruption.ConsolidateAfter.Duration == nil {
-		recorder.Publish(disruptionevents.Unconsolidatable(c.Node, c.NodeClaim, fmt.Sprintf("NodePool %q has consolidation disabled", c.NodePool.Name))...)
+	// Emptiness runs for every consolidation policy (WhenEmpty, WhenEmptyOrUnderutilized, Balanced).
+	if !consolidatable(c, recorder) {
 		return false
 	}
 	// A node hosting virtual buffer pods is not empty — the provisioner placed
@@ -73,7 +68,7 @@ func (e *Emptiness) shouldDisrupt(_ context.Context, c *Candidate, recorder even
 		recorder.Publish(disruptionevents.Unconsolidatable(c.Node, c.NodeClaim, fmt.Sprintf("Node %q has buffer pods", c.Node.Name))...)
 		return false
 	}
-	return c.IsEmpty() && c.NodeClaim.StatusConditions(status.WithObservedOnly()).Get(v1.ConditionTypeConsolidatable).IsTrue()
+	return c.IsEmpty() && pastConsolidateAfter(c)
 }
 
 // Generate returns one move per empty candidate, as many as the Empty budgets allow. Each node is checked and deleted

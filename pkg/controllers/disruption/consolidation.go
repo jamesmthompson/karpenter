@@ -87,9 +87,35 @@ func (c *consolidation) recheckFilter(ctx context.Context, cn *Candidate) bool {
 	return c.shouldDisrupt(ctx, cn, discardEvents{})
 }
 
+// consolidationAllowed is the rule shared by emptiness, consolidation and joint's in-flight NodeClaims: the NodePool
+// is dynamic and has consolidateAfter set. It returns whether consolidation is allowed and, if not, why, for the
+// Unconsolidatable event ("" for a static NodePool, which gets none).
+func consolidationAllowed(np *v1.NodePool) (bool, string) {
+	if np.Spec.Replicas != nil {
+		return false, ""
+	}
+	if np.Spec.Disruption.ConsolidateAfter.Duration == nil {
+		return false, fmt.Sprintf("NodePool %q has consolidation disabled", np.Name)
+	}
+	return true, ""
+}
+
+// consolidatable is consolidationAllowed for an existing node's candidate, publishing the reason it isn't allowed.
+func consolidatable(cn *Candidate, recorder events.Recorder) bool {
+	ok, why := consolidationAllowed(cn.NodePool)
+	if !ok && why != "" {
+		recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, why)...)
+	}
+	return ok
+}
+
+// pastConsolidateAfter reports whether the NodeClaim has been Consolidatable, past its NodePool's consolidateAfter.
+func pastConsolidateAfter(cn *Candidate) bool {
+	return cn.NodeClaim.StatusConditions(status.WithObservedOnly()).Get(v1.ConditionTypeConsolidatable).IsTrue()
+}
+
 func (c *consolidation) shouldDisrupt(_ context.Context, cn *Candidate, recorder events.Recorder) bool {
-	// Disable consolidation for static NodePool
-	if cn.OwnedByStaticNodePool() {
+	if !consolidatable(cn, recorder) {
 		return false
 	}
 	// We need the following to know what the price of the instance for price comparison. If one of these doesn't exist, we can't
@@ -109,10 +135,6 @@ func (c *consolidation) shouldDisrupt(_ context.Context, cn *Candidate, recorder
 		recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, fmt.Sprintf("Node does not have label %q", corev1.LabelTopologyZone))...)
 		return false
 	}
-	if cn.NodePool.Spec.Disruption.ConsolidateAfter.Duration == nil {
-		recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, fmt.Sprintf("NodePool %q has consolidation disabled", cn.NodePool.Name))...)
-		return false
-	}
 	// Empty nodes are handled by Emptiness (reason "Empty") for correct budget accounting.
 	if cn.IsEmpty() {
 		return false
@@ -122,7 +144,7 @@ func (c *consolidation) shouldDisrupt(_ context.Context, cn *Candidate, recorder
 		recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, fmt.Sprintf("NodePool %q has consolidation policy WhenEmpty, but node is not empty", cn.NodePool.Name))...)
 		return false
 	}
-	return cn.NodeClaim.StatusConditions(status.WithObservedOnly()).Get(v1.ConditionTypeConsolidatable).IsTrue()
+	return pastConsolidateAfter(cn)
 }
 
 // sortCandidates sorts candidates by price/disruption ratio descending.
