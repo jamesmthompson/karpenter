@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/samber/lo"
@@ -133,45 +132,6 @@ func (ch Checks) Sources(filter CandidateFilter) Check {
 		return nil
 	})
 	return c
-}
-
-// Budget: the disruption budgets for the move's reason still cover its sources in each NodePool. As in
-// Reader.Budgets, only initialized sources count against a budget; for the Unhealthy reason (repair),
-// NotReady nodes don't consume the budget either.
-//
-// The counts it reads are the ones cluster state keeps for each NodePool (state.Cluster.BudgetCount), not a recount:
-// recounting under cluster state's read lock at every read made a 5,000-node pass 70-97% slower. They are right only
-// if every change to cluster state recounts the nodes it touched; the spec "matches a recount after every kind of
-// cluster state change" in state/budgets_test.go checks that, and shadow mode recounts at every read.
-func (ch Checks) Budget() Check {
-	c := ch.check(CheckBudget, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
-		budgets, err := s.Budgets(ctx, m.Reason())
-		if err != nil {
-			return err
-		}
-		if err := BudgetAllows(budgets, m.Sources(), m.Reason()); err != nil {
-			return failed(err)
-		}
-		return nil
-	})
-	return c
-}
-
-// BudgetAllows says whether NodePools' remaining disruption budgets cover deleting sources.
-func BudgetAllows(budgets map[string]int, sources []*Candidate, reason v1.DisruptionReason) error {
-	for pool, n := range budgetNeed(sources) {
-		if budgets[pool] < n {
-			return fmt.Errorf("NodePool %s allows %d more %s disruptions, the move needs %d", pool, budgets[pool], strings.ToLower(string(reason)), n)
-		}
-	}
-	return nil
-}
-
-// budgetNeed is how many disruptions deleting sources takes from each NodePool's budget. Uninitialized sources run no
-// workload, so they neither need nor consume budget.
-func budgetNeed(sources []*Candidate) map[string]int {
-	return lo.MapValues(poolShares(lo.Filter(sources, func(c *Candidate, _ int) bool { return c.Initialized() })),
-		func(s poolShare, _ string) int { return s.nodes })
 }
 
 // Limits: the NodePools the move launches in are not over their limits, the check Provisioner.Create makes before it

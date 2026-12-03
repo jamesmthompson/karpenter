@@ -62,7 +62,7 @@ func (d *Drift) ShouldDisrupt(ctx context.Context, c *Candidate) bool {
 }
 
 // Generate returns at most one move: for the candidate that drifted first, among those whose NodePool has budget.
-func (d *Drift) Generate(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]*Move, error) {
+func (d *Drift) Generate(ctx context.Context, budgets BudgetsLeft, candidates ...*Candidate) ([]*Move, error) {
 	initDriftBackoffMetrics(ctx, d.backoff(), lo.Uniq(lo.Map(candidates, func(c *Candidate, _ int) string { return c.NodePool.Name }))...)
 
 	sort.Slice(candidates, func(i int, j int) bool {
@@ -78,10 +78,8 @@ func (d *Drift) Generate(ctx context.Context, disruptionBudgetMapping map[string
 	// Disrupting empty candidates first also helps reduce the overall churn because if a non-empty candidate is disrupted first,
 	// the pods from that node can reschedule on the empty nodes and will need to move again when those nodes get disrupted.
 	for _, candidate := range slices.Concat(emptyCandidates, nonEmptyCandidates) {
-		// If the disruption budget doesn't allow this candidate to be disrupted,
-		// continue to the next candidate. We don't need to decrement any budget
-		// counter since drift commands can only have one candidate.
-		if disruptionBudgetMapping[candidate.NodePool.Name] == 0 {
+		// A move has this one source, so the budget only needs to cover it; nothing is taken.
+		if budgets.Covers([]*Candidate{candidate}, d.Reason()) != nil {
 			continue
 		}
 		if isDriftBackedOff(ctx, d.backoff(), d.recorder, candidate.NodePool) {

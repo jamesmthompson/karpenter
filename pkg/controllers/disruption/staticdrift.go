@@ -58,7 +58,7 @@ func (d *StaticDrift) ShouldDisrupt(_ context.Context, c *Candidate) bool {
 
 // Generate returns a move for each drifted candidate the NodePool's budget allows: a replacement while the NodePool has
 // room under its node limit, otherwise (with terminate-first) a delete-only move.
-func (d *StaticDrift) Generate(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]*Move, error) {
+func (d *StaticDrift) Generate(ctx context.Context, budgets BudgetsLeft, candidates ...*Candidate) ([]*Move, error) {
 	// Group candidates by nodepool name
 	candidatesByNodePool := lo.GroupBy(candidates, func(candidate *Candidate) string {
 		return candidate.NodePool.Name
@@ -67,8 +67,9 @@ func (d *StaticDrift) Generate(ctx context.Context, disruptionBudgetMapping map[
 	var cmds []*Move
 	for npName, npCandidates := range candidatesByNodePool {
 		np := npCandidates[0].NodePool
-
-		if disruptionBudgetMapping[npName] == 0 {
+		// maxDrifts is how many of the NodePool's candidates its budget covers, one at a time.
+		maxDrifts := int64(len(budgets.TakeEach(npCandidates, d.Reason())))
+		if maxDrifts == 0 {
 			continue
 		}
 		if isDriftBackedOff(ctx, d.backoff(), d.recorder, np) {
@@ -84,11 +85,6 @@ func (d *StaticDrift) Generate(ctx context.Context, disruptionBudgetMapping map[
 		if int64(runningNodes+nodesPendingDisruptionCount) > lo.FromPtr(np.Spec.Replicas) {
 			continue
 		}
-
-		maxDrifts := lo.Min([]int64{
-			int64(disruptionBudgetMapping[np.Name]),
-			int64(len(npCandidates)),
-		})
 
 		// Full reservations are checked before reserving limits.nodes so the delete-only path never takes a slot. Checked
 		// only with terminate-first enabled, since without it there's nothing to do but replace first.

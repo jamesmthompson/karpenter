@@ -63,7 +63,7 @@ type phases struct {
 	start, lastEnd time.Time
 }
 
-func (t *timedMethod) Generate(ctx context.Context, budgets map[string]int, candidates ...*disruption.Candidate) ([]*disruption.Move, error) {
+func (t *timedMethod) Generate(ctx context.Context, budgets disruption.BudgetsLeft, candidates ...*disruption.Candidate) ([]*disruption.Move, error) {
 	name := strings.TrimPrefix(fmt.Sprintf("%T", t.Method), "*disruption.")
 	start := time.Now()
 	t.st.add("before/"+name, start.Sub(t.phases.lastEnd))

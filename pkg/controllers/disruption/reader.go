@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"sort"
-	"strings"
 
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
@@ -31,10 +30,8 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
-	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
-	"sigs.k8s.io/karpenter/pkg/metrics"
 	nodepoolutils "sigs.k8s.io/karpenter/pkg/utils/nodepool"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
 	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
@@ -221,74 +218,6 @@ func (s *Reader) source(ctx context.Context, src *Candidate, class string, in ca
 		return nil, failed(err)
 	}
 	return cand, nil
-}
-
-// Budgets returns the disruption budgets left for reason in each NodePool: the most its budgets allow now, less the
-// nodes already being disrupted. This is the one way planning and checks read budgets.
-//
-// The node counts are the ones cluster state keeps for each NodePool (state.Cluster.BudgetCount), not a recount:
-// recounting under cluster state's read lock at every read made a 5,000-node pass 70-97% slower. They are right only
-// if every change to cluster state recounts the nodes it touched; the spec "matches a recount after every kind of
-// cluster state change" in state/budgets_test.go checks that, and shadow mode recounts at every read.
-func (s *Reader) Budgets(ctx context.Context, reason v1.DisruptionReason) (map[string]int, error) {
-	budgets, err := s.budgets(ctx, reason)
-	if err != nil {
-		return nil, err
-	}
-	return lo.MapValues(budgets, func(b poolBudget, _ string) int { return b.left() }), nil
-}
-
-// PlanningBudgets is Budgets for planning: it also publishes each NodePool's budget as metrics, and a
-// NodePoolBlockedForDisruptionReason event for a NodePool with nodes whose budget allows no disruption, as today's
-// planning does.
-func (s *Reader) PlanningBudgets(ctx context.Context, reason v1.DisruptionReason) (map[string]int, error) {
-	budgets, err := s.budgets(ctx, reason)
-	if err != nil {
-		return nil, err
-	}
-	for name, b := range budgets {
-		labels := map[string]string{metrics.NodePoolLabel: name, metrics.ReasonLabel: strings.ToLower(string(reason))}
-		NodePoolAllowedDisruptions.Set(float64(b.allowed), labels)
-		NodePoolNodesConsumingBudgets.Set(float64(b.busy), labels)
-		if b.nodes != 0 && b.allowed == 0 {
-			s.recorder.Publish(disruptionevents.NodePoolBlockedForDisruptionReason(b.nodePool, reason))
-		}
-	}
-	return lo.MapValues(budgets, func(b poolBudget, _ string) int { return b.left() }), nil
-}
-
-// poolBudget is one NodePool's disruption budget for a reason: how many disruptions it allows, of how many nodes, and
-// how many of its nodes are being disrupted.
-type poolBudget struct {
-	nodePool             *v1.NodePool
-	allowed, nodes, busy int
-}
-
-func (b poolBudget) left() int { return max(b.allowed-b.busy, 0) }
-
-func (s *Reader) budgets(ctx context.Context, reason v1.DisruptionReason) (map[string]poolBudget, error) {
-	pools, err := s.managedNodePools(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return s.budgetsOf(pools, reason), nil
-}
-
-// budgetsOf is budgets for NodePools already listed. It reads only cluster state's counts and the clock, so the
-// executor can read it under its lock (Executor.admit).
-func (s *Reader) budgetsOf(pools map[string]*v1.NodePool, reason v1.DisruptionReason) map[string]poolBudget {
-	shadowBudgetRead(s)
-	out := make(map[string]poolBudget, len(pools))
-	for name, np := range pools {
-		out[name] = newPoolBudget(np, s.ch.clock, s.ch.cluster.BudgetCount(name), reason)
-	}
-	return out
-}
-
-// newPoolBudget is a NodePool's budget for reason, with its nodes counted as count.
-func newPoolBudget(np *v1.NodePool, clk clock.Clock, count state.BudgetCount, reason v1.DisruptionReason) poolBudget {
-	return poolBudget{nodePool: np, allowed: np.MustGetAllowedDisruptions(clk, count.Nodes, reason), nodes: count.Nodes,
-		busy: count.DisruptingFor(reason)}
 }
 
 // Totals returns the total cost and disruption cost of each NodePool that inPool accepts (every NodePool if inPool is

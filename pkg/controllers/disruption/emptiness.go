@@ -78,34 +78,19 @@ func (e *Emptiness) shouldDisrupt(_ context.Context, c *Candidate, recorder even
 
 // Generate returns one move per empty candidate, as many as the Empty budgets allow. Each node is checked and deleted
 // on its own, so one that changes during the wait drops out alone.
-func (e *Emptiness) Generate(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]*Move, error) {
+func (e *Emptiness) Generate(ctx context.Context, budgets BudgetsLeft, candidates ...*Candidate) ([]*Move, error) {
 	if e.IsConsolidated() {
 		return nil, nil
 	}
+	// ShouldDisrupt passed only empty candidates.
 	candidates = e.sortCandidates(ctx, candidates)
-
-	empty := make([]*Candidate, 0, len(candidates))
-	constrainedByBudgets := false
-	for _, candidate := range candidates {
-		if !candidate.IsEmpty() {
-			continue
-		}
-		if disruptionBudgetMapping[candidate.NodePool.Name] == 0 {
-			// set constrainedByBudgets to true if any node was a candidate but was constrained by a budget
-			constrainedByBudgets = true
-			continue
-		}
-		// If there's disruptions allowed for the candidate's nodepool,
-		// add it to the list of candidates, and decrement the budget.
-		empty = append(empty, candidate)
-		disruptionBudgetMapping[candidate.NodePool.Name]--
-	}
+	empty := budgets.TakeEach(candidates, e.Reason())
 	// none empty, so do nothing
 	if len(empty) == 0 {
 		// if there are no candidates, but a nodepool had a fully blocking budget,
 		// don't mark the cluster as consolidated, as it's possible this nodepool
 		// should be consolidated the next time we try to disrupt.
-		if !constrainedByBudgets {
+		if len(candidates) == 0 {
 			e.markConsolidated()
 		}
 		return nil, nil

@@ -51,7 +51,7 @@ func (s *SingleNodeConsolidation) newMove(sources []*Candidate, launches []*Repl
 }
 
 // Generate returns at most one move: the first candidate, in order, that can be deleted or replaced with a cheaper node.
-func (s *SingleNodeConsolidation) Generate(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]*Move, error) {
+func (s *SingleNodeConsolidation) Generate(ctx context.Context, budgets BudgetsLeft, candidates ...*Candidate) ([]*Move, error) {
 	if s.IsConsolidated() {
 		return nil, nil
 	}
@@ -85,10 +85,8 @@ func (s *SingleNodeConsolidation) Generate(ctx context.Context, disruptionBudget
 		// Track that we've seen this nodepool
 		unseenNodePools.Delete(candidate.NodePool.Name)
 
-		// If the disruption budget doesn't allow this candidate to be disrupted,
-		// continue to the next candidate. We don't need to decrement any budget
-		// counter since single node consolidation commands can only have one candidate.
-		if disruptionBudgetMapping[candidate.NodePool.Name] == 0 {
+		// A move has this one source, so the budget only needs to cover it; nothing is taken.
+		if budgets.Covers([]*Candidate{candidate}, s.Reason()) != nil {
 			constrainedByBudgets = true
 			continue
 		}

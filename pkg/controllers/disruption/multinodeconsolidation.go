@@ -72,7 +72,7 @@ const maxMultiNodeSources = 100
 
 // Generate returns at most one move: the largest prefix of the candidates, in order, that can be deleted or replaced
 // together.
-func (m *MultiNodeConsolidation) Generate(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]*Move, error) {
+func (m *MultiNodeConsolidation) Generate(ctx context.Context, budgets BudgetsLeft, candidates ...*Candidate) ([]*Move, error) {
 	if m.IsConsolidated() {
 		return nil, nil
 	}
@@ -85,19 +85,8 @@ func (m *MultiNodeConsolidation) Generate(ctx context.Context, disruptionBudgetM
 	// the optimal consolidation command, this pre-filters out nodes that
 	// would have violated the budget anyway, preserving the ordering
 	// and only considering a number of nodes that can be disrupted.
-	disruptableCandidates := make([]*Candidate, 0, len(candidates))
-	constrainedByBudgets := false
-	for _, candidate := range candidates {
-		// If there's disruptions allowed for the candidate's nodepool,
-		// add it to the list of candidates, and decrement the budget.
-		if disruptionBudgetMapping[candidate.NodePool.Name] == 0 {
-			constrainedByBudgets = true
-			continue
-		}
-		// set constrainedByBudgets to true if any node was a candidate but was constrained by a budget
-		disruptableCandidates = append(disruptableCandidates, candidate)
-		disruptionBudgetMapping[candidate.NodePool.Name]--
-	}
+	disruptableCandidates := budgets.TakeEach(candidates, m.Reason())
+	constrainedByBudgets := len(disruptableCandidates) < len(candidates)
 
 	// Only consider a maximum batch of maxMultiNodeSources NodeClaims to save on computation.
 	// This could be further configurable in the future.

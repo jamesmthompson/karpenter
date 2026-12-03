@@ -141,8 +141,8 @@ func (r *Repair) shouldDisrupt(ctx context.Context, c *Candidate, recorder event
 // replacement; empty candidates may produce a delete-only move. Only one move per pass, mirroring drift.
 //
 // It logs the resolved repair decision for each candidate it acts on, which records why that policy and drain bound won.
-func (r *Repair) Generate(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]*Move, error) {
-	cmds, err := r.generate(ctx, disruptionBudgetMapping, candidates...)
+func (r *Repair) Generate(ctx context.Context, budgets BudgetsLeft, candidates ...*Candidate) ([]*Move, error) {
+	cmds, err := r.generate(ctx, budgets, candidates...)
 	for _, cmd := range cmds {
 		for _, c := range cmd.Sources() {
 			log.FromContext(ctx).WithValues(append([]any{"Node", klog.KObj(c.Node)}, c.RepairPolicyResult.LogValues()...)...).Info("selected repair policy")
@@ -151,7 +151,7 @@ func (r *Repair) Generate(ctx context.Context, disruptionBudgetMapping map[strin
 	return cmds, err
 }
 
-func (r *Repair) generate(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]*Move, error) {
+func (r *Repair) generate(ctx context.Context, budgets BudgetsLeft, candidates ...*Candidate) ([]*Move, error) {
 	// We use a fixed value for now so all candidates get the same value
 	// This is important for repair since it scores candidates based on their current age (calculated as now - eligibleAt).
 	// We don't want the order in which candidates are evaluated to affect their age.
@@ -177,9 +177,8 @@ func (r *Repair) generate(ctx context.Context, disruptionBudgetMapping map[strin
 				fmt.Sprintf("more than %s of nodes in nodepool %q are unhealthy", repairUnhealthyThreshold, candidate.NodePool.Name))...)
 			continue
 		}
-		// Budgets only count initialized nodes, since an uninitialized node runs no workload to protect, so repairing one
-		// neither needs nor consumes budget.
-		if candidate.Initialized() && disruptionBudgetMapping[candidate.NodePool.Name] == 0 {
+		// A move has this one source, so the budget only needs to cover it; nothing is taken.
+		if budgets.Covers([]*Candidate{candidate}, r.Reason()) != nil {
 			continue
 		}
 		// Repair admits nodes with blocking (PDB / do-not-disrupt) pods only on the promise of this drain bound, so it

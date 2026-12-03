@@ -142,7 +142,7 @@ func (e *Executor) reader() *Reader {
 }
 
 // withLock runs f under the executor's lock, which other moves' goroutines hold while they read an executing move's
-// footprint (claim, budgetHeld, overlapsInflight). With no executor it runs f.
+// footprint (claim, budgetHolders, overlapsInflight). With no executor it runs f.
 func (e *Executor) withLock(f func()) {
 	if e == nil {
 		f()
@@ -388,11 +388,11 @@ func (e *Executor) stopAwaiting(m *Move) {
 // If a NodePool's budget is used up and no executing or higher-ranked awaiting move holds any of it, m runs anyway,
 // and its budget check stops it.
 func (e *Executor) admit(ctx context.Context, m *Move) error {
-	need := budgetNeed(m.Sources())
+	needsBudget := len(budgetNeed(m.Sources())) > 0
 	r := e.reader()
 	for {
 		var pools map[string]*v1.NodePool
-		if len(need) > 0 {
+		if needsBudget {
 			p, err := r.managedNodePools(ctx)
 			if err != nil {
 				return err
@@ -400,11 +400,9 @@ func (e *Executor) admit(ctx context.Context, m *Move) error {
 			pools = p
 		}
 		e.mu.Lock()
-		budgets := r.budgetsOf(pools, m.Reason())
-		held := e.budgetHeld(m)
-		blocked := e.overlapsInflight(m) || lo.SomeBy(lo.Entries(need), func(n lo.Entry[string, int]) bool {
-			return held[n.Key] > 0 && budgets[n.Key].left()-held[n.Key] < n.Value
-		})
+		budgets := leftOf(r.budgetsOf(pools, m.Reason()))
+		held := budgets.Charge(lo.Map(e.budgetHolders(m), func(o *Move, _ int) []*Candidate { return o.Sources() })...)
+		blocked := e.overlapsInflight(m) || budgets.coversIn(m.Sources(), m.Reason(), held) != nil
 		if !blocked {
 			e.inflight[m.ID] = m
 			if e.awaiting[m] {
@@ -419,24 +417,16 @@ func (e *Executor) admit(ctx context.Context, m *Move) error {
 	}
 }
 
-// budgetHeld is how many disruptions the executing moves, and the moves ahead of m that still await admission, take
-// from each NodePool's budget.
-func (e *Executor) budgetHeld(m *Move) map[string]int {
-	held := map[string]int{}
-	add := func(other *Move) {
-		for pool, n := range budgetNeed(other.Sources()) {
-			held[pool] += n
-		}
-	}
-	for _, other := range e.inflight {
-		add(other)
-	}
+// budgetHolders are the moves that hold budget ahead of m: the executing moves, and the moves ahead of m that still
+// await admission.
+func (e *Executor) budgetHolders(m *Move) []*Move {
+	holders := lo.Values(e.inflight)
 	for other := range e.awaiting {
 		if e.ahead(other, m) {
-			add(other)
+			holders = append(holders, other)
 		}
 	}
-	return held
+	return holders
 }
 
 // ahead reports whether a gets budget before b: it has the higher priority vector (order.go), or the same vector and

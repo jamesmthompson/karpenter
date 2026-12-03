@@ -46,7 +46,7 @@ type observedMethod struct {
 	moves  []*disruption.Move
 }
 
-func (o *observedMethod) Generate(ctx context.Context, budgets map[string]int, candidates ...*disruption.Candidate) ([]*disruption.Move, error) {
+func (o *observedMethod) Generate(ctx context.Context, budgets disruption.BudgetsLeft, candidates ...*disruption.Candidate) ([]*disruption.Move, error) {
 	if o.before != nil {
 		o.before()
 	}

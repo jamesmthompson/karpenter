@@ -102,7 +102,7 @@ func moveDelay(opts ...option.Function[MethodOptions]) time.Duration {
 type Method interface {
 	Generator
 	ShouldDisrupt(context.Context, *Candidate) bool
-	Generate(context.Context, map[string]int, ...*Candidate) ([]*Move, error)
+	Generate(context.Context, BudgetsLeft, ...*Candidate) ([]*Move, error)
 }
 
 type CandidateFilter func(context.Context, *Candidate) bool

@@ -21,7 +21,6 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
-	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -441,7 +440,7 @@ func (c *Controller) generateFrom(ctx context.Context, disruption Method, before
 		return nil, fmt.Errorf("building disruption budgets, %w", err)
 	}
 	if budgeted(disruption) {
-		budgets = budgetsLeft(budgets, before)
+		budgets.Charge(before.sources...)
 		if lo.EveryBy(lo.Values(budgets), func(n int) bool { return n == 0 }) {
 			countf("generation-skipped/%s", disruption.ConsolidationType())
 			log.FromContext(ctx).V(1).Info("not generating, the moves generated before leave no NodePool budget",
@@ -487,36 +486,23 @@ func (l *candidateListing) candidates(ctx context.Context) ([]*Candidate, error)
 	return l.all, l.err
 }
 
-// planned is what moves generated earlier in the pass take: the disruptions they need from each NodePool's budget
-// (budgetNeed) and the nodes they remove. Moves of every reason count, as a node being disrupted counts against every
-// reason's budget.
+// planned is what moves generated earlier in the pass take: their sources, whose needs BudgetsLeft.Charge subtracts
+// from each NodePool's budget, and the nodes they remove. Moves of every reason count, as a node being disrupted counts
+// against every reason's budget. It is read when plannedBy is called: executing a move rewrites it.
 type planned struct {
-	need  map[string]int
-	nodes sets.Set[string]
+	sources [][]*Candidate
+	nodes   sets.Set[string]
 }
 
 func plannedBy(moves []*Move) planned {
-	out := planned{need: map[string]int{}, nodes: sets.New[string]()}
+	out := planned{nodes: sets.New[string]()}
 	for _, m := range moves {
-		for pool, n := range budgetNeed(m.Sources()) {
-			out.need[pool] += n
-		}
+		out.sources = append(out.sources, m.Sources())
 		for _, src := range m.Sources() {
 			out.nodes.Insert(NodeKey(src.StateNode))
 		}
 	}
 	return out
-}
-
-// budgetsLeft is each NodePool's budget less what the moves before need there, at least 0.
-func budgetsLeft(budgets map[string]int, before planned) map[string]int {
-	left := maps.Clone(budgets)
-	for pool, n := range before.need {
-		if _, ok := left[pool]; ok {
-			left[pool] = max(left[pool]-n, 0)
-		}
-	}
-	return left
 }
 
 // checks returns the clients the controller plans with.

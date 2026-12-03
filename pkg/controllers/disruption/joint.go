@@ -88,7 +88,7 @@ func (j *Joint) newMove(sources []*Candidate, launches []*Replacement, results p
 // Generate tries, for each in-flight NodeClaim, the candidates one at a time and then the first 2, 4, 8, ... together,
 // up to maxSources nodes, as long as the budget covers them and the pass's generation budget lasts. The moves it returns overlap;
 // the executor starts the best and defers the rest.
-func (j *Joint) Generate(ctx context.Context, budgets map[string]int, candidates ...*Candidate) ([]*Move, error) {
+func (j *Joint) Generate(ctx context.Context, budgets BudgetsLeft, candidates ...*Candidate) ([]*Move, error) {
 	inFlight, err := j.Reader().InFlight(ctx)
 	if err != nil {
 		return nil, err
@@ -111,7 +111,7 @@ func (j *Joint) Generate(ctx context.Context, budgets map[string]int, candidates
 	var out []*Move
 	for _, n := range inFlight {
 		for _, set := range sourceSets(candidates, j.maxSources-1) {
-			if err := BudgetAllows(budgets, set, j.Reason()); err != nil {
+			if err := budgets.Covers(set, j.Reason()); err != nil {
 				continue
 			}
 			if outOfTime(ctx) {
