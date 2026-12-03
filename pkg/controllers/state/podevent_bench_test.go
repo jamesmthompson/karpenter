@@ -99,14 +99,17 @@ func BenchmarkPodEvent(b *testing.B) {
 	} {
 		b.Run(update.name, func(b *testing.B) {
 			cluster, pods := benchCluster(b, 1000)
-			updates := make([]*corev1.Pod, 0, 1000)
+			// Two versions of one pod on each node, applied in turn, so every update differs from the one before.
+			var updates [2][]*corev1.Pod
 			for i := range 1000 {
-				updates = append(updates, update.fn(pods[i][i%podsPerNode], i))
+				for v := range 2 {
+					updates[v] = append(updates[v], update.fn(pods[i][i%podsPerNode], v))
+				}
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := range b.N {
-				if err := cluster.UpdatePod(ctx, updates[i%len(updates)]); err != nil {
+				if err := cluster.UpdatePod(ctx, updates[(i/1000)%2][i%1000]); err != nil {
 					b.Fatal(err)
 				}
 			}
