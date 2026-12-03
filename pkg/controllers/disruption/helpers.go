@@ -152,6 +152,11 @@ func simulateScheduling(ctx context.Context, kubeClient client.Client, provision
 			})
 		})
 	}
+	// Candidates' pods are shared with the informer cache; the scheduler changes pods only to add default spread
+	// constraints, so they are copied only then.
+	if scheduling.InjectsDefaultConstraints(ctx) {
+		candidatePods = lo.Map(candidatePods, func(p *corev1.Pod, _ int) *corev1.Pod { return p.DeepCopy() })
+	}
 	pods = append(pods, candidatePods...)
 
 	deletingNodePods, err := deletingNodes.CurrentlyReschedulablePods(ctx, kubeClient, clk, recorder)

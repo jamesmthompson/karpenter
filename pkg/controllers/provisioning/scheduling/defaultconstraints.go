@@ -104,15 +104,22 @@ func NewDefaultTopologySpreadInjector(kubeClient client.Client) *DefaultTopology
 // upstream's `if selector.Empty() { return nil, nil }`. When no defaults are configured this is a no-op, preserving
 // today's behavior.
 //
-// The injected constraints go on copies, which replace the pods in the slice, and are never written back to the API
-// server. The pods passed in may be shared with the informer cache (disruption candidates' pods are), so Inject does
-// not change them; the slice itself is the caller's to give.
-func (d *DefaultTopologySpreadInjector) Inject(ctx context.Context, pods []*corev1.Pod) {
+// The injected constraints exist only on these scheduling-time copies and are never written back to the API server.
+// NOTE: Inject changes the pods in place, and Solve reads the same pods, so the pods must be the caller's own.
+// Disruption candidates' pods are shared with the informer cache: the disruption simulation copies them when
+// InjectsDefaultConstraints says Inject may change them.
+// InjectsDefaultConstraints reports whether Inject may change pods: cluster-level default constraints are configured.
+func InjectsDefaultConstraints(ctx context.Context) bool {
 	cfg := karpopts.FromContext(ctx).SchedulerConfig
-	if cfg == nil || cfg.PodTopologySpread == nil || len(cfg.PodTopologySpread.DefaultConstraints) == 0 {
+	return cfg != nil && cfg.PodTopologySpread != nil && len(cfg.PodTopologySpread.DefaultConstraints) != 0
+}
+
+func (d *DefaultTopologySpreadInjector) Inject(ctx context.Context, pods []*corev1.Pod) {
+	if !InjectsDefaultConstraints(ctx) {
 		return
 	}
-	for i, p := range pods {
+	cfg := karpopts.FromContext(ctx).SchedulerConfig
+	for _, p := range pods {
 		if len(p.Spec.TopologySpreadConstraints) != 0 {
 			continue
 		}
@@ -127,11 +134,7 @@ func (d *DefaultTopologySpreadInjector) Inject(ctx context.Context, pods []*core
 			defaults[i] = *tsc.DeepCopy()
 			defaults[i].LabelSelector = selector.DeepCopy()
 		}
-		// The pod may be shared with the informer cache (a disruption candidate's), so the constraints go on a copy
-		// that takes its place in pods.
-		p = p.DeepCopy()
-		p.Spec.TopologySpreadConstraints = defaults // owned: the copy above
-		pods[i] = p
+		p.Spec.TopologySpreadConstraints = defaults // owned: the caller's (see the note above)
 	}
 }
 
