@@ -19,13 +19,16 @@ package scheduling
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 
+	"github.com/awslabs/operatorpkg/option"
 	"github.com/samber/lo"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 )
 
@@ -130,12 +133,41 @@ func (p *Preferences) removePreferredPodAntiAffinityTerm(pod *v1.Pod) *string {
 	return nil
 }
 
+// preferNoScheduleToleration tolerates every PreferNoSchedule taint: Relax's last relaxation adds it.
+var preferNoScheduleToleration = v1.Toleration{Operator: v1.TolerationOpExists, Effect: v1.TaintEffectPreferNoSchedule}
+
+// CouldLand reports whether pod could be placed on a node with these taints and requirements after every relaxation
+// Relax would try: one of its OR'd required node-affinity terms (each with its node selector; the node selector alone
+// if it has none) is compatible, and it tolerates the taints, PreferNoSchedule ones aside when the scheduler tolerates
+// them. It is next to Relax so that a relaxation that changes where a pod may go changes both.
+func (p *Preferences) CouldLand(taints []v1.Taint, requirements scheduling.Requirements, pod *v1.Pod, opts ...option.Function[scheduling.CompatibilityOptions]) bool {
+	tolerations := pod.Spec.Tolerations
+	if p.ToleratePreferNoSchedule {
+		tolerations = append(slices.Clone(tolerations), preferNoScheduleToleration)
+	}
+	if scheduling.Taints(taints).Tolerates(tolerations) != nil {
+		return false
+	}
+	return lo.SomeBy(requiredNodeAffinityAlternatives(pod), func(r scheduling.Requirements) bool { return requirements.Compatible(r, opts...) == nil })
+}
+
+// requiredNodeAffinityAlternatives are the requirements a pod may end up with as removeRequiredNodeAffinityTerm drops
+// its required node-affinity terms one at a time: each term with the node selector.
+func requiredNodeAffinityAlternatives(pod *v1.Pod) []scheduling.Requirements {
+	if pod.Spec.Affinity == nil || pod.Spec.Affinity.NodeAffinity == nil || pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil ||
+		len(pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms) == 0 {
+		return []scheduling.Requirements{scheduling.NewStrictPodRequirements(pod)}
+	}
+	return lo.Map(pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms, func(term v1.NodeSelectorTerm, _ int) scheduling.Requirements {
+		r := scheduling.NewLabelRequirements(pod.Spec.NodeSelector)
+		r.Add(scheduling.NewNodeSelectorRequirements(term.MatchExpressions...).Values()...)
+		return r
+	})
+}
+
 func (p *Preferences) toleratePreferNoScheduleTaints(pod *v1.Pod) *string {
 	// Tolerate all Taints with PreferNoSchedule effect
-	toleration := v1.Toleration{
-		Operator: v1.TolerationOpExists,
-		Effect:   v1.TaintEffectPreferNoSchedule,
-	}
+	toleration := preferNoScheduleToleration
 	for _, t := range pod.Spec.Tolerations {
 		if t.MatchToleration(&toleration) {
 			return nil

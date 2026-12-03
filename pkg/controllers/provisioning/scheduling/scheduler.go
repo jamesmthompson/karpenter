@@ -245,7 +245,7 @@ func NewScheduler(
 		s.replayNodes = lo.SliceToMap(s.existingNodes, func(n *ExistingNode) (string, *ExistingNode) { return n.Name(), n })
 		if s.replay.destinationsOnly {
 			for _, n := range s.existingNodes {
-				if why := n.reserveFor(ctx, s.kubeClient, s.replay.competing); why != "" && s.replay.undecided == "" {
+				if why := n.reserveFor(ctx, s.kubeClient, s.preferences, s.replay.competing); why != "" && s.replay.undecided == "" {
 					s.replay.undecided = why
 				}
 			}
@@ -509,7 +509,7 @@ func (s *Scheduler) Solve(ctx context.Context, pods []*corev1.Pod) (Results, err
 	if s.replay != nil && s.replay.destinationsOnly {
 		why := s.replay.undecided
 		if why == "" {
-			why = s.topology.affectedBy(s.replay.competing, pods)
+			why = s.topology.affectedBy(ctx, s.replay.competing, pods)
 		}
 		if why == "" {
 			why = s.claimCompetition()

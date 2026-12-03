@@ -333,14 +333,11 @@ func (t *Topology) updateInverseAntiAffinity(ctx context.Context, pod *corev1.Po
 	// required to enforce them so it just adds complexity for very little
 	// value.  The problem with them comes from the relaxation process, the pod
 	// we are relaxing is not the pod with the anti-affinity term.
-	for _, term := range pod.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
-		namespaces, err := t.buildNamespaceList(ctx, pod.Namespace, term.Namespaces, term.NamespaceSelector)
-		if err != nil {
-			return err
-		}
-
-		tg := NewTopologyGroup(TopologyTypePodAntiAffinity, term.TopologyKey, pod, namespaces, term.LabelSelector, math.MaxInt32, nil, nil, nil, t.domainGroups[term.TopologyKey])
-
+	groups, err := t.antiAffinityGroups(ctx, pod)
+	if err != nil {
+		return err
+	}
+	for _, tg := range groups {
 		hash := tg.Hash()
 		if existing, ok := t.inverseTopologyGroups[hash]; !ok {
 			t.inverseTopologyGroups[hash] = tg
@@ -353,6 +350,20 @@ func (t *Topology) updateInverseAntiAffinity(ctx context.Context, pod *corev1.Po
 		tg.AddOwner(pod.UID)
 	}
 	return nil
+}
+
+// antiAffinityGroups are the topology groups of a pod's required anti-affinity terms, one per term, the pod as their
+// owner. updateInverseAntiAffinity tracks them; a replay asks whether they select a replayed pod.
+func (t *Topology) antiAffinityGroups(ctx context.Context, pod *corev1.Pod) ([]*TopologyGroup, error) {
+	var groups []*TopologyGroup
+	for _, term := range pod.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
+		namespaces, err := t.buildNamespaceList(ctx, pod.Namespace, term.Namespaces, term.NamespaceSelector)
+		if err != nil {
+			return nil, err
+		}
+		groups = append(groups, NewTopologyGroup(TopologyTypePodAntiAffinity, term.TopologyKey, pod, namespaces, term.LabelSelector, math.MaxInt32, nil, nil, nil, t.domainGroups[term.TopologyKey]))
+	}
+	return groups, nil
 }
 
 // countDomains initializes the topology group by registereding any well known domains and performing pod counts

@@ -218,6 +218,47 @@ var _ = Describe("Replaying the destinations check's record", func() {
 		_ = move.Check(ctx, nil, disruption.StepLaunch)
 		expectCounter("destinations/fallback/new source pod", 1)
 	})
+	// Two pending pods of 1 cpu that could land on every destination leave none the room for the move's pods. The replay
+	// charges a pending pod to each destination it could land on after the scheduler's relaxation.
+	It("simulates when pending pods could land on the destinations through their second required node-affinity term", func() {
+		for range 2 {
+			p := test.UnschedulablePod(test.PodOptions{ResourceRequirements: cpu("1")})
+			p.Spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+				NodeSelectorTerms: []corev1.NodeSelectorTerm{
+					{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"nowhere"}}}},
+					{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{nodes[1].Labels[corev1.LabelTopologyZone]}}}},
+				}}}}
+			ExpectApplied(ctx, env.Client, p)
+			ExpectPodsStateUpdated(p)
+		}
+		_ = move.Check(ctx, nil, disruption.StepLaunch)
+		expectSimulated()
+	})
+	It("simulates when pending pods could land on the destinations by tolerating their PreferNoSchedule taint", func() {
+		prefer := corev1.Taint{Key: "example.com/prefer", Value: "x", Effect: corev1.TaintEffectPreferNoSchedule}
+		// A NodePool with a PreferNoSchedule taint makes the scheduler tolerate them in its last relaxation.
+		nodePool.Spec.Template.Spec.Taints = []corev1.Taint{prefer}
+		ExpectApplied(ctx, env.Client, nodePool)
+		for _, n := range destinations() {
+			update(n, func(n *corev1.Node) { n.Spec.Taints = append(n.Spec.Taints, prefer) })
+		}
+		// The move's pods tolerate the taint, so only the pending pods' relaxation matters.
+		for _, p := range sourcePods {
+			ExpectDeleted(ctx, env.Client, p)
+			ExpectPodsStateUpdated(p)
+		}
+		for range 2 {
+			bind(nodes[0], test.PodOptions{ResourceRequirements: cpu("500m"), Tolerations: []corev1.Toleration{{Key: prefer.Key, Operator: corev1.TolerationOpExists}}})
+		}
+		move = regenerate(nodePool)
+		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		resetCounters()
+		for range 2 {
+			pend(test.PodOptions{ResourceRequirements: cpu("1")})
+		}
+		_ = move.Check(ctx, nil, disruption.StepLaunch)
+		expectSimulated()
+	})
 
 	Context("host ports and volume limits", func() {
 		// The move's pods are replaced by ones with a host port and a volume each.

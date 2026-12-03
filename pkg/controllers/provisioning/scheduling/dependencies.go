@@ -240,12 +240,11 @@ func (s *Scheduler) finishRecord(ctx context.Context) *Record {
 	return s.record
 }
 
-// reserveFor counts the pods against the node's room, host ports and volumes, each pod that tolerates the node's taints
-// and whose required node affinity accepts its labels, as though they were all placed on it. It returns why it
-// couldn't, or "".
-func (n *ExistingNode) reserveFor(ctx context.Context, kubeClient client.Client, pods []*corev1.Pod) string {
+// reserveFor counts the pods against the node's room, host ports and volumes, each pod that could land on it after
+// relaxation (Preferences.CouldLand), as though they were all placed on it. It returns why it couldn't, or "".
+func (n *ExistingNode) reserveFor(ctx context.Context, kubeClient client.Client, preferences *Preferences, pods []*corev1.Pod) string {
 	for _, p := range pods {
-		if scheduling.Taints(n.cachedTaints).ToleratesPod(p) != nil || n.requirements.Compatible(scheduling.NewStrictPodRequirements(p)) != nil {
+		if !preferences.CouldLand(n.cachedTaints, n.requirements, p) {
 			continue
 		}
 		volumes, err := scheduling.GetVolumes(ctx, kubeClient, p)
@@ -258,9 +257,9 @@ func (n *ExistingNode) reserveFor(ctx context.Context, kubeClient client.Client,
 	return ""
 }
 
-// claimCompetition says how a pod left out of a replay could take what a replayed new NodeClaim needs, or is "": it
-// tolerates the template's taints and its required node affinity accepts the template, so a simulation could put it on
-// the NodeClaim, or on another of the NodePool's, which takes from the NodePool's limits and reservations.
+// claimCompetition says how a pod left out of a replay could take what a replayed new NodeClaim needs, or is "": it could
+// land on the template after relaxation (Preferences.CouldLand), so a simulation could put it on the NodeClaim, or on
+// another of the NodePool's, which takes from the NodePool's limits and reservations.
 func (s *Scheduler) claimCompetition() string {
 	pools := sets.New[string]()
 	for _, at := range s.replay.at {
@@ -273,7 +272,7 @@ func (s *Scheduler) claimCompetition() string {
 			continue
 		}
 		for _, q := range s.replay.competing {
-			if scheduling.Taints(t.Spec.Taints).ToleratesPod(q) == nil && t.Requirements.Compatible(scheduling.NewStrictPodRequirements(q), scheduling.AllowUndefinedWellKnownLabels) == nil {
+			if s.preferences.CouldLand(t.Spec.Taints, t.Requirements, q, scheduling.AllowUndefinedWellKnownLabels) {
 				return fmt.Sprintf("competing pod: pod %s, which isn't replayed, could go on a new NodeClaim of NodePool %s", klog.KObj(q), t.NodePoolName)
 			}
 		}
@@ -283,7 +282,7 @@ func (s *Scheduler) claimCompetition() string {
 
 // affectedBy says how one of the pods left out of a replay (out) could change where the replayed pods (in) may go, or is
 // "": a topology the replayed pods own or are counted by counts it, or its required anti-affinity selects one of them.
-func (t *Topology) affectedBy(out []*corev1.Pod, in []*corev1.Pod) string {
+func (t *Topology) affectedBy(ctx context.Context, out []*corev1.Pod, in []*corev1.Pod) string {
 	for _, q := range out {
 		for _, tg := range t.topologyGroups {
 			if tg.selects(q) {
@@ -293,12 +292,11 @@ func (t *Topology) affectedBy(out []*corev1.Pod, in []*corev1.Pod) string {
 		if !pod.HasRequiredPodAntiAffinity(q) {
 			continue
 		}
-		for _, term := range q.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
-			namespaces, err := t.buildNamespaceList(context.Background(), q.Namespace, term.Namespaces, term.NamespaceSelector)
-			if err != nil {
-				return fmt.Sprintf("competing pod: pod %s, which isn't replayed, has anti-affinity whose namespaces can't be read, %s", klog.KObj(q), err)
-			}
-			tg := NewTopologyGroup(TopologyTypePodAntiAffinity, term.TopologyKey, q, namespaces, term.LabelSelector, 0, nil, nil, nil, t.domainGroups[term.TopologyKey])
+		groups, err := t.antiAffinityGroups(ctx, q)
+		if err != nil {
+			return fmt.Sprintf("competing pod: pod %s, which isn't replayed, has anti-affinity whose namespaces can't be read, %s", klog.KObj(q), err)
+		}
+		for _, tg := range groups {
 			if p, ok := lo.Find(in, tg.selects); ok {
 				return fmt.Sprintf("competing pod: pod %s, which isn't replayed, has anti-affinity to replayed pod %s", klog.KObj(q), klog.KObj(p))
 			}
