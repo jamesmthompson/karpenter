@@ -37,6 +37,10 @@ import (
 // JointConsolidationType labels joint moves' metrics and events.
 const JointConsolidationType = "joint"
 
+// jointScope is the NodePools a joint move's Balanced score is judged in, at generation and in its balanced check: every
+// NodePool it deletes from, whatever its consolidation policy, as the paper's stage 3 does.
+const jointScope = EveryPool
+
 // Joint generates joint moves. Provisioning acts first: each batch's provisioning move launches its NodeClaims at once,
 // as today. A joint move then cancels one of those NodeClaims while it is still in flight (not initialized, no pods
 // bound), deletes underutilized nodes with it, and launches one node for the NodeClaim's pending pods together with
@@ -82,7 +86,7 @@ func (j *Joint) Delay() time.Duration { return 0 }
 // bound), budget, limits, pending pods (still pending), destinations, pods and Balanced score, in every NodePool.
 func (j *Joint) newMove(sources []*Candidate, launches []*Replacement, results pscheduling.Results) *Move {
 	return NewMove(j, []Check{j.Sources(j.recheckFilter), j.Budget(), j.Limits(), j.Pending(), j.ReadyNoLater(j.readyAllowance),
-		j.Destinations(), j.Pods(), j.Balanced(true)}, sources, launches, results)
+		j.Destinations(), j.Pods(), j.Balanced(jointScope)}, sources, launches, results)
 }
 
 // Generate tries, for each in-flight NodeClaim, the candidates one at a time and then the first 2, 4, 8, ... together,
@@ -207,14 +211,11 @@ func (j *Joint) evaluate(ctx context.Context, sources []*Candidate) (*Move, erro
 		return nil, reject("saves %.4f/h after capping instance types", m.Savings())
 	}
 	// The score reads the totals of the NodePools the move deletes from, and only those.
-	pools := poolShares(m.Sources())
-	totals, err := j.Reader().Totals(ctx, func(pool string) bool { _, ok := pools[pool]; return ok })
+	totals, err := j.Reader().Totals(ctx, jointScope, lo.Keys(poolShares(m.Sources()))...)
 	if err != nil {
 		return nil, err
 	}
-	// A joint move must pass the Balanced check in every NodePool it deletes from, whatever the NodePool's
-	// consolidation policy, as the paper's stage 3 does.
-	if approved, scores := approveScores(m.Savings(), m.Sources(), totals, true); !approved {
+	if approved, scores, _ := BalancedVerdict(m.Savings(), m.Sources(), totals, jointScope); !approved {
 		pool, _ := lo.FindKeyBy(scores, func(_ string, r ScoreResult) bool { return !r.Approved() })
 		r := scores[pool]
 		return nil, reject("NodePool %s scores %.3f, below the Balanced threshold %.3f", pool, r.Score(), r.Threshold())

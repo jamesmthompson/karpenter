@@ -102,11 +102,3 @@ func tiedOnSavings(moves []*Move) []*Move {
 
 // scored reports whether a move is ordered by its score: it has the cost bit and deletes something.
 func scored(m *Move) bool { return m.Priority()&PriorityCost != 0 && len(m.Sources()) > 0 }
-
-// lowestScore is the lowest score among a move's NodePools, or 0 if it has none.
-func lowestScore(scores map[string]ScoreResult) float64 {
-	if len(scores) == 0 {
-		return 0
-	}
-	return lo.Min(lo.Map(lo.Values(scores), func(r ScoreResult, _ int) float64 { return r.Score() }))
-}

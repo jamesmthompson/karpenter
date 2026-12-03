@@ -64,15 +64,7 @@ func MakeConsolidation(clock clock.Clock, cluster *state.Cluster, kubeClient cli
 // Balanced score approves or rejects a move only in Balanced NodePools (approveBalanced, canPassThreshold), so the
 // other NodePools' totals, whose candidates cost a listing of their nodes, would change nothing.
 func (c *consolidation) totals(ctx context.Context) (map[string]NodePoolTotals, error) {
-	r := c.Reader()
-	pools, err := r.managedNodePools(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return r.Totals(ctx, func(pool string) bool {
-		np, ok := pools[pool]
-		return ok && np.Spec.Disruption.ConsolidationPolicy.IsBalanced()
-	})
+	return c.Reader().Totals(ctx, BalancedOnly)
 }
 
 // IsConsolidated returns true if nothing has changed since markConsolidated was called.

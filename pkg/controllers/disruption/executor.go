@@ -161,7 +161,7 @@ func (e *Executor) order(ctx context.Context, moves []*Move) []*Move {
 	// the totals of the NodePools they delete from: the order is the one scoring every move gives.
 	if tied := tiedOnSavings(moves); len(tied) > 0 {
 		pools := sets.New(lo.FlatMap(tied, func(m *Move, _ int) []string { return lo.Keys(poolShares(m.Sources())) })...)
-		if totals, err := e.reader().Totals(ctx, pools.Has); err == nil {
+		if totals, err := e.reader().Totals(ctx, EveryPool, pools.UnsortedList()...); err == nil {
 			score(tied, totals)
 		}
 	}

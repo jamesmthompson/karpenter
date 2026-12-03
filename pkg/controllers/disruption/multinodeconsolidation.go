@@ -64,7 +64,7 @@ func (m *MultiNodeConsolidation) newMove(sources []*Candidate, launches []*Repla
 			return nil
 		}
 	}
-	return NewMove(m, []Check{m.Sources(m.recheckFilter), m.Budget(), m.Limits(), m.Destinations(), m.Pods(), m.Balanced(false)}, sources, launches, results)
+	return NewMove(m, []Check{m.Sources(m.recheckFilter), m.Budget(), m.Limits(), m.Destinations(), m.Pods(), m.Balanced(BalancedOnly)}, sources, launches, results)
 }
 
 // maxMultiNodeSources is the most nodes a multi-node consolidation move deletes.

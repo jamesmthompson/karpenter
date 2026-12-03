@@ -217,51 +217,6 @@ func (ch Checks) Pods() Check {
 	return c
 }
 
-// Balanced: the move's savings, computed from current prices, still pass the Balanced check against the NodePools'
-// current totals, in every NodePool it deletes from if allPools, otherwise in those with the Balanced consolidation
-// policy.
-func (ch Checks) Balanced(allPools bool) Check {
-	c := ch.check(CheckBalanced, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
-		approved, score, err := balancedScore(ctx, s, m, allPools)
-		if err != nil {
-			return err
-		}
-		if !approved {
-			return fail("the move scores %.3f, below the Balanced threshold", score)
-		}
-		return nil
-	})
-	return c
-}
-
-// balancedScore scores the move in the NodePools the balanced check checks (every NodePool it deletes from if
-// allPools, otherwise the Balanced ones) against their current totals, with its savings from current prices and its
-// sources' current disruption cost (a source that lost pods disrupts less), and reports whether every one approves and
-// the lowest score. A move with no checked NodePool is approved.
-func balancedScore(ctx context.Context, s *Reader, m *Move, allPools bool) (bool, float64, error) {
-	checked := lo.PickBy(poolShares(m.Sources()), func(_ string, p poolShare) bool {
-		return allPools || p.nodePool.Spec.Disruption.ConsolidationPolicy.IsBalanced()
-	})
-	if len(checked) == 0 {
-		return true, 0, nil
-	}
-	totals, err := s.Totals(ctx, func(pool string) bool { _, ok := checked[pool]; return ok })
-	if err != nil {
-		return false, 0, err
-	}
-	sources, err := s.Sources(ctx, m.Sources(), m.Class())
-	if err != nil {
-		return false, 0, err
-	}
-	pools, err := s.nodePools(ctx)
-	if err != nil {
-		return false, 0, err
-	}
-	savings := SumPrice(sources) - lo.SumBy(m.Launches(), func(r *Replacement) float64 { return currentLaunchPrice(pools, r) })
-	approved, scores := approveScores(savings, sources, totals, allPools)
-	return approved, lowestScore(scores), nil
-}
-
 // currentLaunchPrice is LaunchPrice of a launch with its instance types as its NodePool offers them now, leaving out
 // those it no longer offers.
 func currentLaunchPrice(pools *nodePools, r *Replacement) float64 {

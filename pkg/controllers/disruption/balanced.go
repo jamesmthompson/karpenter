@@ -133,14 +133,14 @@ func ScoreMove(savings float64, disruptionCost float64, totals NodePoolTotals, k
 	}
 }
 
-// EvaluateBalancedMove is approveScores for generation, in the Balanced NodePools, with the move's savings, logging
+// EvaluateBalancedMove is BalancedVerdict for generation, in the Balanced NodePools, with the move's savings, logging
 // each NodePool's score. A move with no sources is not approved.
 func EvaluateBalancedMove(ctx context.Context, cmd *Move, nodePoolTotals map[string]NodePoolTotals) (bool, map[string]ScoreResult) {
 	if len(cmd.Sources()) == 0 {
 		return false, nil
 	}
 	pools := poolShares(cmd.Sources())
-	allApproved, perPool := approveScores(cmd.Savings(), cmd.Sources(), nodePoolTotals, false)
+	allApproved, perPool, _ := BalancedVerdict(cmd.Savings(), cmd.Sources(), nodePoolTotals, BalancedOnly)
 	for poolName, result := range perPool {
 		share := pools[poolName]
 		totals := nodePoolTotals[poolName]
@@ -162,16 +162,39 @@ func EvaluateBalancedMove(ctx context.Context, cmd *Move, nodePoolTotals map[str
 	return allApproved, perPool
 }
 
-// approveScores is the one Balanced approval. It scores a move that saves savings by deleting sources in the NodePools
-// it is judged in, every NodePool it deletes from if allPools, otherwise the Balanced ones, against their totals, and
-// approves it if every one of them approves. A move judged in no NodePool is approved. Generation passes the savings it
-// computed; the balanced check passes savings from current prices.
-func approveScores(savings float64, sources []*Candidate, totals map[string]NodePoolTotals, allPools bool) (bool, map[string]ScoreResult) {
+// BalancedScope is which NodePools a move's Balanced score is judged in: the Balanced ones (BalancedOnly, the
+// consolidation methods), or every NodePool it deletes from (EveryPool, joint moves, as the paper's stage 3 does). A
+// generator's approval and its moves' balanced check use the same scope.
+type BalancedScope int
+
+const (
+	BalancedOnly BalancedScope = iota
+	EveryPool
+)
+
+// Judges reports whether the scope judges a move in np.
+func (s BalancedScope) Judges(np *v1.NodePool) bool {
+	return s == EveryPool || np.Spec.Disruption.ConsolidationPolicy.IsBalanced()
+}
+
+// BalancedVerdict is the Balanced rule, the one place it is written. It scores a move that saves savings by deleting
+// sources in each NodePool scope judges, against totals, and approves it if every one of them approves; a move judged in
+// no NodePool is approved. savings and sources are the move's as the caller reads them: planned for a generator, current
+// for the check. It also returns the scores and the lowest one (0 if none).
+func BalancedVerdict(savings float64, sources []*Candidate, totals map[string]NodePoolTotals, scope BalancedScope) (bool, map[string]ScoreResult, float64) {
 	pools := poolShares(sources)
 	scores := lo.PickBy(ScorePools(savings, sources, totals), func(pool string, _ ScoreResult) bool {
-		return allPools || pools[pool].nodePool.Spec.Disruption.ConsolidationPolicy.IsBalanced()
+		return scope.Judges(pools[pool].nodePool)
 	})
-	return lo.EveryBy(lo.Values(scores), func(r ScoreResult) bool { return r.Approved() }), scores
+	return lo.EveryBy(lo.Values(scores), func(r ScoreResult) bool { return r.Approved() }), scores, lowestScore(scores)
+}
+
+// lowestScore is the lowest score among a move's NodePools, or 0 if it has none.
+func lowestScore(scores map[string]ScoreResult) float64 {
+	if len(scores) == 0 {
+		return 0
+	}
+	return lo.Min(lo.Map(lo.Values(scores), func(r ScoreResult, _ int) float64 { return r.Score() }))
 }
 
 type poolShare struct {
@@ -277,17 +300,45 @@ func emitMultiNodeEvents(recorder events.Recorder, cmd *Move, perPoolResults map
 	}
 }
 
-// canPassThreshold returns true if a candidate's best-case score (a full DELETE) meets the balanced threshold against
-// totals. Non-Balanced pools always pass.
+// canPassThreshold reports whether a candidate's best case, deleting it, passes BalancedVerdict: a delete saves the
+// candidate's whole price, the upper bound on any move's score, so if it fails no replacement passes.
 func canPassThreshold(c *Candidate, totals map[string]NodePoolTotals) bool {
-	if !c.NodePool.Spec.Disruption.ConsolidationPolicy.IsBalanced() {
-		return true
+	approved, _, _ := BalancedVerdict(c.Price, []*Candidate{c}, totals, BalancedOnly)
+	return approved
+}
+
+// Balanced: the move's savings, computed from current prices, still pass BalancedVerdict in scope against the
+// NodePools' current totals, with its sources' current disruption cost (a source that lost pods disrupts less).
+func (ch Checks) Balanced(scope BalancedScope) Check {
+	c := ch.check(CheckBalanced, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
+		approved, score, err := balancedScore(ctx, s, m, scope)
+		if err != nil {
+			return err
+		}
+		if !approved {
+			return fail("the move scores %.3f, below the Balanced threshold", score)
+		}
+		return nil
+	})
+	return c
+}
+
+// balancedScore is BalancedVerdict for the balanced check: current sources, savings from current prices, and the
+// current totals of the move's NodePools. It reports whether the move is approved and its lowest score.
+func balancedScore(ctx context.Context, s *Reader, m *Move, scope BalancedScope) (bool, float64, error) {
+	totals, err := s.Totals(ctx, scope, lo.Keys(poolShares(m.Sources()))...)
+	if err != nil {
+		return false, 0, err
 	}
-	t, ok := totals[c.NodePool.Name]
-	if !ok || t.TotalCost <= 0 {
-		return true
+	sources, err := s.Sources(ctx, m.Sources(), m.Class())
+	if err != nil {
+		return false, 0, err
 	}
-	// A DELETE saves the full node cost with zero replacement cost — the upper
-	// bound on any move's score. If even DELETE can't pass, no REPLACE will.
-	return ScoreMove(c.Price, c.RescheduleDisruptionCost, t, v1.BalancedK).Approved()
+	pools, err := s.nodePools(ctx)
+	if err != nil {
+		return false, 0, err
+	}
+	savings := SumPrice(sources) - lo.SumBy(m.Launches(), func(r *Replacement) float64 { return currentLaunchPrice(pools, r) })
+	approved, _, lowest := BalancedVerdict(savings, sources, totals, scope)
+	return approved, lowest, nil
 }

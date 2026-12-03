@@ -220,14 +220,21 @@ func (s *Reader) source(ctx context.Context, src *Candidate, class string, in ca
 	return cand, nil
 }
 
-// Totals returns the total cost and disruption cost of each NodePool that inPool accepts (every NodePool if inPool is
-// nil), the Balanced score's denominators, computed over the NodePool's nodes, with each node's graceful candidate
+// Totals returns the total cost and disruption cost of each NodePool in pools (every NodePool if none is given) that
+// scope judges, the Balanced score's denominators, computed over the NodePool's nodes, with each node's graceful candidate
 // where it has one. In-flight NodeClaims run nothing yet, so they are left out (poolTotals). This is the one way
 // planning, ordering and the balanced check read NodePool totals.
-func (s *Reader) Totals(ctx context.Context, inPool func(string) bool) (map[string]NodePoolTotals, error) {
+func (s *Reader) Totals(ctx context.Context, scope BalancedScope, pools ...string) (map[string]NodePoolTotals, error) {
 	in, err := s.candidateInputs(ctx)
 	if err != nil {
 		return nil, err
+	}
+	var inPool func(string) bool
+	if listed := sets.New(pools...); len(pools) > 0 || scope != EveryPool {
+		inPool = func(pool string) bool {
+			np, ok := in.pools.byName[pool]
+			return (len(pools) == 0 || listed.Has(pool)) && (scope == EveryPool || ok && scope.Judges(np))
+		}
 	}
 	nodes := s.nodes()
 	if inPool != nil {
