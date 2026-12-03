@@ -413,7 +413,7 @@ func (q *Queue) reserveStaticNodes(ctx context.Context, m *Move) error {
 			return err
 		}
 		want := int64(len(launches))
-		granted := q.cluster.NodePoolState.ReserveNodeCount(pool, nodeLimit(np), want)
+		granted := q.cluster.NodePoolState.ReserveNodeCount(pool, provisioning.NodeLimit(np), want)
 		reserved[pool] = granted
 		if granted < want {
 			q.releaseStaticNodes(reserved)

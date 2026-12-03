@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"sort"
 	"time"
 
@@ -41,7 +40,6 @@ import (
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
-	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
 const (
@@ -198,52 +196,19 @@ func (r *Repair) generate(ctx context.Context, budgets BudgetsLeft, candidates .
 		}
 		terminateFirstEnabled := options.FromContext(ctx).FeatureGates.TerminateFirstRepair
 
-		// Static NodePools aren't reactively scheduled, so repair can't simulate a replacement — it mirrors StaticDrift.
+		// Static NodePools aren't reactively scheduled, so repair can't simulate a replacement: it follows the static
+		// replacement rule, as StaticDrift does.
 		if candidate.OwnedByStaticNodePool() {
-			np := candidate.NodePool
-			active, _, pendingDisruption := r.cluster.NodePoolState.GetNodeCount(np.Name)
-
-			// Skip until scale-down completes: a replacement would just be surplus the deprovisioner deletes.
-			if int64(active+pendingDisruption) > lo.FromPtr(np.Spec.Replicas) {
+			pool, err := readStaticPool(ctx, r.cloudProvider, r.cluster, candidate.NodePool, terminateFirstEnabled)
+			// Other candidates don't depend on this one, so one NodePool's failure doesn't stop repair for the rest.
+			if err != nil {
+				log.FromContext(ctx).Error(err, "skipping repair candidate, failed checking capacity reservations")
 				continue
 			}
-
-			nct := pscheduling.NewNodeClaimTemplate(np)
-			// Only a candidate holding a slot in a still-offered reservation frees a slot the refill can use, so only it can
-			// terminate first on full reservations; any other candidate can't be replaced either way, so it's blocked.
-			// Checked only with terminate-first enabled, since without it there's nothing to do but replace first.
-			var reservationsFull bool
-			if terminateFirstEnabled {
-				full, offered, err := staticReservations(ctx, r.cloudProvider, np, nct)
-				// Other candidates don't depend on this one, so one NodePool's failure doesn't stop repair for the rest.
-				if err != nil {
-					log.FromContext(ctx).Error(err, "skipping repair candidate, failed checking capacity reservations")
-					continue
-				}
-				if full && !holdsOfferedReservation(candidate, offered) {
-					r.recorder.Publish(disruptionevents.Blocked(candidate.Node, candidate.NodeClaim, "static NodePool's capacity reservations are full and cannot stage a replacement")...)
-					continue
-				}
-				reservationsFull = full
+			if m := pool.staticMove(candidate, 0, r.publishBlocked, r.newMove); m != nil {
+				return []*Move{m}, nil
 			}
-			limit, ok := np.Spec.Limits[resources.Node]
-			nodeLimit := lo.Ternary(ok, limit.Value(), int64(math.MaxInt64))
-			// Planning only reads the remaining node count (deleting and already-reserved nodes included). The queue
-			// reserves the slot when it launches the replacement staged below. Full reservations are checked first.
-			if reservationsFull || r.cluster.NodePoolState.RemainingNodeCount(np.Name, nodeLimit) == 0 {
-				// Static provisioning refuses NotReady or deleting NodePools, so terminating first there would strand
-				// the workload with no replacement.
-				refillable := np.StatusConditions(status.WithObservedOnly()).Root().IsTrue() && np.DeletionTimestamp.IsZero()
-				if !terminateFirstEnabled || !refillable {
-					r.recorder.Publish(disruptionevents.Blocked(candidate.Node, candidate.NodeClaim, lo.Ternary(reservationsFull,
-						"static NodePool's capacity reservations are full and cannot stage a replacement",
-						"static NodePool is at its node limit and cannot stage a replacement"))...)
-					continue
-				}
-				return []*Move{r.newMove(candidate, nil, pscheduling.Results{}, lo.Ternary(reservationsFull, TerminateFirstNoReservedCapacity, TerminateFirstStaticAtLimit))}, nil
-			}
-			result := pscheduling.Results{NewNodeClaims: []*pscheduling.NodeClaim{{NodeClaimTemplate: *nct}}}
-			return []*Move{r.newMove(candidate, replacementsFromNodeClaims(result.NewNodeClaims...), result, "")}, nil
+			continue
 		}
 		// Repair pre-spins for all reschedulable workload, including pods whose eviction is currently blocked.
 		results, terminateFirst, err := SimulateSchedulingWithReservedFallback(ctx, r.planningReader(), candidate,
@@ -265,6 +230,10 @@ func (r *Repair) generate(ctx context.Context, budgets BudgetsLeft, candidates .
 		return []*Move{r.newMove(candidate, replacementsFromNodeClaims(results.NewNodeClaims...), results, "")}, nil
 	}
 	return nil, nil
+}
+
+func (r *Repair) publishBlocked(c *Candidate, why string) {
+	r.recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim, why)...)
 }
 
 // rebootable reports whether a reboot can be handed off for the candidate: its NodeClaim isn't already rebooting or

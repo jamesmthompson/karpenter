@@ -18,7 +18,6 @@ package disruption
 
 import (
 	"context"
-	"math"
 	"time"
 
 	"github.com/awslabs/operatorpkg/status"
@@ -29,8 +28,6 @@ import (
 	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
-
-	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
 // StaticDrift is a subreconciler that deletes drifted static candidates.
@@ -65,7 +62,7 @@ func (d *StaticDrift) Generate(ctx context.Context, budgets BudgetsLeft, candida
 	})
 	initDriftBackoffMetrics(ctx, d.backoff(), lo.Keys(candidatesByNodePool)...)
 	var cmds []*Move
-	for npName, npCandidates := range candidatesByNodePool {
+	for _, npCandidates := range candidatesByNodePool {
 		np := npCandidates[0].NodePool
 		// maxDrifts is how many of the NodePool's candidates its budget covers, one at a time.
 		maxDrifts := int64(len(budgets.TakeEach(npCandidates, d.Reason())))
@@ -76,82 +73,28 @@ func (d *StaticDrift) Generate(ctx context.Context, budgets BudgetsLeft, candida
 			continue
 		}
 
-		limit, ok := np.Spec.Limits[resources.Node]
-		nodeLimit := lo.Ternary(ok, limit.Value(), int64(math.MaxInt64))
-		// Current nodes (includes in‑flight per your cluster state)
-		runningNodes, _, nodesPendingDisruptionCount := d.cluster.NodePoolState.GetNodeCount(npName)
-
-		// We dont want to disrupt nodes until scale down is complete
-		if int64(runningNodes+nodesPendingDisruptionCount) > lo.FromPtr(np.Spec.Replicas) {
+		pool, err := readStaticPool(ctx, d.cloudProvider, d.cluster, np, options.FromContext(ctx).FeatureGates.TerminateFirstDrift)
+		// Other NodePools don't depend on this one, and returning here would discard their commands.
+		if err != nil {
+			log.FromContext(ctx).Error(err, "skipping static nodepool, failed checking capacity reservations")
 			continue
 		}
-
-		// Full reservations are checked before reserving limits.nodes so the delete-only path never takes a slot. Checked
-		// only with terminate-first enabled, since without it there's nothing to do but replace first.
-		nct := scheduling.NewNodeClaimTemplate(np)
-		if options.FromContext(ctx).FeatureGates.TerminateFirstDrift {
-			reservationsFull, offered, err := staticReservations(ctx, d.cloudProvider, np, nct)
-			// Other NodePools don't depend on this one, and returning here would discard their commands while keeping the
-			// limits.nodes slots they reserved.
-			if err != nil {
-				log.FromContext(ctx).Error(err, "skipping static nodepool, failed checking capacity reservations")
-				continue
-			}
-			if reservationsFull {
-				// Only a candidate holding a slot in a still-offered reservation frees a slot the refill can use, so it goes
-				// first and is the only one that can terminate first; the rest can't be replaced either way.
-				holdsSlot := func(c *Candidate) bool { return holdsOfferedReservation(c, offered) }
-				eligible, rest := lo.FilterReject(npCandidates, func(c *Candidate, _ int) bool { return holdsSlot(c) })
-				cmds = append(cmds, d.unreplaceableCommands(ctx, np, append(eligible, rest...)[:maxDrifts], holdsSlot, TerminateFirstNoReservedCapacity,
-					"static NodePool's capacity reservations are full and cannot stage a replacement")...)
-				continue
-			}
+		// With every reservation full, a candidate holding a slot goes first: only it can terminate first.
+		if pool.reservationsFull {
+			eligible, rest := lo.FilterReject(npCandidates, func(c *Candidate, _ int) bool { return pool.holdsSlot(c) })
+			npCandidates = append(eligible, rest...)
 		}
-
-		// maxAllowedDrifts is how many candidates we can drift while staging a replacement for each without exceeding the
-		// NodePool's node limit; 0 means the pool is at its limit and can't stage any replacement. Planning only reads
-		// the count: the queue reserves it when it launches each replacement.
-		maxAllowedDrifts := min(d.cluster.NodePoolState.RemainingNodeCount(npName, nodeLimit), maxDrifts)
-
-		// Terminate-first (RFC #3203): when the NodePool is at its node limit it can't stage a replacement first — a
-		// pre-spun replacement would be an (N+1)th node the operator capped out. Issue budget-paced delete-only commands;
-		// once the freed slot is released the static.provisioning controller refills the pool back to Spec.Replicas. The
-		// drain still honors PDBs and is bounded by TGP. When the pool has room under its limit, fall through to the
-		// normal replace-first path below.
-		// We will not get a negative value here
-		if maxAllowedDrifts == 0 {
-			cmds = append(cmds, d.unreplaceableCommands(ctx, np, npCandidates[:maxDrifts], func(*Candidate) bool { return true }, TerminateFirstStaticAtLimit,
-				"static NodePool is at its node limit and cannot stage a replacement")...)
-			continue
-		}
-
-		// Select candidates up to maxAllowedDrifts
-		for _, c := range npCandidates[:maxAllowedDrifts] {
-			result := scheduling.Results{
-				NewNodeClaims: []*scheduling.NodeClaim{{NodeClaimTemplate: *nct}},
+		for i, c := range npCandidates[:maxDrifts] {
+			if m := pool.staticMove(c, int64(i), d.publishBlocked, d.newMove); m != nil {
+				cmds = append(cmds, m)
 			}
-			cmds = append(cmds, d.newMove(c, replacementsFromNodeClaims(result.NewNodeClaims...), result, ""))
 		}
 	}
 	return cmds, nil
 }
 
-// unreplaceableCommands handles a NodePool's candidates when it can't stage a replacement: with TerminateFirstDrift, each
-// candidate that canTerminateFirst gets a delete-only move; every other candidate is reported blocked.
-func (d *StaticDrift) unreplaceableCommands(ctx context.Context, np *v1.NodePool, candidates []*Candidate, canTerminateFirst func(*Candidate) bool,
-	reason TerminateFirstReason, blockedReason string) []*Move {
-	// Static provisioning refuses NotReady or deleting NodePools, so terminating first there would strand the workload
-	// with no replacement.
-	terminateFirst := options.FromContext(ctx).FeatureGates.TerminateFirstDrift && np.StatusConditions(status.WithObservedOnly()).Root().IsTrue() && np.DeletionTimestamp.IsZero()
-	var cmds []*Move
-	for _, c := range candidates {
-		if terminateFirst && canTerminateFirst(c) {
-			cmds = append(cmds, d.newMove(c, nil, scheduling.Results{}, reason))
-			continue
-		}
-		d.recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim, blockedReason)...)
-	}
-	return cmds
+func (d *StaticDrift) publishBlocked(c *Candidate, why string) {
+	d.recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim, why)...)
 }
 
 func (d *StaticDrift) Reason() v1.DisruptionReason {

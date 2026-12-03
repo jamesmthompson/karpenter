@@ -19,7 +19,6 @@ package disruption
 import (
 	"context"
 	"fmt"
-	"math"
 	"time"
 
 	"github.com/samber/lo"
@@ -39,7 +38,6 @@ import (
 	"sigs.k8s.io/karpenter/pkg/state/cost"
 	"sigs.k8s.io/karpenter/pkg/state/nodepoolbackoff"
 	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
-	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
 // Names of the checks a predicate is built from. They label FailedValidationsTotal and ConsolidationRejected events.
@@ -147,27 +145,15 @@ func (ch Checks) Limits() Check {
 			if np == nil {
 				return fail("NodePool %s was deleted", pool)
 			}
-			resources, used := s.poolUsage(pool)
-			if err := np.Spec.Limits.ExceededBy(resources); err != nil {
-				return fail("NodePool %s, %w", pool, err)
-			}
+			usage, used := s.poolUsage(pool)
 			static := int64(len(lo.Filter(launches, func(r *Replacement, _ int) bool { return r.IsStaticNodeClaim })))
-			if static == 0 {
-				continue
-			}
-			if room := max(nodeLimit(np)-used, 0); room < static {
-				return fail("static NodePool %s has room for %d more nodes, the move launches %d", pool, room, static)
+			if err := provisioning.LimitsAllow(np, usage, used, static); err != nil {
+				return fail("NodePool %s, %w", pool, err)
 			}
 		}
 		return nil
 	})
 	return c
-}
-
-// nodeLimit is a NodePool's node limit, or no limit.
-func nodeLimit(np *v1.NodePool) int64 {
-	limit, ok := np.Spec.Limits[resources.Node]
-	return lo.Ternary(ok, limit.Value(), int64(math.MaxInt64))
 }
 
 // Pending: every pending pod the move binds is still pending.

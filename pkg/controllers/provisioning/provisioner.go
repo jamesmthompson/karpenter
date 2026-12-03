@@ -538,7 +538,8 @@ func (p *Provisioner) Create(ctx context.Context, n *scheduler.NodeClaim, opts .
 	if err := p.kubeClient.Get(ctx, types.NamespacedName{Name: n.NodePoolName}, latest); err != nil {
 		return "", fmt.Errorf("getting current resource usage, %w", err)
 	}
-	if err := latest.Spec.Limits.ExceededBy(p.cluster.NodePoolResourcesFor(n.NodePoolName)); err != nil {
+	// Static room isn't tested here: static provisioning and the disruption queue reserve it before they create.
+	if err := LimitsAllow(latest, p.cluster.NodePoolResourcesFor(n.NodePoolName), 0, 0); err != nil {
 		return "", err
 	}
 	nodeClaim := n.ToNodeClaim()
