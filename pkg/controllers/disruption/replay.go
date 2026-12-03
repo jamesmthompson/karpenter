@@ -90,13 +90,15 @@ type replayInput struct {
 
 // prepare returns the pods to simulate and the scheduler option that replays them, from the pods a simulation would
 // place now and the sources' pods among them, or why the record can't be replayed.
+//
+// The pods now on the sources must be a subset of the ones the record replays: a recorded pod that left isn't
+// replayed, and a pod on a source that the record doesn't replay (it wasn't simulated, or the record left it unplaced
+// or placed it where it doesn't replay, as for a pending pod that bound to a source during the wait) forces a full
+// simulation, which places it or fails the move.
 func (in *replayInput) prepare(pods, sourcePods []*corev1.Pod) ([]*corev1.Pod, scheduling.Options, string) {
 	r := in.record
 	if r.Unreplayable != "" {
 		return nil, nil, "unreplayable: " + r.Unreplayable
-	}
-	if p, ok := lo.Find(sourcePods, func(p *corev1.Pod) bool { return !r.pods.Has(p.UID) }); ok {
-		return nil, nil, fmt.Sprintf("new source pod: %s wasn't simulated", klog.KObj(p))
 	}
 	now := lo.SliceToMap(pods, func(p *corev1.Pod) (types.UID, *corev1.Pod) { return p.UID, p })
 	var placements []scheduling.Placement
@@ -109,6 +111,9 @@ func (in *replayInput) prepare(pods, sourcePods []*corev1.Pod) ([]*corev1.Pod, s
 		p.Pod = current
 		placements = append(placements, p)
 		replayed.Insert(p.Pod.UID)
+	}
+	if p, ok := lo.Find(sourcePods, func(p *corev1.Pod) bool { return !replayed.Has(p.UID) }); ok {
+		return nil, nil, fmt.Sprintf("new source pod: %s isn't replayed", klog.KObj(p))
 	}
 	if !in.destinationsOnly {
 		return pods, scheduling.ReplayPlacements(placements), ""

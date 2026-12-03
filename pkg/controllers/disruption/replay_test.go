@@ -218,6 +218,24 @@ var _ = Describe("Replaying the destinations check's record", func() {
 		_ = move.Check(ctx, nil, disruption.StepLaunch)
 		expectCounter("destinations/fallback/new source pod", 1)
 	})
+	// A pending pod the planning simulation couldn't place (it selects a label only the source has, and the simulation
+	// removes the source) is in the record but not replayed. It binds to the source during the wait, so it is one of the move's
+	// pods now: the check must simulate, and the simulation can't place it.
+	It("simulates when a pending pod the record didn't place binds to the source", func() {
+		update(nodes[0], func(n *corev1.Node) { n.Labels["example.com/only"] = "source" })
+		p := test.UnschedulablePod(test.PodOptions{ResourceRequirements: cpu("100m"), ObjectMeta: metav1.ObjectMeta{OwnerReferences: owner},
+			NodeSelector: map[string]string{"example.com/only": "source"}})
+		ExpectApplied(ctx, env.Client, p)
+		ExpectPodsStateUpdated(p)
+		move = regenerate(nodePool)
+		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		resetCounters()
+		ExpectManualBinding(ctx, env.Client, p, nodes[0])
+		ExpectPodsStateUpdated(p)
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).ToNot(Succeed())
+		// A failing check runs again in shadow mode, falling back again.
+		expectCounterAtLeast("destinations/fallback/new source pod", 1)
+	})
 	// Two pending pods of 1 cpu that could land on every destination leave none the room for the move's pods. The replay
 	// charges a pending pod to each destination it could land on after the scheduler's relaxation.
 	It("simulates when pending pods could land on the destinations through their second required node-affinity term", func() {
