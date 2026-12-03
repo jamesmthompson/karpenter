@@ -533,7 +533,7 @@ var _ = Describe("Emptiness", func() {
 
 				ExpectSingletonReconciled(ctx, disruptionController)
 
-				Expect(queue.GetCommands()).To(BeEmpty())
+				Expect(queue.GetMoves()).To(BeEmpty())
 				Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
 				ExpectExists(ctx, env.Client, nodeClaim)
 			},

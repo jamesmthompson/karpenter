@@ -548,12 +548,12 @@ var _ = Describe("Balanced Consolidation", func() {
 				[]*v1.NodeClaim{nodeClaimA, nodeClaimB})
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			cmds := queue.GetCommands()
+			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			Expect(cmds[0].Reason()).To(Equal(v1.DisruptionReasonUnderutilized))
 			Expect(cmds[0].Decision()).To(Equal(disruption.DeleteDecision))
-			Expect(cmds[0].Candidates).To(HaveLen(1))
-			Expect(cmds[0].Candidates[0].NodeClaim.Name).To(Equal(nodeClaimA.Name))
+			Expect(cmds[0].Sources()).To(HaveLen(1))
+			Expect(cmds[0].Sources()[0].NodeClaim.Name).To(Equal(nodeClaimA.Name))
 		})
 
 		It("should choose replace when pods need a new cheaper node", func() {
