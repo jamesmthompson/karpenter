@@ -18,6 +18,7 @@ package disruption
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -75,6 +76,12 @@ func (f *checkFailure) Unwrap() error { return f.err }
 
 func fail(format string, args ...any) error { return &checkFailure{err: fmt.Errorf(format, args...)} }
 func failed(err error) error                { return &checkFailure{err: err} }
+
+// isCheckFailure reports whether err says the move's check failed, rather than that the check couldn't read.
+func isCheckFailure(err error) bool {
+	var f *checkFailure
+	return errors.As(err, &f)
+}
 
 var beforeSteps1And2 = []Step{StepTaint, StepLaunch}
 
@@ -213,19 +220,6 @@ func currentLaunchPrice(pools *nodePools, r *Replacement) float64 {
 	}), r.NodeClaim.Requirements)
 }
 
-// Backoff: none of the move's NodePools is backed off from drift after repeated failed replacements. The back-off
-// state isn't cluster state; the check reads it every time.
-func (ch Checks) Backoff() Check {
-	return ch.check(CheckBackoff, beforeSteps1And2, func(ctx context.Context, _ *Reader, m *Move, _ Step) error {
-		for _, p := range poolShares(m.Sources()) {
-			if driftBackoffEnabled(ctx, ch.backoff()) && ch.backoff().IsBackedOff(p.nodePool) {
-				return fail("NodePool %s is backed off from drift", p.nodePool.Name)
-			}
-		}
-		return nil
-	})
-}
-
 // ExpectedLaunchTime is how long a new node is expected to take from creation to ready. The ready-no-later check uses
 // the same figure for an in-flight NodeClaim and for the node a joint move would launch in its place, so it cancels
 // out; it is named so that the comparison reads as the readiness estimate it is.
@@ -259,17 +253,12 @@ func (ch Checks) ReadyNoLater(allowance time.Duration) Check {
 	})
 }
 
-// Rebootable, before step 1: the source's NodeClaim, read from the API server because cluster state can lag, is not
-// already rebooting or deleting, so it can be handed to the reboot controller.
+// Rebootable, before step 1: each source can still be handed to the reboot controller (rebootableNow).
 func (ch Checks) Rebootable() Check {
 	return ch.check(CheckRebootable, []Step{StepTaint}, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
 		for _, src := range m.Sources() {
-			nc, err := s.NodeClaim(ctx, src.NodeClaim.Name)
-			if err != nil {
+			if err := rebootableNow(ctx, s, src); err != nil {
 				return err
-			}
-			if nc == nil || rebootingOrDeleting(nc) {
-				return fail("node %s is already rebooting or deleting", src.Name())
 			}
 		}
 		return nil

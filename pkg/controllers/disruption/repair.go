@@ -185,12 +185,11 @@ func (r *Repair) generate(ctx context.Context, budgets BudgetsLeft, candidates .
 		// Reboot is in-place, so skip replacement and termination paths.
 		if candidate.RepairPolicyResult.Action == cloudprovider.RebootNode {
 			// The queue hands the node to the reboot controller when the move executes; planning only reads.
-			rebootable, err := rebootable(ctx, r.kubeClient, candidate)
-			if err != nil {
+			if err := rebootableNow(ctx, r.planningReader(), candidate); err != nil {
+				if isCheckFailure(err) {
+					continue
+				}
 				return nil, err
-			}
-			if !rebootable {
-				continue
 			}
 			return []*Move{r.newRebootMove(candidate)}, nil
 		}
@@ -236,15 +235,18 @@ func (r *Repair) publishBlocked(c *Candidate, why string) {
 	r.recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim, why)...)
 }
 
-// rebootable reports whether a reboot can be handed off for the candidate: its NodeClaim isn't already rebooting or
-// deleting. It only reads.
-func rebootable(ctx context.Context, kubeClient client.Client, candidate *Candidate) (bool, error) {
-	// Re-read in case cluster state lags the API server.
-	nodeClaim := &v1.NodeClaim{}
-	if err := kubeClient.Get(ctx, client.ObjectKeyFromObject(candidate.NodeClaim), nodeClaim); err != nil {
-		return false, client.IgnoreNotFound(err)
+// rebootableNow is the rule for handing a source to the reboot controller: its NodeClaim, read from the API server
+// because cluster state can lag, still exists and isn't already rebooting or deleting. It returns a check failure if
+// not, or the read's error. The rebootable check and repair's generation call it.
+func rebootableNow(ctx context.Context, s *Reader, src *Candidate) error {
+	nc, err := s.NodeClaim(ctx, src.NodeClaim.Name)
+	if err != nil {
+		return err
 	}
-	return !rebootingOrDeleting(nodeClaim), nil
+	if nc == nil || rebootingOrDeleting(nc) {
+		return fail("node %s is already rebooting or deleting", src.Name())
+	}
+	return nil
 }
 
 // rebootingOrDeleting reports whether a NodeClaim can't be handed to the reboot controller: it is already rebooting

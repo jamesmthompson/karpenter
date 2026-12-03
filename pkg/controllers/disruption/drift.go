@@ -160,15 +160,34 @@ func initDriftBackoffMetrics(ctx context.Context, backoff *nodepoolbackoff.State
 	}
 }
 
-// isDriftBackedOff reports whether the NodePool is currently backed off after repeated unrecoverable drift replacement
-// failures, publishing an event when it is.
-func isDriftBackedOff(ctx context.Context, backoff *nodepoolbackoff.State, recorder events.Recorder, nodePool *v1.NodePool) bool {
+// driftBackedOff is the drift back-off rule: the gate is on and the NodePool is backed off after repeated
+// unrecoverable drift replacement failures. The back-off check calls it; drift and static drift call it through
+// isDriftBackedOff.
+func driftBackedOff(ctx context.Context, backoff *nodepoolbackoff.State, nodePool *v1.NodePool) (level int, until time.Time, backedOff bool) {
 	if !driftBackoffEnabled(ctx, backoff) {
-		return false
+		return 0, time.Time{}, false
 	}
-	level, until, backedOff := backoff.GetBackoff(nodePool)
+	return backoff.GetBackoff(nodePool)
+}
+
+// isDriftBackedOff is driftBackedOff for generation: it publishes an event when the NodePool is backed off.
+func isDriftBackedOff(ctx context.Context, backoff *nodepoolbackoff.State, recorder events.Recorder, nodePool *v1.NodePool) bool {
+	level, until, backedOff := driftBackedOff(ctx, backoff, nodePool)
 	if backedOff {
 		recorder.Publish(disruptionevents.NodePoolDriftBackoff(nodePool, until, level))
 	}
 	return backedOff
+}
+
+// Backoff: none of the move's NodePools is backed off from drift after repeated failed replacements. The back-off
+// state isn't cluster state; the check reads it every time.
+func (ch Checks) Backoff() Check {
+	return ch.check(CheckBackoff, beforeSteps1And2, func(ctx context.Context, _ *Reader, m *Move, _ Step) error {
+		for _, p := range poolShares(m.Sources()) {
+			if _, _, backedOff := driftBackedOff(ctx, ch.backoff(), p.nodePool); backedOff {
+				return fail("NodePool %s is backed off from drift", p.nodePool.Name)
+			}
+		}
+		return nil
+	})
 }
