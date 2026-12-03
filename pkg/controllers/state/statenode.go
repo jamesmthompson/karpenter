@@ -635,14 +635,14 @@ func (in *StateNode) withUsage(key types.NamespacedName, pod *corev1.Pod, old, n
 	out.daemonSetLimits = changeTotal(in.daemonSetLimits, was.daemonSetLimits(), now.daemonSetLimits())
 	out.disruptionCost += now.disruptionCost - was.disruptionCost
 	if len(was.hostPorts) > 0 || len(now.hostPorts) > 0 {
-		out.hostPortUsage = in.hostPortUsage.DeepCopy()
+		out.hostPortUsage = in.hostPortUsage.Clone()
 		out.hostPortUsage.DeletePod(key)
 		if new != nil {
 			out.hostPortUsage.Add(pod, now.hostPorts)
 		}
 	}
 	if len(was.volumes) > 0 || len(now.volumes) > 0 {
-		out.volumeUsage = in.volumeUsage.DeepCopy()
+		out.volumeUsage = in.volumeUsage.Clone()
 		out.volumeUsage.DeletePod(key)
 		if new != nil {
 			out.volumeUsage.Add(pod, now.volumes)

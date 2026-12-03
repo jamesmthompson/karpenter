@@ -19,6 +19,7 @@ package scheduling
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/samber/lo"
@@ -202,6 +203,17 @@ func NewVolumeUsage() *VolumeUsage {
 		podVolumes:       map[types.NamespacedName]Volumes{},
 		limits:           map[string]int{},
 		publishedDrivers: sets.New[string](),
+	}
+}
+
+// Clone is a copy that Add, DeletePod and the limit methods on either leave the other unchanged. It shares each pod's
+// volumes and the volume union, which neither changes: Add and DeletePod replace the union.
+func (v *VolumeUsage) Clone() *VolumeUsage {
+	return &VolumeUsage{
+		volumes:          v.volumes,
+		podVolumes:       maps.Clone(v.podVolumes),
+		limits:           maps.Clone(v.limits),
+		publishedDrivers: v.publishedDrivers.Clone(),
 	}
 }
 
