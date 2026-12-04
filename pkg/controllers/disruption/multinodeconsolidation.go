@@ -104,8 +104,9 @@ func (m *MultiNodeConsolidation) Generate(ctx context.Context, budgets BudgetsLe
 	if cmd == nil {
 		// if there are no candidates because of a budget, don't mark
 		// as consolidated, as it's possible it should be consolidatable
-		// the next time we try to disrupt.
-		if !constrainedByBudgets {
+		// the next time we try to disrupt. A search the generation budget stopped (m.resume) found nothing yet, so it
+		// doesn't mark either: the next pass resumes it.
+		if !constrainedByBudgets && m.resume == nil {
 			m.markConsolidated()
 		}
 		return nil, nil
@@ -126,6 +127,7 @@ func (m *MultiNodeConsolidation) Generate(ctx context.Context, budgets BudgetsLe
 func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, candidates []*Candidate, max int, totals map[string]NodePoolTotals) (*Move, map[string]ScoreResult, error) {
 	// we always operate on at least two NodeClaims at once, for single NodeClaims standard consolidation will find all solutions
 	if len(candidates) < 2 {
+		m.resume = nil
 		return nil, nil, nil
 	}
 	search := m.startSearch(ctx, candidates, max)

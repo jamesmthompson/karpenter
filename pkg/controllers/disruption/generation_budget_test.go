@@ -134,6 +134,29 @@ var _ = Describe("Generation budget", func() {
 		Expect(moves).To(HaveLen(1))
 		Expect(moves[0].SourceNodeNames()).To(ConsistOf(nodes[1].Name))
 	})
+	It("doesn't mark the cluster consolidated when the budget stops a multi-node search that found nothing yet", func() {
+		// Each node has one pod that fits on a cheaper node with the other's: a multi-node move replaces both.
+		movable := test.Pods(2, test.PodOptions{ObjectMeta: metav1.ObjectMeta{OwnerReferences: ownerReferences()},
+			ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}}})
+		ExpectApplied(ctx, env.Client, nodePool, nodeClaims[0], nodes[0], nodeClaims[1], nodes[1], movable[0], movable[1])
+		ExpectManualBinding(ctx, env.Client, movable[0], nodes[0])
+		ExpectManualBinding(ctx, env.Client, movable[1], nodes[1])
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
+		multi := plannerMethod[*disruption.MultiNodeConsolidation]()
+
+		// Pass 1: the budget (the deadline, the check before the method) stops the search before its first step.
+		c := budgetedController(2*time.Second, multi)
+		ExpectSingletonReconciled(ctx, c)
+		Expect(c.LastGeneration()).To(Equal(disruption.GenerationOutcome{BudgetHit: true, StoppedIn: []string{"multi"}}))
+		Expect(queue.GetMoves()).To(BeEmpty())
+		Expect(multi.IsConsolidated()).To(BeFalse(), "a search the budget stopped found nothing yet")
+
+		// Pass 2, nothing having changed: the search resumes and finds the move, instead of skipping as consolidated.
+		ExpectSingletonReconciled(ctx, budgetedController(time.Hour, multi))
+		moves := queue.GetMoves()
+		Expect(moves).To(HaveLen(1))
+		Expect(moves[0].SourceNodeNames()).To(ConsistOf(nodes[0].Name, nodes[1].Name))
+	})
 })
 
 // ownerReferences makes pods owned by a new ReplicaSet, so that consolidation may move them.

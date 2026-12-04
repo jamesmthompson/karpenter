@@ -372,10 +372,11 @@ fails on upstream main.
   generated.
 - **Consolidation generation is bounded.** Emptiness, multi-node and single-node consolidation share a time
   budget per pass (`ConsolidationTimeBudget`, 30s), where today multi-node has a minute and single-node three minutes
-  each, and a method the budget stops resumes there in the next pass (see "A pass of each copy"). Multi-node
-  consolidation also skips the search when its candidates (each node with its pods, its queue membership and its
-  NodePool) haven't changed since it last found nothing, for up to 5 minutes, as `ConsolidationState` forces a search
-  at least that often. A search the budget stopped doesn't count as finding nothing.
+  each, and a method the budget stops resumes there in the next pass (see "A pass of each copy"). As today,
+  single-node and multi-node consolidation skip the search while the cluster's consolidated state hasn't changed since
+  they last found nothing (for up to 5 minutes, as `ConsolidationState` forces a search at least that often). A search
+  the budget stopped doesn't count as finding nothing: it doesn't mark the cluster consolidated, so the next pass
+  resumes it.
 - **EvaluationDurationSeconds** times a method's `Generate`, which no longer includes the 15s validation wait.
 - **Nominations come from the move's actions.** A disruption move nominates only the existing nodes its own pods are
   bound to, not every node its simulation placed pending pods on, and emits no scheduling-failure events for the
