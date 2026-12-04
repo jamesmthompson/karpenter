@@ -73,7 +73,9 @@ stops at the first method that acts.
    second round.
    - **Budget left.** Each budgeted method generates against each NodePool's disruption budget less what the moves
      generated before it need there, and without the nodes those moves remove (`Controller.generateFrom`): emptiness
-     against the repair and drift moves, consolidation against the whole first round. So if empty-node deletes use a
+     against the repair and drift moves, consolidation against the whole first round. One function computes it
+     (`budgetsLeft`). The second round's budgets are read once for each reason before the first round starts executing,
+     so a first-round source that has already been marked for deletion isn't counted twice. So if empty-node deletes use a
      NodePool's whole budget, no consolidation is generated there in this pass; a NodePool with budget left still gets
      consolidation moves in the same pass. If no NodePool has budget left, the method doesn't generate at all.
    - **Ranking.** Each round is ranked by `disruption.ExecutionOrder` (see "Which moves run"), so among moves ranked

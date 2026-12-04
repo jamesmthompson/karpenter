@@ -32,15 +32,17 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
 
-// observedMethod is a method whose Generate calls before first, and records the budgets it was given and the moves it
-// returned.
+// observedMethod is a method whose Generate calls before first and after last, and records the budgets it was given
+// and the moves it returned.
 type observedMethod struct {
 	disruption.Method
 	before func()
+	after  func()
 	mu     sync.Mutex
 	calls  []map[string]int
 	moves  []*disruption.Move
@@ -57,16 +59,26 @@ func (o *observedMethod) Generate(ctx context.Context, budgets disruption.Budget
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.moves = append(o.moves, moves...)
+	if o.after != nil {
+		o.after()
+	}
 	return moves, err
 }
 
-// observed returns the methods (with a move delay of delay), each consolidation method wrapped in an observedMethod.
+// gatedClock is a generation budget clock on real time that runs gate before every read.
+type gatedClock struct{ gate func() }
+
+func (c gatedClock) Now() time.Time                  { c.gate(); return time.Now() }
+func (c gatedClock) Since(t time.Time) time.Duration { return c.Now().Sub(t) }
+
+// observed returns the methods (with a move delay of delay), emptiness and each consolidation method wrapped in an
+// observedMethod.
 func observed(delay time.Duration) ([]disruption.Method, map[string]*observedMethod) {
 	byType := map[string]*observedMethod{}
 	methods := lo.Map(disruption.NewMethods(ctx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost, disruption.WithDelay(delay)),
 		func(m disruption.Method, _ int) disruption.Method {
 			switch m.ConsolidationType() {
-			case "single", "multi":
+			case "empty", "single", "multi":
 				o := &observedMethod{Method: m}
 				byType[m.ConsolidationType()] = o
 				return o
@@ -172,6 +184,36 @@ var _ = Describe("Execution in rounds", func() {
 		Expect(append(sourcePools(byType["single"]), sourcePools(byType["multi"])...)).To(ContainElement(roomy.Name))
 		Expect(append(sourcePools(byType["single"]), sourcePools(byType["multi"])...)).ToNot(ContainElement(full.Name))
 		Expect(lo.SomeBy(roomyNodes, func(n *corev1.Node) bool { return queue.HasAny(providerID(n)) })).To(BeTrue())
+	})
+	It("generates the second round against budgets read once, before the first round executes", func() {
+		// The budget allows 2; the empty-node delete needs 1, so consolidation has 1 left. Read after the delete had
+		// marked its node, the budget would count that node twice, as disrupting and as the first round's need, and
+		// leave none.
+		np := pool("2")
+		ExpectApplied(ctx, env.Client, np)
+		nodes := nodesIn(np, 4, 1)
+		methods, byType := observed(0)
+		var emptyGenerated atomic.Bool
+		byType["empty"].after = func() { emptyGenerated.Store(true) }
+		// Once emptiness has generated, the second round's methods don't start until the empty node's delete has
+		// started: their generation budget check waits for it.
+		clk := gatedClock{gate: func() {
+			if !emptyGenerated.Load() {
+				return
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			for time.Now().Before(deadline) && !queue.HasAny(providerID(nodes[0])) {
+				time.Sleep(10 * time.Millisecond)
+			}
+		}}
+		pl := planner.New(env.Clock, env.Client, cluster, prov, cloudProvider, recorder, queue, clusterCost, planner.DefaultOptions())
+		opts := append(pl.Install(ctx, methods...), disruption.WithGenerationBudget(time.Hour, clk))
+		ExpectSingletonReconciled(ctx, disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost, opts...))
+		Expect(queue.HasAny(providerID(nodes[0]))).To(BeTrue())
+		for _, t := range []string{"single", "multi"} {
+			Expect(byType[t].calls).To(HaveLen(1), "%s consolidation generated", t)
+			Expect(byType[t].calls[0]).To(HaveKeyWithValue(np.Name, 1), "%s consolidation's budget", t)
+		}
 	})
 	It("makes an empty-node delete generated early wait its whole delay, and checks it after", func() {
 		np := pool("100%")
