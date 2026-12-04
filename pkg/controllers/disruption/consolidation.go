@@ -65,7 +65,7 @@ func MakeConsolidation(clock clock.Clock, cluster *state.Cluster, kubeClient cli
 // Balanced score approves or rejects a move only in Balanced NodePools (approveBalanced, canPassThreshold), so the
 // other NodePools' totals, whose candidates cost a listing of their nodes, would change nothing.
 func (c *consolidation) totals(ctx context.Context) (map[string]NodePoolTotals, error) {
-	return c.Reader().Totals(ctx, BalancedOnly)
+	return c.Reader().Totals(ctx)
 }
 
 // IsConsolidated returns true if nothing has changed since markConsolidated was called.
@@ -88,8 +88,8 @@ func (c *consolidation) recheckFilter(ctx context.Context, cn *Candidate) bool {
 	return c.shouldDisrupt(ctx, cn, discardEvents{})
 }
 
-// consolidationAllowed is the rule shared by emptiness, consolidation and joint's in-flight NodeClaims: the NodePool
-// is dynamic and has consolidateAfter set. It returns whether consolidation is allowed and, if not, why, for the
+// consolidationAllowed is the rule shared by emptiness and consolidation: the NodePool is dynamic and has
+// consolidateAfter set. It returns whether consolidation is allowed and, if not, why, for the
 // Unconsolidatable event ("" for a static NodePool, which gets none).
 func consolidationAllowed(np *v1.NodePool) (bool, string) {
 	if np.Spec.Replicas != nil {

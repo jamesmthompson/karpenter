@@ -195,7 +195,7 @@ var _ = Describe("Balanced Scoring", func() {
 				candidates[i] = makeCandidate("node-"+string(rune('a'+i)), np, it, []*corev1.Pod{pod})
 			}
 
-			totals := poolTotals(context.Background(), candidates, candidateNodes(candidates), nil, nil)
+			totals := poolTotals(context.Background(), candidates, candidateNodes(candidates), nil)
 			poolTotals, ok := totals[np.Name]
 			Expect(ok).To(BeTrue(), "expected totals for pool %q", np.Name)
 
@@ -219,7 +219,7 @@ var _ = Describe("Balanced Scoring", func() {
 				makeCandidate("node-good-2", np, it, []*corev1.Pod{pod}),
 			}
 
-			totals := poolTotals(context.Background(), candidates, candidateNodes(candidates), nil, nil)
+			totals := poolTotals(context.Background(), candidates, candidateNodes(candidates), nil)
 			poolTotals := totals[np.Name]
 
 			// Zero-priced candidate contributes 0 to TotalCost.
@@ -252,7 +252,7 @@ var _ = Describe("Balanced Scoring", func() {
 			for i := range allCandidates {
 				allCandidates[i] = makeCandidate("node-"+string(rune('0'+i)), np, it, []*corev1.Pod{pod})
 			}
-			nodePoolTotals := poolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil, nil)
+			nodePoolTotals := poolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil)
 			cmd := testMove{
 				Candidates: []*Candidate{allCandidates[0], allCandidates[1]},
 			}.build()
@@ -293,7 +293,7 @@ var _ = Describe("Balanced Scoring", func() {
 			for i := range allCandidates {
 				allCandidates[i] = makeCandidate("node-"+string(rune('0'+i)), np, it, []*corev1.Pod{pod})
 			}
-			nodePoolTotals := poolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil, nil)
+			nodePoolTotals := poolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil)
 
 			// Command deletes 1 node (index 0)
 			cmd := testMove{
@@ -326,7 +326,7 @@ var _ = Describe("Balanced Scoring", func() {
 				emptyCandidates[i] = makeCandidate("e-node-"+string(rune('0'+i)), emptyNP, it, []*corev1.Pod{pod})
 			}
 			allCandidates := append(balancedCandidates, emptyCandidates...)
-			nodePoolTotals := poolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil, nil)
+			nodePoolTotals := poolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil)
 
 			// Command deletes 1 node from each pool
 			cmd := testMove{
@@ -370,7 +370,7 @@ var _ = Describe("Balanced Scoring", func() {
 					makeCandidate("b-node-1", poolB, itB, []*corev1.Pod{makePod("light-pod", "")}),
 				}
 				allCandidates = append(allCandidates, poolBCandidates...)
-				nodePoolTotals := poolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil, nil)
+				nodePoolTotals := poolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil)
 
 				// Delete the heavy node from pool B + 1 from pool A
 				cmd := testMove{
@@ -393,7 +393,7 @@ var _ = Describe("Balanced Scoring", func() {
 					makeCandidate("b2-node-1", poolB, itB, []*corev1.Pod{makePod("light-pod-2", "")}),
 				}
 				allCandidates2 := append(poolACandidates, poolBCandidates2...)
-				nodePoolTotals2 := poolTotals(context.Background(), allCandidates2, candidateNodes(allCandidates2), nil, nil)
+				nodePoolTotals2 := poolTotals(context.Background(), allCandidates2, candidateNodes(allCandidates2), nil)
 
 				cmd2 := testMove{
 					Candidates: []*Candidate{poolACandidates[0], poolBCandidates2[0]},

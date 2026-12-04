@@ -141,14 +141,13 @@ var _ = Describe("Executor", func() {
 		Expect(out.Deferred).To(ConsistOf(conflicting))
 	})
 	It("starts at most one of several moves that place the same pending pod", func() {
-		// Two joint moves cancel different in-flight NodeClaims but place the same pending pod P; a third move places
-		// P too.
-		jointA, jointB := fakeMove("joint-a", []string{"a"}, pass, "p"), fakeMove("joint-b", []string{"b"}, pass, "p")
+		// Two moves remove different nodes but place the same pending pod P; a third move places P too.
+		moveA, moveB := fakeMove("move-a", []string{"a"}, pass, "p"), fakeMove("move-b", []string{"b"}, pass, "p")
 		other := fakeMove("other", nil, pass, "p")
-		jointA.Score, jointB.Score = 2, 1
-		out := pl.Execute(ctx, []*disruption.Move{other, jointB, jointA})
-		Expect(out.Started).To(Equal([]*disruption.Move{jointA}))
-		Expect(out.Deferred).To(ConsistOf(jointB, other))
+		moveA.Score, moveB.Score = 2, 1
+		out := pl.Execute(ctx, []*disruption.Move{other, moveB, moveA})
+		Expect(out.Started).To(Equal([]*disruption.Move{moveA}))
+		Expect(out.Deferred).To(ConsistOf(moveB, other))
 	})
 	It("doesn't run overlapping moves from different plans at the same time", func() {
 		// Two copies execute plans touching the same node concurrently. The executor serializes them.

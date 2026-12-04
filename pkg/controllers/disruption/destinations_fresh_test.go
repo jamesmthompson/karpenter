@@ -69,9 +69,9 @@ var _ = Describe("Destinations after pods leave the destination nodes", func() {
 		ExpectManualBinding(ctx, env.Client, small2, nodes[2])
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
 
-		// The checks' view reads every node, as an execution round's scoring does at the start of a pass.
+		// The checks' view reads every node, as a pass's candidate listing does at its start.
 		checks := disruption.NewChecks(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost)
-		_, err := checks.Reader().Totals(ctx, disruption.EveryPool)
+		_, err := checks.Reader().Candidates(ctx, disruption.GracefulDisruptionClass, nil)
 		Expect(err).ToNot(HaveOccurred())
 
 		// A scale-down removes the big pods from nodes[1] and nodes[2].

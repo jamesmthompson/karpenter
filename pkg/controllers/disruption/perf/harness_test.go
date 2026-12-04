@@ -488,7 +488,7 @@ func (w *world) build(n int, largePending bool) {
 	var objs []client.Object
 	var podObjs []client.Object
 	// In-flight NodeClaims only with PERF_INFLIGHT=1: consolidation won't schedule pods against an uninitialized
-	// NodeClaim, so with them no consolidation acts and the new branch's joint search runs for its whole time budget.
+	// NodeClaim, so with them no consolidation acts.
 	inFlight := lo.Ternary(os.Getenv("PERF_INFLIGHT") == "1", max(1, n/100), 0)
 	pending := max(5, n/20)
 	for i := 0; i < n+inFlight; i++ {

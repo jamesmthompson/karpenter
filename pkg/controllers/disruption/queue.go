@@ -175,7 +175,7 @@ func (q *Queue) Reconcile(ctx context.Context, nodeClaim *v1.NodeClaim) (reconci
 			metrics.ReasonLabel:    strings.ToLower(string(m.Reason())),
 			ConsolidationTypeLabel: m.ConsolidationType(),
 		})
-		stateNodes := lo.Map(m.waiting(), func(c *Candidate, _ int) *state.StateNode { return c.StateNode })
+		stateNodes := lo.Map(m.Sources(), func(c *Candidate, _ int) *state.StateNode { return c.StateNode })
 		multiErr := multierr.Combine(err, state.RequireNoScheduleTaint(ctx, q.kubeClient, false, stateNodes...))
 		multiErr = multierr.Combine(multiErr, state.ClearNodeClaimsCondition(ctx, q.kubeClient, q.clock, v1.ConditionTypeDisruptionReason, stateNodes...))
 		// Log the error
@@ -223,7 +223,7 @@ func (q *Queue) observeDriftOutcome(ctx context.Context, m *Move, succeeded bool
 // waitOrTerminate will wait until launched nodeclaims are ready.
 // Once the replacements are ready, it will terminate the candidates.
 func (q *Queue) waitOrTerminate(ctx context.Context, m *Move) (err error) {
-	launches, sources := m.Launches(), m.waiting()
+	launches, sources := m.Launches(), m.Sources()
 	// We use the number of commands in the queue as a proxy for cloud provider traffic.
 	// As the number of commands increase, we expect more delays and scale the retry duration accordingly.
 	retryDuration := q.GetMaxRetryDuration()
@@ -465,9 +465,8 @@ func (q *Queue) unmarkDisrupted(ctx context.Context, m *Move, err error) error {
 //     NodeClaims, nominating its pods;
 //   - a reboot-node action hands the node to the reboot controller;
 //   - otherwise, step 1 taints the sources; after the move's step-2 checks, step 2 reserves static node counts,
-//     creates the NodeClaims, marks the sources deleting, deletes the in-flight NodeClaims among them (they run
-//     nothing, so they don't wait for the new nodes) and nominates the destinations; then the move is queued to wait
-//     for its new nodes and delete its other sources (step 3).
+//     creates the NodeClaims, marks the sources deleting and nominates the destinations; then the move is queued to
+//     wait for its new nodes and delete its sources (step 3).
 //
 // The executor exec has already checked the step-1 predicate. The step-2 checks read the cluster through exec's
 // reader, so a destinations check claims through exec; with a nil exec (specs) they read through their own Checks.
@@ -535,22 +534,14 @@ func (q *Queue) Start(ctx context.Context, m *Move, exec *Executor) error {
 		// As for the other step-2 failures, the sources' taints and DisruptionReason conditions come off now.
 		return q.unmarkDisrupted(ctx, m, fmt.Errorf("launching replacement nodeclaim, %w", err))
 	}
-	waiting := m.waiting()
+	deleting := m.Sources()
 	// IMPORTANT
 	// We must MarkForDeletion AFTER we launch the replacements and not before
 	// The reason for this is to avoid producing double-launches
 	// If we MarkForDeletion before we create replacements, it's possible for the provisioner
 	// to recognize that it needs to launch capacity for terminating pods, causing us to launch
 	// capacity for these pods twice instead of just once
-	q.cluster.MarkForDeletion(lo.Map(waiting, func(c *Candidate, _ int) string { return c.ProviderID() })...)
-	// An in-flight NodeClaim runs nothing, so it is deleted now. Its pending pods go to the move's new nodes, which
-	// exist by now, so the provisioner doesn't launch for them again. If the delete fails, the NodeClaim comes up
-	// unused, and consolidation reclaims it like any other underutilized node.
-	for _, c := range lo.Filter(m.Sources(), func(c *Candidate, _ int) bool { return c.InFlight() }) {
-		if err := q.deleteSource(ctx, m, c); err != nil {
-			log.FromContext(ctx).Error(err, "failed deleting in-flight nodeclaim", "NodeClaim", klog.KObj(c.NodeClaim))
-		}
-	}
+	q.cluster.MarkForDeletion(lo.Map(deleting, func(c *Candidate, _ int) string { return c.ProviderID() })...)
 
 	// Nominate the existing nodes the move's bind-pod actions place pods on, and emit pod nomination events
 	// We emit all nominations before we exit the disruption loop as
@@ -565,25 +556,16 @@ func (q *Queue) Start(ctx context.Context, m *Move, exec *Executor) error {
 
 	// An action is only performed and pods/nodes are only disrupted after a successful add to the queue
 	defer q.recordDecisionPerformed(m)
-	if len(waiting) == 0 {
-		// Every source was in flight and is deleted: nothing waits for step 3.
-		return nil
-	}
 	q.Lock()
-	for _, c := range waiting {
+	for _, c := range deleting {
 		q.ProviderIDToMove[c.ProviderID()] = m
 	}
 	// IMPORTANT
 	// We are adding the first nodeclaim in the list of sources into the reconciliation queue
 	// This invariant SHOULD NOT be relied on anywhere else besides within this file.
-	q.source <- event.TypedGenericEvent[*v1.NodeClaim]{Object: waiting[0].NodeClaim}
+	q.source <- event.TypedGenericEvent[*v1.NodeClaim]{Object: deleting[0].NodeClaim}
 	q.Unlock()
 	return nil
-}
-
-// waiting are the move's sources that wait for step 3: every source but the in-flight NodeClaims, which step 2 deletes.
-func (m *Move) waiting() []*Candidate {
-	return lo.Reject(m.Sources(), func(c *Candidate, _ int) bool { return c.InFlight() })
 }
 
 func (q *Queue) recordDecisionPerformed(m *Move) {
@@ -626,15 +608,6 @@ func (q *Queue) HasAny(ids ...string) bool {
 	return false
 }
 
-// IsLaunching reports whether a NodeClaim is one a move in the queue launched and is waiting for.
-func (q *Queue) IsLaunching(nodeClaimName string) bool {
-	q.RLock()
-	defer q.RUnlock()
-	return lo.SomeBy(lo.Values(q.ProviderIDToMove), func(m *Move) bool {
-		return lo.SomeBy(m.Launches(), func(r *Replacement) bool { return r.Name == nodeClaimName })
-	})
-}
-
 // For TESTING ONLY
 // This function is not thread safe as it returns pointers to moves.
 // If you edit these moves returned, you can create race conditions.
@@ -646,7 +619,7 @@ func (q *Queue) GetMoves() []*Move {
 
 // completeMove fully clears the queue of all references of a move
 func (q *Queue) completeMove(m *Move) {
-	sources := m.waiting()
+	sources := m.Sources()
 	if !m.succeeded {
 		q.cluster.UnmarkForDeletion(lo.Map(sources, func(c *Candidate, _ int) string { return c.ProviderID() })...)
 	}

@@ -29,8 +29,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/events"
 )
 
-// forNodeAndNodeClaim makes one event for the node and one for its NodeClaim, skipping either that is nil: an
-// in-flight NodeClaim has no Node yet.
+// forNodeAndNodeClaim makes one event for the node and one for its NodeClaim, skipping either that is nil.
 func forNodeAndNodeClaim(node *corev1.Node, nodeClaim *v1.NodeClaim, event func(obj runtime.Object, uid, kind string) events.Event) []events.Event {
 	var out []events.Event
 	if node != nil {

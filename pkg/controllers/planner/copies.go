@@ -33,7 +33,7 @@ import (
 // ProvisioningCopy is the copy of the planner that runs in the provisioner's batch loop. It implements
 // provisioning.Planner, and it is the generator of provisioning moves (disruption.Generator). For each batch it builds
 // the provisioning move from the provisioner's simulation and executes it at once, so pending pods wait exactly as
-// long as they do today. Joint moves that improve on it come later, from the consolidation copy (disruption.Joint).
+// long as they do today.
 type ProvisioningCopy struct {
 	planner *Planner
 }

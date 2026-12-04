@@ -66,7 +66,7 @@ func observed(delay time.Duration) ([]disruption.Method, map[string]*observedMet
 	methods := lo.Map(disruption.NewMethods(ctx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost, disruption.WithDelay(delay)),
 		func(m disruption.Method, _ int) disruption.Method {
 			switch m.ConsolidationType() {
-			case "single", "multi", "joint":
+			case "single", "multi":
 				o := &observedMethod{Method: m}
 				byType[m.ConsolidationType()] = o
 				return o
@@ -154,7 +154,7 @@ var _ = Describe("Execution in rounds", func() {
 		methods, byType := observed(0)
 		ExpectSingletonReconciled(ctx, newController(env.Client, prov, queue, false, methods...))
 		Expect(queue.HasAny(providerID(nodes[0]))).To(BeTrue())
-		for _, t := range []string{"single", "multi", "joint"} {
+		for _, t := range []string{"single", "multi"} {
 			Expect(byType[t].calls).To(BeEmpty(), "%s consolidation generated", t)
 		}
 		Expect(queue.HasAny(providerID(nodes[1])) || queue.HasAny(providerID(nodes[2]))).To(BeFalse())

@@ -29,15 +29,15 @@ var _ = Describe("generationOrder", func() {
 			return lo.Ternary(m.ConsolidationType() == "", "drift", m.ConsolidationType())
 		})
 	}
-	methods := []Method{&Drift{}, &Emptiness{}, &Joint{}, &MultiNodeConsolidation{}, &SingleNodeConsolidation{}}
+	methods := []Method{&Drift{}, &Emptiness{}, &MultiNodeConsolidation{}, &SingleNodeConsolidation{}}
 
 	It("runs the methods without a budget first, then emptiness, then the other budgeted methods in order", func() {
-		Expect(types(&Controller{methods: methods})).To(Equal([]string{"drift", "empty", "joint", "multi", "single"}))
+		Expect(types(&Controller{methods: methods})).To(Equal([]string{"drift", "empty", "multi", "single"}))
 	})
 	It("runs the methods the last pass's budget stopped or didn't reach right after emptiness", func() {
-		c := &Controller{methods: methods, lastGeneration: GenerationOutcome{BudgetHit: true, StoppedIn: []string{"multi"}, NotReached: []string{"single"}}}
-		Expect(types(c)).To(Equal([]string{"drift", "empty", "multi", "single", "joint"}))
+		c := &Controller{methods: methods, lastGeneration: GenerationOutcome{BudgetHit: true, StoppedIn: []string{"single"}}}
+		Expect(types(c)).To(Equal([]string{"drift", "empty", "single", "multi"}))
 		c.lastGeneration = GenerationOutcome{BudgetHit: true, NotReached: []string{"single"}}
-		Expect(types(c)).To(Equal([]string{"drift", "empty", "single", "joint", "multi"}))
+		Expect(types(c)).To(Equal([]string{"drift", "empty", "single", "multi"}))
 	})
 })

@@ -356,11 +356,11 @@ func (e *Executor) run(ctx context.Context, m *Move) error {
 
 func (e *Executor) queue() *Queue { return e.checks.queue }
 
-// reportStopped reports a consolidation or joint move that its predicate stopped before step 3 as today's
+// reportStopped reports a consolidation move that its predicate stopped before step 3 as today's
 // validation failures are: it is counted in FailedValidationsTotal, and its sources get ConsolidationRejected events
 // naming the failing check.
 func (e *Executor) reportStopped(m *Move, err error) {
-	if (m.Kind() != ConsolidationMove && m.Kind() != JointMove) || predicateStep(err) == StepDelete {
+	if m.Kind() != ConsolidationMove || predicateStep(err) == StepDelete {
 		return
 	}
 	FailedValidationsTotal.Inc(map[string]string{ConsolidationTypeLabel: m.ConsolidationType()})

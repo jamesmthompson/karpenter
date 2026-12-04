@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
@@ -48,12 +47,10 @@ const (
 	CheckPods         = "pods"
 	CheckBudget       = "budget"
 	CheckLimits       = "limits"
-	CheckPending      = "pending"
 	CheckDestinations = "destinations"
 	CheckBalanced     = "balanced"
 	CheckBackoff      = "backoff"
 	CheckRebootable   = "rebootable"
-	CheckReadyNoLater = "ready-no-later"
 	CheckStatic       = "static"
 	CheckBreaker      = "unhealthy-breaker"
 	CheckNone         = "not-rechecked"
@@ -123,9 +120,9 @@ func runsBefore(predicate []Check, step Step) bool {
 	return lo.SomeBy(predicate, func(c Check) bool { return lo.Contains(c.Steps, step) })
 }
 
-// Sources: each of the move's sources is still a candidate (Reader.Sources): an existing node is
-// still a candidate of the move's class (no do-not-disrupt pods, PDBs allow eviction, not nominated, not already being
-// disrupted) and filter still accepts it; an in-flight NodeClaim is still in flight with no pods bound to it.
+// Sources: each of the move's sources is still a candidate (Reader.Sources): it is still a candidate of the move's
+// class (no do-not-disrupt pods, PDBs allow eviction, not nominated, not already being disrupted) and filter still
+// accepts it.
 func (ch Checks) Sources(filter CandidateFilter) Check {
 	c := ch.check(CheckSources, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
 		current, err := s.Sources(ctx, m.Sources(), m.Class())
@@ -133,7 +130,7 @@ func (ch Checks) Sources(filter CandidateFilter) Check {
 			return err
 		}
 		for _, cand := range current {
-			if !cand.InFlight() && filter != nil && !filter(ctx, cand) {
+			if filter != nil && !filter(ctx, cand) {
 				return fail("node %s is no longer a candidate", cand.Name())
 			}
 		}
@@ -155,7 +152,7 @@ func (ch Checks) Limits() Check {
 // limit for every static NodeClaim the move launches. Under the executor, the usage includes the NodeClaims other moves
 // created that cluster state doesn't count yet (Executor.launchedUsage), so moves that launch in parallel don't each
 // see the room before the other's launch. It returns a check failure, or the read's error. The limits check and the
-// generators that launch (single-node, multi-node and joint) call it.
+// generators that launch (single-node and multi-node) call it.
 func launchesWithinLimits(ctx context.Context, s *Reader, m *Move) error {
 	for pool, launches := range lo.GroupBy(m.Launches(), func(r *Replacement) string { return r.NodePoolName }) {
 		np, err := s.NodePool(ctx, pool)
@@ -175,24 +172,6 @@ func launchesWithinLimits(ctx context.Context, s *Reader, m *Move) error {
 		}
 	}
 	return nil
-}
-
-// Pending: every pending pod the move binds is still pending.
-func (ch Checks) Pending() Check {
-	c := ch.check(CheckPending, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
-		pods, err := s.PendingPods(ctx)
-		if err != nil {
-			return err
-		}
-		pending := sets.New(lo.Map(pods, func(p *corev1.Pod, _ int) types.UID { return p.UID })...)
-		for _, a := range m.Of(BindPod) {
-			if a.Pending && !pending.Has(a.Pod.UID) {
-				return fail("pending pod %s was bound or deleted", klog.KObj(a.Pod))
-			}
-		}
-		return nil
-	})
-	return c
 }
 
 // Pods, before step 3: the sources are tainted, so the only pods that can have arrived since step 2 tolerate the
@@ -232,39 +211,6 @@ func currentLaunchPrice(pools *nodePools, r *Replacement) float64 {
 		cur, ok := offered[it.Name]
 		return cur, ok
 	}), r.NodeClaim.Requirements)
-}
-
-// ExpectedLaunchTime is how long a new node is expected to take from creation to ready. The ready-no-later check uses
-// the same figure for an in-flight NodeClaim and for the node a joint move would launch in its place, so it cancels
-// out; it is named so that the comparison reads as the readiness estimate it is.
-const ExpectedLaunchTime = 60 * time.Second
-
-// readyNoLater reports whether a node launched at now would be ready no later than an in-flight NodeClaim created at
-// created, within allowance: now + ExpectedLaunchTime <= created + ExpectedLaunchTime + allowance, that is, the
-// NodeClaim is at most allowance old.
-func readyNoLater(created, now time.Time, allowance time.Duration) bool {
-	return !now.Add(ExpectedLaunchTime).After(created.Add(ExpectedLaunchTime).Add(allowance))
-}
-
-// ReadyNoLater, before steps 1 and 2: each in-flight NodeClaim the move cancels would not be ready before the node the
-// move launches in its place, within allowance. The pending pods waiting on the NodeClaim then wait no longer for the
-// joint move's node than they would have for the NodeClaim. Its readiness is estimated as its creation time plus
-// ExpectedLaunchTime, the new node's as now plus the same, so in effect a NodeClaim created more than allowance ago is
-// not cancelled. It reads the clock, so its pass is never stored.
-func (ch Checks) ReadyNoLater(allowance time.Duration) Check {
-	return ch.check(CheckReadyNoLater, beforeSteps1And2, func(_ context.Context, s *Reader, m *Move, _ Step) error {
-		now := ch.clock.Now()
-		for _, src := range m.Sources() {
-			if !src.InFlight() || src.NodeClaim == nil {
-				continue
-			}
-			if created := src.NodeClaim.CreationTimestamp.Time; !readyNoLater(created, now, allowance) {
-				return fail("NodeClaim %s was created %s ago: a node launched now would be ready after it, beyond the %s allowed",
-					src.NodeClaim.Name, now.Sub(created).Round(time.Second), allowance)
-			}
-		}
-		return nil
-	})
 }
 
 // Rebootable, before step 1: each source can still be handed to the reboot controller (rebootableNow).

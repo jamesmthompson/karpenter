@@ -32,7 +32,7 @@ type Priority uint8
 // The bits, from least to most significant.
 const (
 	// PriorityCost is set by the moves made to save cost or to place pending pods at the lowest cost: emptiness,
-	// multi-node and single-node consolidation, joint and provisioning moves.
+	// multi-node and single-node consolidation, and provisioning moves.
 	PriorityCost Priority = 1 << iota
 	// PriorityDrift is set by drift moves.
 	PriorityDrift

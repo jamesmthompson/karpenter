@@ -34,11 +34,10 @@ import (
 	"sigs.k8s.io/karpenter/pkg/events"
 	nodepoolutils "sigs.k8s.io/karpenter/pkg/utils/nodepool"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
-	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
 )
 
 // Reader is how checks and planning read the cluster. It keeps nothing: each method reads cluster state, the API
-// server, the cloud provider and the clock as they are when it is called. A listing (Candidates, Totals, InFlight)
+// server, the cloud provider and the clock as they are when it is called. A listing (Candidates, Totals)
 // reads the nodes, NodePools, PDBs and clock once for all the nodes it lists, so that its entries describe one moment.
 //
 // A reader for checks (Checks.Reader) publishes no events; a reader for planning (Checks.planningReader) publishes the
@@ -177,8 +176,7 @@ func (s *Reader) candidatesOf(ctx context.Context, nodes state.StateNodes, class
 }
 
 // Sources returns the current version of each of a move's sources, in order, or a failure saying why the first that
-// is no longer one isn't. An existing node must still be a candidate of class; an in-flight NodeClaim must still be in
-// flight (InFlight). Like a listing, it reads the NodePools, PDBs and clock once for all the sources.
+// is no longer one isn't: each must still be a candidate of class. Like a listing, it reads the NodePools, PDBs and clock once for all the sources.
 func (s *Reader) Sources(ctx context.Context, srcs []*Candidate, class string) ([]*Candidate, error) {
 	in, err := s.candidateInputs(ctx)
 	if err != nil {
@@ -198,20 +196,7 @@ func (s *Reader) Sources(ctx context.Context, srcs []*Candidate, class string) (
 func (s *Reader) source(ctx context.Context, src *Candidate, class string, in candidateInputs) (*Candidate, error) {
 	sn, ok := s.node(NodeKey(src.StateNode))
 	if !ok {
-		if src.InFlight() {
-			return nil, fail("NodeClaim %s is no longer in flight with no pods bound to it", src.NodeClaim.Name)
-		}
 		return nil, fail("node %s no longer exists", NodeKey(src.StateNode))
-	}
-	if src.InFlight() {
-		cand, err := s.inFlight(ctx, sn, in.pools)
-		if err != nil {
-			return nil, err
-		}
-		if cand == nil || cand.NodeClaim.Name != src.NodeClaim.Name {
-			return nil, fail("NodeClaim %s is no longer in flight with no pods bound to it", src.NodeClaim.Name)
-		}
-		return cand, nil
 	}
 	cand, err := s.candidate(ctx, sn, class, in)
 	if err != nil {
@@ -220,35 +205,21 @@ func (s *Reader) source(ctx context.Context, src *Candidate, class string, in ca
 	return cand, nil
 }
 
-// Totals returns the total cost and disruption cost of each NodePool in pools (every NodePool if none is given) that
-// scope judges, the Balanced score's denominators, computed over the NodePool's nodes, with each node's graceful candidate
-// where it has one. In-flight NodeClaims run nothing yet, so they are left out (poolTotals). This is the one way
-// planning, ordering and the balanced check read NodePool totals.
-func (s *Reader) Totals(ctx context.Context, scope BalancedScope, pools ...string) (map[string]NodePoolTotals, error) {
+// Totals returns the total cost and disruption cost of each NodePool in pools (every NodePool if none is given) with
+// the Balanced policy, the Balanced score's denominators, computed over the NodePool's nodes, with each node's
+// graceful candidate where it has one. This is the one way planning and the balanced check read NodePool totals.
+func (s *Reader) Totals(ctx context.Context, pools ...string) (map[string]NodePoolTotals, error) {
 	in, err := s.candidateInputs(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var inPool func(string) bool
-	if listed := sets.New(pools...); len(pools) > 0 || scope != EveryPool {
-		inPool = func(pool string) bool {
-			np, ok := in.pools.byName[pool]
-			return (len(pools) == 0 || listed.Has(pool)) && (scope == EveryPool || ok && scope.Judges(np))
-		}
+	listed := sets.New(pools...)
+	inPool := func(pool string) bool {
+		np, ok := in.pools.byName[pool]
+		return (len(pools) == 0 || listed.Has(pool)) && ok && np.Spec.Disruption.ConsolidationPolicy.IsBalanced()
 	}
-	nodes := s.nodes()
-	if inPool != nil {
-		nodes = lo.Filter(nodes, func(n *state.StateNode, _ int) bool { return inPool(n.Labels()[v1.NodePoolLabelKey]) })
-	}
-	inFlight, err := s.inFlightOf(ctx, nodes, in.pools)
-	if err != nil {
-		return nil, err
-	}
-	totals := poolTotals(ctx, s.candidatesOf(ctx, nodes, GracefulDisruptionClass, nil, in), nodes, inFlight, s.ch.clusterCost)
-	if inPool != nil {
-		totals = lo.PickBy(totals, func(p string, _ NodePoolTotals) bool { return inPool(p) })
-	}
-	return totals, nil
+	nodes := lo.Filter(s.nodes(), func(n *state.StateNode, _ int) bool { return inPool(n.Labels()[v1.NodePoolLabelKey]) })
+	return poolTotals(ctx, s.candidatesOf(ctx, nodes, GracefulDisruptionClass, nil, in), nodes, s.ch.clusterCost), nil
 }
 
 // NodePods returns the pods bound to a node, shared with the informer cache (StateNode.SharedPods): read them only.
@@ -258,53 +229,6 @@ func (s *Reader) NodePods(ctx context.Context, sn *state.StateNode) ([]*corev1.P
 		return nil, fmt.Errorf("listing pods on %s, %w", sn.Name(), err)
 	}
 	return pods, nil
-}
-
-// inFlight returns the node's in-flight candidate, or nil if it isn't one (InFlight).
-func (s *Reader) inFlight(ctx context.Context, sn *state.StateNode, pools *nodePools) (*Candidate, error) {
-	if !sn.Managed() || sn.Initialized() || sn.Deleted() || sn.MarkedForDeletion() || s.ch.queue.IsLaunching(sn.NodeClaim.Name) {
-		return nil, nil
-	}
-	np := pools.byName[sn.Labels()[v1.NodePoolLabelKey]]
-	if np == nil {
-		return nil, nil
-	}
-	if ok, _ := consolidationAllowed(np); !ok {
-		return nil, nil
-	}
-	pods, err := s.NodePods(ctx, sn)
-	if err != nil {
-		return nil, err
-	}
-	if lo.SomeBy(pods, podutils.IsReschedulable) {
-		return nil, nil
-	}
-	return NewInFlightCandidate(ctx, sn, np, pools.instanceTypes[np.Name]), nil
-}
-
-// InFlight returns the in-flight NodeClaims a joint move may cancel: NodeClaims in a dynamic NodePool with
-// consolidation enabled that haven't initialized, aren't deleting, aren't the replacement of a move in the queue, and
-// have no reschedulable pod bound to them. Cancelling one evicts nothing.
-func (s *Reader) InFlight(ctx context.Context) ([]*Candidate, error) {
-	pools, err := s.nodePools(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return s.inFlightOf(ctx, s.nodes(), pools)
-}
-
-func (s *Reader) inFlightOf(ctx context.Context, nodes state.StateNodes, pools *nodePools) ([]*Candidate, error) {
-	var out []*Candidate
-	for _, sn := range nodes {
-		c, err := s.inFlight(ctx, sn, pools)
-		if err != nil {
-			return nil, err
-		}
-		if c != nil {
-			out = append(out, c)
-		}
-	}
-	return out, nil
 }
 
 // PendingPods returns the pods waiting for a node, as the provisioner lists them for its simulations.

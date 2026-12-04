@@ -90,8 +90,8 @@ type ControllerOptions struct {
 	parallelGeneration *bool
 }
 
-// WithParallelGeneration sets whether the budgeted methods (emptiness, joint, multi-node and single-node
-// consolidation) generate at once (the default) or one after the other.
+// WithParallelGeneration sets whether the second round's methods (multi-node and single-node consolidation) generate
+// at once (the default) or one after the other.
 func WithParallelGeneration(parallel bool) option.Function[ControllerOptions] {
 	return func(o *ControllerOptions) {
 		o.parallelGeneration = &parallel
@@ -145,11 +145,11 @@ func NewController(ctx context.Context, clk clock.Clock, kubeClient client.Clien
 	}
 }
 
-// NewMethods returns the disruption methods in the order the controller generates their moves. Emptiness, joint,
+// NewMethods returns the disruption methods in the order the controller generates their moves. Emptiness,
 // multi-node and single-node consolidation share the pass's generation budget, cheapest first (generationOrder). The
 // order doesn't decide priority: every method's moves go into one plan, which ExecutionOrder ranks by the priority bits each method
 // declares (order.go), and complete ties are broken by move ID. methodOpts apply to the consolidation methods
-// (emptiness, multi-node and single-node consolidation) and the joint generator.
+// (emptiness, multi-node and single-node consolidation).
 func NewMethods(ctx context.Context, clk clock.Clock, cluster *state.Cluster, kubeClient client.Client, provisioner *provisioning.Provisioner, cp cloudprovider.CloudProvider, recorder events.Recorder, queue *Queue, clusterCost *cost.ClusterCost, methodOpts ...option.Function[MethodOptions]) []Method {
 	c := MakeConsolidation(clk, cluster, kubeClient, provisioner, cp, recorder, queue)
 	c.clusterCost = clusterCost
@@ -168,8 +168,6 @@ func NewMethods(ctx context.Context, clk clock.Clock, cluster *state.Cluster, ku
 		// Delete empty nodes across all consolidation policies (WhenEmpty, WhenEmptyOrUnderutilized, Balanced). The
 		// cheapest of the budgeted methods, so it generates first.
 		NewEmptiness(c, methodOpts...),
-		// Cancel in-flight NodeClaims together with underutilized nodes, and launch one node for both their pods.
-		NewJoint(c, methodOpts...),
 		// Attempt to identify multiple NodeClaims that we can consolidate simultaneously to reduce pod churn
 		NewMultiNodeConsolidation(c, methodOpts...),
 		// And finally fall back our single NodeClaim consolidation to further reduce cluster cost.
@@ -237,7 +235,7 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 
 // reconcileMoves generates every method's moves and executes them in two rounds. The first round is the moves of
 // the methods without a generation budget (repair, static drift, drift) and of emptiness, the cheapest: it starts
-// executing as soon as they are generated. Joint, multi-node and single-node consolidation then generate while the
+// executing as soon as they are generated. Multi-node and single-node consolidation then generate while the
 // first round executes, against the disruption budget the first round's moves leave in each NodePool
 // (generateFrom), and their moves are the second round. Each round is ranked by ExecutionOrder, priority bits first;
 // a second-round move that shares a node or pod with a first-round move is deferred, and the first round's moves get
@@ -510,8 +508,8 @@ func (c *Controller) checks() Checks {
 	return NewChecks(c.clock, c.cluster, c.kubeClient, c.provisioner, c.cloudProvider, c.recorder, c.queue, c.clusterCost)
 }
 
-// budgeted reports whether a method shares the pass's generation budget: emptiness, joint, multi-node and
-// single-node consolidation, the methods with a consolidation type.
+// budgeted reports whether a method shares the pass's generation budget: emptiness, multi-node and single-node
+// consolidation, the methods with a consolidation type.
 func budgeted(m Method) bool { return m.ConsolidationType() != "" }
 
 // generationOrder is the order the pass generates in: the methods without a budget in their order, then emptiness,

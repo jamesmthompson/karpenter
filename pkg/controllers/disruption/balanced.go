@@ -45,16 +45,7 @@ type NodePoolTotals struct {
 // For candidate nodes, we use the accurate RescheduleDisruptionCost already
 // computed from pod objects. For non-candidate nodes, we use the exact
 // disruption cost maintained incrementally on StateNode.
-//
-// The totals describe each pool as it runs now: the in-flight NodeClaims a joint move may cancel (Reader.InFlight)
-// run nothing yet, so they add neither cost nor disruption cost. A move that cancels one still counts its price in its
-// savings, the cost its provisioning move would otherwise add to the pool.
-func poolTotals(_ context.Context, allCandidates []*Candidate, allNodes []*state.StateNode, inFlight []*Candidate, clusterCost *cost.ClusterCost) map[string]NodePoolTotals {
-	inFlightByName := lo.KeyBy(inFlight, func(c *Candidate) string { return c.NodeClaim.Name })
-	allNodes = lo.Reject(allNodes, func(n *state.StateNode, _ int) bool {
-		_, ok := inFlightByName[lo.FromPtr(n.NodeClaim).Name]
-		return n.NodeClaim != nil && ok
-	})
+func poolTotals(_ context.Context, allCandidates []*Candidate, allNodes []*state.StateNode, clusterCost *cost.ClusterCost) map[string]NodePoolTotals {
 	// Build candidate lookup by node name for O(1) access.
 	candidateByName := make(map[string]*Candidate, len(allCandidates))
 	for _, c := range allCandidates {
@@ -99,10 +90,7 @@ func poolTotals(_ context.Context, allCandidates []*Candidate, allNodes []*state
 	for name, a := range accum {
 		totalCost := a.totalCostFallback
 		if clusterCost != nil {
-			// ClusterCost tracks every launched NodeClaim, in-flight ones included.
-			if cc := clusterCost.GetNodepoolCost(a.nodePool) - SumPrice(lo.Filter(inFlight, func(c *Candidate, _ int) bool {
-				return c.NodePool.Name == name
-			})); cc > 0 {
+			if cc := clusterCost.GetNodepoolCost(a.nodePool); cc > 0 {
 				totalCost = cc
 			}
 		}
@@ -140,7 +128,7 @@ func EvaluateBalancedMove(ctx context.Context, cmd *Move, nodePoolTotals map[str
 		return false, nil
 	}
 	pools := poolShares(cmd.Sources())
-	allApproved, perPool, _ := BalancedVerdict(cmd.Savings(), cmd.Sources(), nodePoolTotals, BalancedOnly)
+	allApproved, perPool, _ := BalancedVerdict(cmd.Savings(), cmd.Sources(), nodePoolTotals)
 	for poolName, result := range perPool {
 		share := pools[poolName]
 		totals := nodePoolTotals[poolName]
@@ -162,29 +150,14 @@ func EvaluateBalancedMove(ctx context.Context, cmd *Move, nodePoolTotals map[str
 	return allApproved, perPool
 }
 
-// BalancedScope is which NodePools a move's Balanced score is judged in: the Balanced ones (BalancedOnly, the
-// consolidation methods), or every NodePool it deletes from (EveryPool, joint moves, as the paper's stage 3 does). A
-// generator's approval and its moves' balanced check use the same scope.
-type BalancedScope int
-
-const (
-	BalancedOnly BalancedScope = iota
-	EveryPool
-)
-
-// Judges reports whether the scope judges a move in np.
-func (s BalancedScope) Judges(np *v1.NodePool) bool {
-	return s == EveryPool || np.Spec.Disruption.ConsolidationPolicy.IsBalanced()
-}
-
 // BalancedVerdict is the Balanced rule, the one place it is written. It scores a move that saves savings by deleting
-// sources in each NodePool scope judges, against totals, and approves it if every one of them approves; a move judged in
+// sources in each of their NodePools with the Balanced policy, against totals, and approves it if every one of them approves; a move judged in
 // no NodePool is approved. savings and sources are the move's as the caller reads them: planned for a generator, current
 // for the check. It also returns the scores and the lowest one (0 if none).
-func BalancedVerdict(savings float64, sources []*Candidate, totals map[string]NodePoolTotals, scope BalancedScope) (bool, map[string]ScoreResult, float64) {
+func BalancedVerdict(savings float64, sources []*Candidate, totals map[string]NodePoolTotals) (bool, map[string]ScoreResult, float64) {
 	pools := poolShares(sources)
 	scores := lo.PickBy(ScorePools(savings, sources, totals), func(pool string, _ ScoreResult) bool {
-		return scope.Judges(pools[pool].nodePool)
+		return pools[pool].nodePool.Spec.Disruption.ConsolidationPolicy.IsBalanced()
 	})
 	return lo.EveryBy(lo.Values(scores), func(r ScoreResult) bool { return r.Approved() }), scores, lowestScore(scores)
 }
@@ -304,15 +277,15 @@ func emitMultiNodeEvents(recorder events.Recorder, cmd *Move, perPoolResults map
 // canPassThreshold reports whether a candidate's best case, deleting it, passes BalancedVerdict: a delete saves the
 // candidate's whole price, the upper bound on any move's score, so if it fails no replacement passes.
 func canPassThreshold(c *Candidate, totals map[string]NodePoolTotals) bool {
-	approved, _, _ := BalancedVerdict(c.Price, []*Candidate{c}, totals, BalancedOnly)
+	approved, _, _ := BalancedVerdict(c.Price, []*Candidate{c}, totals)
 	return approved
 }
 
-// Balanced: the move's savings, computed from current prices, still pass BalancedVerdict in scope against the
-// NodePools' current totals, with its sources' current disruption cost (a source that lost pods disrupts less).
-func (ch Checks) Balanced(scope BalancedScope) Check {
+// Balanced: the move's savings, computed from current prices, still pass BalancedVerdict against the NodePools'
+// current totals, with its sources' current disruption cost (a source that lost pods disrupts less).
+func (ch Checks) Balanced() Check {
 	c := ch.check(CheckBalanced, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
-		approved, score, err := balancedScore(ctx, s, m, scope)
+		approved, score, err := balancedScore(ctx, s, m)
 		if err != nil {
 			return err
 		}
@@ -326,8 +299,8 @@ func (ch Checks) Balanced(scope BalancedScope) Check {
 
 // balancedScore is BalancedVerdict for the balanced check: current sources, savings from current prices, and the
 // current totals of the move's NodePools. It reports whether the move is approved and its lowest score.
-func balancedScore(ctx context.Context, s *Reader, m *Move, scope BalancedScope) (bool, float64, error) {
-	totals, err := s.Totals(ctx, scope, lo.Keys(poolShares(m.Sources()))...)
+func balancedScore(ctx context.Context, s *Reader, m *Move) (bool, float64, error) {
+	totals, err := s.Totals(ctx, lo.Keys(poolShares(m.Sources()))...)
 	if err != nil {
 		return false, 0, err
 	}
@@ -340,6 +313,6 @@ func balancedScore(ctx context.Context, s *Reader, m *Move, scope BalancedScope)
 		return false, 0, err
 	}
 	savings := SumPrice(sources) - lo.SumBy(m.Launches(), func(r *Replacement) float64 { return currentLaunchPrice(pools, r) })
-	approved, _, lowest := BalancedVerdict(savings, sources, totals, scope)
+	approved, _, lowest := BalancedVerdict(savings, sources, totals)
 	return approved, lowest, nil
 }

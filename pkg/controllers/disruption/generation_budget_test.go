@@ -101,7 +101,7 @@ var _ = Describe("Generation budget", func() {
 		c := budgetedController(time.Second)
 		ExpectSingletonReconciled(ctx, c)
 		Expect(c.LastGeneration()).To(Equal(disruption.GenerationOutcome{BudgetHit: true,
-			NotReached: []string{"empty", "joint", "multi", "single"}}))
+			NotReached: []string{"empty", "multi", "single"}}))
 		expectCounter("generation-budget-hit", 1)
 		moves := queue.GetMoves()
 		Expect(moves).To(HaveLen(1))

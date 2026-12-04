@@ -101,15 +101,14 @@ func NodeKey(n *state.StateNode) string {
 	return "node/" + n.Name()
 }
 
-// Generator is what made a move: a disruption method, the joint generator or the provisioning copy. A move keeps a
+// Generator is what made a move: a disruption method or the provisioning copy. A move keeps a
 // reference to it and asks it for the facts every move it makes shares.
 type Generator interface {
 	// Reason is the disruption reason the moves' deletions are budgeted against. Provisioning moves have none.
 	Reason() v1.DisruptionReason
 	// Class is the disruption class the moves' sources are checked with (graceful, eventual or repair).
 	Class() string
-	// ConsolidationType labels consolidation and joint moves' metrics: "empty", "single", "multi" or "joint"; "" for
-	// other moves.
+	// ConsolidationType labels consolidation moves' metrics: "empty", "single" or "multi"; "" for other moves.
 	ConsolidationType() string
 	// Priority is the bits the moves set in their priority vector (order.go).
 	Priority() Priority
@@ -125,8 +124,6 @@ const (
 	ProvisioningMove MoveKind = "provisioning"
 	// ConsolidationMove deletes or replaces nodes to save cost.
 	ConsolidationMove MoveKind = "consolidation"
-	// JointMove adds nodes, deletes nodes, and binds both pending pods and the replacements of evicted pods.
-	JointMove MoveKind = "joint"
 	// DisruptionMove deletes, replaces or reboots nodes for a reason other than cost (drift, repair).
 	DisruptionMove MoveKind = "disruption"
 )
@@ -176,7 +173,7 @@ func (m *Move) Reason() v1.DisruptionReason { return m.Generator.Reason() }
 // Class is the disruption class the move's sources are checked with (its generator's).
 func (m *Move) Class() string { return m.Generator.Class() }
 
-// ConsolidationType labels consolidation and joint moves' metrics (its generator's).
+// ConsolidationType labels consolidation moves' metrics (its generator's).
 func (m *Move) ConsolidationType() string { return m.Generator.ConsolidationType() }
 
 // Priority is the move's priority vector (its generator's).
@@ -279,8 +276,6 @@ func (m *Move) Kind() MoveKind {
 	switch {
 	case len(m.Sources()) == 0:
 		return ProvisioningMove
-	case m.PlacesPendingPods():
-		return JointMove
 	case m.Priority()&PriorityCost != 0:
 		return ConsolidationMove
 	default:
@@ -324,8 +319,8 @@ func (m *Move) Results() pscheduling.Results {
 
 // LaunchPrice is the hourly price a new NodeClaim is expected to launch at: its cheapest launchable offering compatible
 // with its requirements, across all its instance types. A NodeClaim with no such offering contributes 0. It is the one
-// price formula for new nodes: savings, joint moves and the balanced check (with the instance types the NodePool
-// offers now) all use it.
+// price formula for new nodes: savings and the balanced check (with the instance types the NodePool offers now) both
+// use it.
 func LaunchPrice(nc *pscheduling.NodeClaim) float64 {
 	return cheapestLaunch(nc.InstanceTypeOptions, nc.Requirements)
 }
@@ -353,8 +348,7 @@ func SumPrice(candidates []*Candidate) float64 {
 	return lo.SumBy(candidates, func(c *Candidate) float64 { return c.Price })
 }
 
-// SumDisruptionCost sums the disruption cost of deleting candidates: for each node, 1.0 plus its pods' eviction costs;
-// 0 for an in-flight NodeClaim, which runs nothing.
+// SumDisruptionCost sums the disruption cost of deleting candidates: for each node, 1.0 plus its pods' eviction costs.
 func SumDisruptionCost(candidates []*Candidate) float64 {
 	return lo.SumBy(candidates, func(c *Candidate) float64 { return c.RescheduleDisruptionCost })
 }
@@ -474,8 +468,7 @@ func (m *Move) SourceNodeNames() []string {
 func (m *Move) SourceCost() float64 { return SumPrice(m.Sources()) }
 
 // Savings is the expected hourly saving of the move's actions: its sources' price minus its launches' price
-// (LaunchCost). An in-flight NodeClaim's price counts like any other source's: cancelling it recovers what launching
-// it would cost. A reboot keeps the instance, so it saves nothing. It is computed once, from the prices at
+// (LaunchCost). A reboot keeps the instance, so it saves nothing. It is computed once, from the prices at
 // generation, the first time it is asked for, and again after keepSources drops sources; a generator must not change
 // the move's launches after that. It orders and reports moves; the balanced check computes the savings it judges from
 // current prices.

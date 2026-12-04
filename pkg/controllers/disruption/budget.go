@@ -28,8 +28,8 @@ import (
 // DefaultGenerationBudget is how long consolidation generation may take in one pass, by default.
 const DefaultGenerationBudget = 30 * time.Second
 
-// generationBudget is one pass's time budget for consolidation generation: emptiness, joint, multi-node and
-// single-node consolidation (budgeted). The controller starts it before the first of them generates; a method that
+// generationBudget is one pass's time budget for consolidation generation: emptiness, multi-node and single-node
+// consolidation (budgeted). The controller starts it before the first of them generates; a method that
 // finds it spent stops where it is and reports that (stop). Generation is read from the context, so a method called
 // outside a pass (tests, the benchmark's direct calls) has no budget.
 type generationBudget struct {

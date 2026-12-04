@@ -55,38 +55,15 @@ const (
 	RepairDisruptionClass = "repair"
 )
 
-// MethodOptions configure the consolidation methods and the joint generator.
+// MethodOptions configure the consolidation methods.
 type MethodOptions struct {
-	delay           *time.Duration
-	maxJointSources *int
-	// jointReadyAllowance is the joint moves' ready-no-later allowance.
-	jointReadyAllowance *time.Duration
-}
-
-// DefaultJointReadyAllowance is how much later than an in-flight NodeClaim a joint move's new node may be ready, by
-// default (WithJointReadyAllowance).
-const DefaultJointReadyAllowance = 5 * time.Second
-
-// WithJointReadyAllowance replaces how much later than an in-flight NodeClaim a joint move's new node may be ready
-// (DefaultJointReadyAllowance): in effect, how old an in-flight NodeClaim a joint move may cancel.
-func WithJointReadyAllowance(d time.Duration) option.Function[MethodOptions] {
-	return func(o *MethodOptions) {
-		o.jointReadyAllowance = &d
-	}
+	delay *time.Duration
 }
 
 // WithDelay replaces how long a consolidation method's moves wait before they are first checked (15 seconds).
 func WithDelay(d time.Duration) option.Function[MethodOptions] {
 	return func(o *MethodOptions) {
 		o.delay = &d
-	}
-}
-
-// WithMaxJointSources replaces the most nodes a joint move deletes, its in-flight NodeClaim included (8). How long the
-// joint generator searches is bounded only by the pass's generation budget.
-func WithMaxJointSources(maxSources int) option.Function[MethodOptions] {
-	return func(o *MethodOptions) {
-		o.maxJointSources = &maxSources
 	}
 }
 
@@ -136,43 +113,6 @@ type Candidate struct {
 	RepairPolicyResult health.RepairResult
 	// RebootEscalated reports that recent reboot history converted a reboot decision to replacement.
 	RebootEscalated bool
-	// inFlight marks a NodeClaim that hasn't initialized and has no pods bound to it (NewInFlightCandidate).
-	inFlight bool
-}
-
-// InFlight reports whether the candidate is an in-flight NodeClaim rather than a node. Deleting it evicts nothing, so
-// the queue deletes it as soon as the move's new NodeClaims are created, without waiting for them to initialize.
-func (c *Candidate) InFlight() bool { return c.inFlight }
-
-// NewInFlightCandidate makes a candidate of an in-flight NodeClaim in nodePool, for a joint move to cancel. Its price
-// is its instance's price once it has launched, and before that the price it is expected to launch at: the cheapest
-// launchable offering its requirements allow, the price the provisioning move that created it paid (LaunchPrice). It
-// runs no pods, so its disruption cost is 0.
-func NewInFlightCandidate(ctx context.Context, node *state.StateNode, nodePool *v1.NodePool, instanceTypes map[string]*cloudprovider.InstanceType) *Candidate {
-	instanceType := instanceTypes[node.Labels()[corev1.LabelInstanceTypeStable]]
-	price, ok := 0.0, false
-	if instanceType != nil {
-		price, ok = cloudprovider.PriceNodeClaim(ctx, node.NodeClaim, instanceType)
-	}
-	if !ok {
-		reqs := scheduling.NewNodeSelectorRequirementsWithMinValues(node.NodeClaim.Spec.Requirements...)
-		offerings := lo.FlatMap(lo.Values(instanceTypes), func(it *cloudprovider.InstanceType, _ int) []*cloudprovider.Offering {
-			if !reqs.IsCompatible(it.Requirements, scheduling.AllowUndefinedWellKnownLabels) {
-				return nil
-			}
-			return it.Offerings.Launchable().Compatible(reqs)
-		})
-		price = lo.TernaryF(len(offerings) > 0, func() float64 { return cloudprovider.Offerings(offerings).Cheapest().Price }, func() float64 { return 0 })
-	}
-	return &Candidate{
-		StateNode:    node,
-		instanceType: instanceType,
-		NodePool:     nodePool,
-		capacityType: node.Labels()[v1.CapacityTypeLabelKey],
-		zone:         node.Labels()[corev1.LabelTopologyZone],
-		Price:        price,
-		inFlight:     true,
-	}
 }
 
 // ScoreResult holds the three values needed to decide whether a move passes.

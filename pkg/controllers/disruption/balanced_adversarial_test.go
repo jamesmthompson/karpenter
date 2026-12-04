@@ -55,7 +55,7 @@ var _ = Describe("Adversarial", func() {
 			makeCandidate("node-good-2", np, normalIT, []*corev1.Pod{pod}),
 		}
 
-		totals := poolTotals(context.Background(), candidates, candidateNodes(candidates), nil, nil)
+		totals := poolTotals(context.Background(), candidates, candidateNodes(candidates), nil)
 		poolTotals := totals[np.Name]
 
 		// NaN should not propagate into totals.
@@ -96,7 +96,7 @@ var _ = Describe("Adversarial", func() {
 		}
 
 		allCandidates := append(poolACandidates, poolBCandidates...)
-		nodePoolTotals := poolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil, nil)
+		nodePoolTotals := poolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil)
 
 		// Command deletes the heavy node from pool A and one node from pool B.
 		cmd := testMove{
@@ -182,7 +182,7 @@ var _ = Describe("Adversarial", func() {
 		// Pool has exactly 1 node
 		candidate := makeCandidate("only-node", np, it, []*corev1.Pod{pod})
 		allCandidates := []*Candidate{candidate}
-		nodePoolTotals := poolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil, nil)
+		nodePoolTotals := poolTotals(context.Background(), allCandidates, candidateNodes(allCandidates), nil)
 
 		// DELETE the only node
 		cmd := testMove{

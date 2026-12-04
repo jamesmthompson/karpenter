@@ -21,7 +21,6 @@ package planner_test
 
 import (
 	"context"
-	"fmt"
 	"regexp"
 	"sync/atomic"
 	"time"
@@ -39,7 +38,6 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
-	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	karpevents "sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/test"
@@ -126,165 +124,21 @@ var _ = Describe("Churn", func() {
 		ExpectApplied(ctx, env.Client, podP)
 	})
 
-	It("launches N for P at once, then cancels N and deletes A with a joint move, so only one node launches", func() {
+	It("launches N for P at once, and consolidation leaves N alone while it is in flight", func() {
 		// Provisioning first: the batch's provisioning move launches N for P, exactly as today.
 		planProvisioning()
 		Expect(queue.GetMoves()).To(BeEmpty())
 		ncs := ExpectNodeClaims(ctx, env.Client)
 		Expect(ncs).To(HaveLen(2))
 		ncN, _ := lo.Find(ncs, func(nc *v1.NodeClaim) bool { return nc.Name != ncA.Name })
-		// N launches but hasn't initialized, and P hasn't bound to it: N is in flight.
-		ncN, _ = ExpectNodeClaimDeployedAndStateUpdated(ctx, env.Client, cluster, cloudProvider, ncN)
-
-		// The consolidation pass's joint generator cancels N and deletes A, and launches C for P and A's pods.
-		runDisruption()
-		cmds := queue.GetMoves()
-		Expect(cmds).To(HaveLen(1))
-		cmd := cmds[0]
-		Expect(cmd.ConsolidationType()).To(Equal(disruption.JointConsolidationType))
-		Expect(cmd.Kind()).To(Equal(disruption.JointMove))
-		Expect(cmd.Reason()).To(Equal(v1.DisruptionReasonUnderutilized))
-		Expect(lo.Map(cmd.Sources(), func(c *disruption.Candidate, _ int) string { return c.NodeClaim.Name })).To(ConsistOf(ncN.Name, ncA.Name))
-		Expect(cmd.Launches()).To(HaveLen(1))
-		Expect(names(cmd.Launches()[0].InstanceTypeOptions)).To(Equal([]string{memory4x32.Name}),
-			"general-8x32 costs as much as A and N together, so the savings cap drops it")
-		Expect(podNames(cmd.Launches()[0].Pods)).To(ConsistOf(podP.Name, aPods[0].Name, aPods[1].Name))
-		// The joint move's savings are its sources' price, N's included, minus C's. N runs nothing, so it adds no
-		// disruption cost to the move, and neither cost nor disruption cost to the pool's totals: A is the whole pool.
-		// The Balanced score is then (savings / A's price) / (A's disruption / A's disruption).
-		Expect(cmd.Savings()).To(BeNumerically("~", priceOf(general4x16)+priceOf(general4x16)-priceOf(memory4x32), 1e-9))
-		Expect(cmd.DisruptionCost()).To(Equal(lo.SumBy(cmd.Sources(), func(c *disruption.Candidate) float64 {
-			return lo.Ternary(c.InFlight(), 0, c.RescheduleDisruptionCost)
-		})))
-		// The move started, so its balanced check passed; its score is this.
-		score := cmd.Savings() / priceOf(general4x16)
-		Expect(score).To(BeNumerically(">=", 0.5), "the joint move passes the Balanced check in every NodePool")
-		AddReportEntry("churn score", fmt.Sprintf("savings %.3f/h, pool cost %.3f/h, score %.4f, threshold 0.5", cmd.Savings(), priceOf(general4x16), score))
-		// N ran nothing, so it was deleted as soon as C was created; A waits for C.
-		ExpectNodeClaimsCascadeDeletion(ctx, env.Client, ncN)
-		ExpectNotFound(ctx, env.Client, ncN)
-		Expect(ExpectStateNodeExists(cluster, nodeA).MarkedForDeletion()).To(BeTrue())
-
-		// Once C launches, the next provisioning pass places P (and A's pods, which are now on a deleting node) on C,
-		// which is in flight, and launches nothing.
-		ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(ncN))
-		ncsC, nsC := expectReplacementsLaunched(cmd)
-		results, err := prov.Simulate(ctx)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(results.NewNodeClaims).To(BeEmpty())
-		Expect(podNames(lo.FlatMap(results.ExistingNodes, func(en *pscheduling.ExistingNode, _ int) []*corev1.Pod { return en.Pods }))).To(ContainElement(podP.Name))
-
-		// Step 3: C initializes and the queue deletes A. P was pending throughout, so only A's two pods are evicted.
-		expectInitialized(ncsC, nsC)
-		ExpectObjectReconciled(ctx, env.Client, queue, ncA)
-		ExpectNodeClaimsCascadeDeletion(ctx, env.Client, ncA)
-		ExpectNotFound(ctx, env.Client, ncA)
-		Expect(ExpectPodExists(ctx, env.Client, podP.Name, podP.Namespace).Spec.NodeName).To(BeEmpty(), "P was never bound, so never evicted")
-		// Only one node runs in the end: C. N was cancelled before it initialized.
-		Expect(lo.Map(ExpectNodeClaims(ctx, env.Client), func(nc *v1.NodeClaim, _ int) string { return nc.Name })).To(ConsistOf(cmd.Launches()[0].Name))
-
-		AddReportEntry("churn", fmt.Sprintf("provisioning launches N; joint move cancels N, deletes A, launches %s; %d evictions; today: 2 launches, 3 evictions",
-			memory4x32.Name, len(aPods)))
-	})
-
-	It("cancels an in-flight N that has launched but has no Node yet, and runs the joint move to the end", func() {
-		planProvisioning()
-		ncN, _ := lo.Find(ExpectNodeClaims(ctx, env.Client), func(nc *v1.NodeClaim) bool { return nc.Name != ncA.Name })
-		// N has launched an instance but no Node has registered for it.
-		ncN, err := ExpectNodeClaimDeployedNoNode(ctx, env.Client, cloudProvider, ncN)
-		Expect(err).ToNot(HaveOccurred())
-		cluster.UpdateNodeClaim(ncN)
-		Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(1), "only A has a Node")
-
-		runDisruption()
-		cmds := queue.GetMoves()
-		Expect(cmds).To(HaveLen(1))
-		cmd := cmds[0]
-		Expect(cmd.Kind()).To(Equal(disruption.JointMove))
-		inFlight, ok := lo.Find(cmd.Sources(), func(c *disruption.Candidate) bool { return c.InFlight() })
-		Expect(ok).To(BeTrue())
-		Expect(inFlight.Node).To(BeNil())
-		Expect(inFlight.NodeClaim.Name).To(Equal(ncN.Name))
-		ExpectNodeClaimsCascadeDeletion(ctx, env.Client, ncN)
-		ExpectNotFound(ctx, env.Client, ncN)
-		// N's Terminating event names only its NodeClaim, since it has no Node.
-		Expect(lo.Filter(recorder.Events(), func(e karpevents.Event, _ int) bool {
-			return e.Reason == karpevents.DisruptionTerminating && e.InvolvedObject == nil
-		})).To(BeEmpty())
-
-		// Step 3: C launches and initializes, and the queue deletes A.
-		ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(ncN))
-		ncsC, nsC := expectReplacementsLaunched(cmd)
-		expectInitialized(ncsC, nsC)
-		ExpectObjectReconciled(ctx, env.Client, queue, ncA)
-		ExpectNodeClaimsCascadeDeletion(ctx, env.Client, ncA)
-		ExpectNotFound(ctx, env.Client, ncA)
-		Expect(lo.Map(ExpectNodeClaims(ctx, env.Client), func(nc *v1.NodeClaim, _ int) string { return nc.Name })).To(ConsistOf(cmd.Launches()[0].Name))
-	})
-
-	It("doesn't cancel an in-flight N created longer ago than the ready-no-later allowance, and still cancels a fresh one", func() {
-		planProvisioning()
-		ncN, _ := lo.Find(ExpectNodeClaims(ctx, env.Client), func(nc *v1.NodeClaim) bool { return nc.Name != ncA.Name })
-		ncN, _ = ExpectNodeClaimDeployedAndStateUpdated(ctx, env.Client, cluster, cloudProvider, ncN)
-
-		// N is older than the allowance: a node launched now would be ready after N, so P would wait longer.
-		env.Clock.Step(disruption.DefaultJointReadyAllowance + time.Second)
-		runDisruption()
-		Expect(lo.Filter(queue.GetMoves(), func(m *disruption.Move, _ int) bool { return m.Kind() == disruption.JointMove })).To(BeEmpty())
-		ExpectExists(ctx, env.Client, ncN)
-
-		// Within the allowance, N is still cancelled.
-		env.Clock.SetTime(ncN.CreationTimestamp.Add(disruption.DefaultJointReadyAllowance - time.Second))
-		runDisruption()
-		joint := lo.Filter(queue.GetMoves(), func(m *disruption.Move, _ int) bool { return m.Kind() == disruption.JointMove })
-		Expect(joint).To(HaveLen(1))
-		Expect(lo.Map(joint[0].Sources(), func(c *disruption.Candidate, _ int) string { return c.NodeClaim.Name })).To(ContainElement(ncN.Name))
-	})
-
-	It("stops a joint move at step 1 if N ages past the ready-no-later allowance after the move was generated", func() {
-		planProvisioning()
-		ncN, _ := lo.Find(ExpectNodeClaims(ctx, env.Client), func(nc *v1.NodeClaim) bool { return nc.Name != ncA.Name })
+		// N launches but hasn't initialized, and P hasn't bound to it: N is in flight. Consolidation counts it as
+		// capacity, as today, and never deletes it.
 		ExpectNodeClaimDeployedAndStateUpdated(ctx, env.Client, cluster, cloudProvider, ncN)
-		joint, ok := lo.Find(disruption.NewMethods(ctx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost),
-			func(m disruption.Method) bool { _, ok := m.(*disruption.Joint); return ok })
-		Expect(ok).To(BeTrue())
-		candidates, err := disruption.NewChecks(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost).Reader().Candidates(ctx, joint.Class(), joint.ShouldDisrupt)
-		Expect(err).ToNot(HaveOccurred())
-		moves, err := joint.Generate(ctx, map[string]int{nodePool.Name: 10}, candidates...)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(moves).ToNot(BeEmpty())
-		Expect(lo.ContainsBy(moves[0].Predicate, func(c disruption.Check) bool { return c.Name == disruption.CheckReadyNoLater })).To(BeTrue())
-
-		env.Clock.Step(disruption.DefaultJointReadyAllowance + time.Second)
-		err = moves[0].Check(ctx, nil, disruption.StepTaint)
-		Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckReadyNoLater), "%v", err)
-	})
-
-	It("leaves N alone once a pod binds to it, and the case becomes ordinary consolidation", func() {
-		planProvisioning()
-		ncN, _ := lo.Find(ExpectNodeClaims(ctx, env.Client), func(nc *v1.NodeClaim) bool { return nc.Name != ncA.Name })
-		ncN, nodeN := ExpectNodeClaimDeployedAndStateUpdated(ctx, env.Client, cluster, cloudProvider, ncN)
-		// N comes up and P binds to it before the joint move is checked.
-		ExpectManualBinding(ctx, env.Client, podP, nodeN)
-		ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(nodeN))
 		runDisruption()
-		Expect(lo.Filter(queue.GetMoves(), func(m *disruption.Move, _ int) bool { return m.Kind() == disruption.JointMove })).To(BeEmpty())
+		Expect(lo.SomeBy(queue.GetMoves(), func(m *disruption.Move) bool {
+			return lo.SomeBy(m.Sources(), func(c *disruption.Candidate) bool { return c.NodeClaim.Name == ncN.Name })
+		})).To(BeFalse())
 		ExpectExists(ctx, env.Client, ncN)
-	})
-
-	It("launches N for P, as today, when the disruption budget doesn't allow deleting A", func() {
-		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "0"}}
-		ExpectApplied(ctx, env.Client, nodePool)
-		planProvisioning()
-		ncs := ExpectNodeClaims(ctx, env.Client)
-		Expect(ncs).To(HaveLen(2))
-		n, _ := lo.Find(ncs, func(nc *v1.NodeClaim) bool { return nc.Name != ncA.Name })
-		Expect(n.Spec.Requirements).ToNot(BeEmpty())
-		ExpectNodeClaimDeployedAndStateUpdated(ctx, env.Client, cluster, cloudProvider, n)
-		runDisruption()
-		Expect(queue.GetMoves()).To(BeEmpty())
-		ExpectExists(ctx, env.Client, n)
-		Expect(ExpectStateNodeExists(cluster, nodeA).MarkedForDeletion()).To(BeFalse())
 	})
 })
 

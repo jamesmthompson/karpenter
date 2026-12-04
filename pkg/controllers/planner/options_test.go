@@ -27,8 +27,7 @@ import (
 )
 
 var _ = Describe("OptionsFromEnv", func() {
-	allVars := []string{planner.EnvMaxJointSources, planner.EnvConsolidationBudget, planner.EnvJointReadyAllowance,
-		planner.EnvParallelGeneration}
+	allVars := []string{planner.EnvConsolidationBudget, planner.EnvParallelGeneration}
 	setenv := func(name, value string) {
 		Expect(os.Setenv(name, value)).To(Succeed())
 	}
@@ -50,51 +49,43 @@ var _ = Describe("OptionsFromEnv", func() {
 	})
 
 	It("keeps the base value for a variable set to the empty string", func() {
-		setenv(planner.EnvMaxJointSources, "")
+		setenv(planner.EnvConsolidationBudget, "")
 		Expect(planner.OptionsFromEnv(planner.DefaultOptions())).To(Equal(planner.DefaultOptions()))
 	})
 
 	It("overrides every option that is set", func() {
-		setenv(planner.EnvMaxJointSources, "3")
 		setenv(planner.EnvConsolidationBudget, "5s")
-		setenv(planner.EnvJointReadyAllowance, "10s")
 		setenv(planner.EnvParallelGeneration, "false")
 		Expect(planner.OptionsFromEnv(planner.DefaultOptions())).To(Equal(planner.Options{
-			MaxJointSources:         3,
-			JointReadyAllowance:     10 * time.Second,
 			ConsolidationTimeBudget: 5 * time.Second,
 			ParallelGeneration:      false,
 		}))
 	})
 
 	It("overrides only the options that are set", func() {
-		setenv(planner.EnvMaxJointSources, "4")
+		setenv(planner.EnvParallelGeneration, "false")
 		want := planner.DefaultOptions()
-		want.MaxJointSources = 4
+		want.ParallelGeneration = false
 		Expect(planner.OptionsFromEnv(planner.DefaultOptions())).To(Equal(want))
 	})
 
 	DescribeTable("rejects an invalid value and returns the base options", func(name, value string) {
-		setenv(planner.EnvJointReadyAllowance, "1s")
+		setenv(planner.EnvParallelGeneration, "false")
 		setenv(name, value)
 		base := planner.DefaultOptions()
 		got, err := planner.OptionsFromEnv(base)
 		Expect(err).To(MatchError(ContainSubstring(name)))
 		Expect(got).To(Equal(base))
 	},
-		Entry("duration without a unit", planner.EnvJointReadyAllowance, "2"),
 		Entry("negative duration", planner.EnvConsolidationBudget, "-1s"),
-		Entry("consolidation budget without a unit", planner.EnvConsolidationBudget, "2"),
-		Entry("negative ready allowance", planner.EnvJointReadyAllowance, "-5s"),
-		Entry("integer", planner.EnvMaxJointSources, "eight"),
+		Entry("duration without a unit", planner.EnvConsolidationBudget, "2"),
 		Entry("boolean", planner.EnvParallelGeneration, "sometimes"),
-		Entry("one source: a joint move deletes an in-flight NodeClaim and a node", planner.EnvMaxJointSources, "1"),
 	)
 
 	It("reports every invalid value at once", func() {
 		setenv(planner.EnvConsolidationBudget, "soon")
-		setenv(planner.EnvMaxJointSources, "eight")
+		setenv(planner.EnvParallelGeneration, "sometimes")
 		_, err := planner.OptionsFromEnv(planner.DefaultOptions())
-		Expect(err).To(MatchError(And(ContainSubstring(planner.EnvConsolidationBudget), ContainSubstring(planner.EnvMaxJointSources))))
+		Expect(err).To(MatchError(And(ContainSubstring(planner.EnvConsolidationBudget), ContainSubstring(planner.EnvParallelGeneration))))
 	})
 })
