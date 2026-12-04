@@ -182,6 +182,13 @@ NodePools, instance types, daemonsets and topology itself, as every simulation d
   disrupts less), still pass the Balanced check against the current totals of its Balanced NodePools.
 - **backoff** (1, 2): the move's NodePool is not in drift back-off.
 - **rebootable** (1): a reboot move's NodeClaim is not already rebooting or deleting.
+- **static** (1, 2): each static NodePool the move deletes from is not scaling down (it has no more nodes than its
+  replicas, deleting nodes not counted), and, for a move that terminates its source before the replacement exists,
+  the NodePool is ready and not deleting, so static provisioning can still refill it. These are the rules static
+  drift and repair applied when they chose to replace the node, read again from the NodePool as it is now.
+- **unhealthy-breaker** (1, 2): none of a repair move's NodePools has more than 20% of its nodes unhealthy now (a
+  node counts as unhealthy as soon as one of its conditions matches a repair policy, whatever the policy's
+  toleration; the count rounds up). It is the cutoff repair applied when it generated the move.
 - **not-rechecked** (`NotRechecked(why)`): runs before no step. A move must have at least one check, and `NewMove`
   panics without one, so a move that is deliberately not rechecked says so and why.
 
@@ -190,8 +197,8 @@ NodePools, instance types, daemonsets and topology itself, as every simulation d
 | emptiness (one move per empty node) | sources, budget |
 | single-node and multi-node consolidation | sources, budget, limits, destinations, pods, balanced |
 | drift | sources, budget, backoff |
-| static drift | sources, budget, limits, backoff |
-| repair | sources, budget; limits too when it launches a static replacement; rebootable for a reboot |
+| static drift | sources, budget, limits, backoff, static |
+| repair | sources, budget, unhealthy-breaker; limits too when it launches a static replacement; static when its source is in a static NodePool; rebootable for a reboot |
 | provisioning | not-rechecked, as today |
 
 Before steps 1 and 2, the existing nodes the **destinations** check placed the move's pods on are added to the move's
