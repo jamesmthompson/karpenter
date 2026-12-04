@@ -58,11 +58,11 @@ stops at the first method that acts.
    for the generation budget. Emptiness, multi-node and single-node consolidation share one time budget per
    pass (`ConsolidationTimeBudget`, 30s, on the real clock; provisioning is not under it). It is the only limit on
    how long generation takes: no method has a timeout of its own. Emptiness, the cheapest,
-   goes first. Each method checks the budget between units of work (a single-node candidate, a step of the multi-node
-   binary search), and on the real clock a simulation in progress stops at the deadline too. A
+   goes first. Each method checks the budget between units of work (an empty node, a single-node candidate, a step of
+   the multi-node binary search), and on the real clock a simulation in progress stops at the deadline too. A
    method the budget stops keeps the moves it found and resumes where it stopped in the next pass: single-node at the
    candidate it would have evaluated next, multi-node within the bounds of its binary search if its candidates are
-   the same (falling back to the largest prefix it had found). A
+   the same (falling back to the largest prefix it had found); emptiness keeps the moves it made and starts over. A
    method the budget stopped, or ran out before, generates right after emptiness in the next pass, so later methods
    aren't skipped forever. Each pass records whether the budget ran out, which methods it stopped in and which it
    didn't reach (`Controller.LastGeneration`, the pass's log line, and the counters below).

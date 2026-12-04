@@ -22,7 +22,7 @@ import (
 	"time"
 
 	"github.com/awslabs/operatorpkg/option"
-	"github.com/samber/lo"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
@@ -72,25 +72,33 @@ func (e *Emptiness) shouldDisrupt(_ context.Context, c *Candidate, recorder even
 }
 
 // Generate returns one move per empty candidate, as many as the Empty budgets allow. Each node is checked and deleted
-// on its own, so one that changes during the wait drops out alone.
+// on its own, so one that changes during the wait drops out alone. It checks the pass's generation budget before each
+// candidate; the budget stops it with the moves it has made.
 func (e *Emptiness) Generate(ctx context.Context, budgets BudgetsLeft, candidates ...*Candidate) ([]*Move, error) {
 	if e.IsConsolidated() {
 		return nil, nil
 	}
-	// ShouldDisrupt passed only empty candidates.
-	candidates = e.sortCandidates(ctx, candidates)
-	empty := budgets.TakeEach(candidates, e.Reason())
-	// none empty, so do nothing
-	if len(empty) == 0 {
-		// if there are no candidates, but a nodepool had a fully blocking budget,
-		// don't mark the cluster as consolidated, as it's possible this nodepool
-		// should be consolidated the next time we try to disrupt.
-		if len(candidates) == 0 {
-			e.markConsolidated()
-		}
+	// if there are no candidates, but a nodepool had a fully blocking budget,
+	// don't mark the cluster as consolidated, as it's possible this nodepool
+	// should be consolidated the next time we try to disrupt.
+	if len(candidates) == 0 {
+		e.markConsolidated()
 		return nil, nil
 	}
-	return lo.Map(empty, func(c *Candidate, _ int) *Move { return e.newMove(c) }), nil
+	// ShouldDisrupt passed only empty candidates.
+	candidates = e.sortCandidates(ctx, candidates)
+	var moves []*Move
+	for i, c := range candidates {
+		if outOfTime(ctx) {
+			stop(ctx, e)
+			log.FromContext(ctx).V(1).Info("stopping emptiness, the generation budget ran out", "candidates_evaluated", i, "moves", len(moves))
+			return moves, nil
+		}
+		if budgets.Take([]*Candidate{c}, e.Reason()) == nil {
+			moves = append(moves, e.newMove(c))
+		}
+	}
+	return moves, nil
 }
 
 func (e *Emptiness) Reason() v1.DisruptionReason {

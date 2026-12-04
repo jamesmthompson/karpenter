@@ -157,6 +157,15 @@ var _ = Describe("Generation budget", func() {
 		Expect(moves).To(HaveLen(1))
 		Expect(moves[0].SourceNodeNames()).To(ConsistOf(nodes[0].Name, nodes[1].Name))
 	})
+	It("stops emptiness at the empty node the budget runs out at, with the moves it made", func() {
+		ExpectApplied(ctx, env.Client, nodePool, nodeClaims[0], nodes[0], nodeClaims[1], nodes[1])
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
+		// The budget allows one empty node (the deadline, the check before the method, one check per node).
+		c := budgetedController(3*time.Second, plannerMethod[*disruption.Emptiness]())
+		ExpectSingletonReconciled(ctx, c)
+		Expect(c.LastGeneration()).To(Equal(disruption.GenerationOutcome{BudgetHit: true, StoppedIn: []string{"empty"}}))
+		Expect(queue.GetMoves()).To(HaveLen(1))
+	})
 })
 
 // ownerReferences makes pods owned by a new ReplicaSet, so that consolidation may move them.
