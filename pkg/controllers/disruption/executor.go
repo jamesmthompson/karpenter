@@ -453,9 +453,9 @@ func (e *Executor) admit(ctx context.Context, m *Move) error {
 			pools = p
 		}
 		e.mu.Lock()
-		budgets := leftOf(r.budgetsOf(pools, m.Reason()))
+		budgets := leftOf(r.budgetsOf(pools, m.BudgetReason()))
 		held := budgets.Charge(lo.Map(e.budgetHolders(m), func(o *Move, _ int) []*Candidate { return o.Sources() })...)
-		blocked := e.overlapsInflight(m) || budgets.coversIn(m.Sources(), m.Reason(), held) != nil
+		blocked := e.overlapsInflight(m) || budgets.coversIn(m.Sources(), m.BudgetReason(), held) != nil
 		if !blocked {
 			e.inflight[m.ID] = m
 			if e.awaiting[m] {

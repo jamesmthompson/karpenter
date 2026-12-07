@@ -179,7 +179,7 @@ func (r *Repair) generate(ctx context.Context, budgets BudgetsLeft, candidates .
 			continue
 		}
 		// A move has this one source, so the budget only needs to cover it; nothing is taken.
-		if budgets.Covers([]*Candidate{candidate}, r.Reason()) != nil {
+		if budgets.Covers([]*Candidate{candidate}, r.BudgetReason()) != nil {
 			continue
 		}
 		// Repair admits nodes with blocking (PDB / do-not-disrupt) pods only on the promise of this drain bound, so it
@@ -369,6 +369,9 @@ func effectiveDrainBound(c *Candidate, result health.RepairResult) *time.Duratio
 }
 
 func (r *Repair) Reason() v1.DisruptionReason { return v1.DisruptionReasonUnhealthy }
+
+// BudgetReason is Unhealthy: repair's moves count against the Unhealthy budgets.
+func (r *Repair) BudgetReason() v1.DisruptionReason { return v1.DisruptionReasonUnhealthy }
 
 func (r *Repair) Class() string { return RepairDisruptionClass }
 

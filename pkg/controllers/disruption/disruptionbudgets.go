@@ -98,7 +98,7 @@ func budgetNeed(sources []*Candidate) map[string]int {
 		func(s poolShare, _ string) int { return s.nodes })
 }
 
-// Budget: the disruption budgets for the move's reason still cover its sources in each NodePool. As in
+// Budget: the disruption budgets for the move's budget reason still cover its sources in each NodePool. As in
 // Reader.Budgets, only initialized sources count against a budget; for the Unhealthy reason (repair),
 // NotReady nodes don't consume the budget either.
 //
@@ -108,11 +108,11 @@ func budgetNeed(sources []*Candidate) map[string]int {
 // cluster state change" in state/budgets_test.go checks that, and shadow mode recounts at every read.
 func (ch Checks) Budget() Check {
 	c := ch.check(CheckBudget, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
-		budgets, err := s.Budgets(ctx, m.Reason())
+		budgets, err := s.Budgets(ctx, m.BudgetReason())
 		if err != nil {
 			return err
 		}
-		if err := budgets.Covers(m.Sources(), m.Reason()); err != nil {
+		if err := budgets.Covers(m.Sources(), m.BudgetReason()); err != nil {
 			return failed(err)
 		}
 		return nil

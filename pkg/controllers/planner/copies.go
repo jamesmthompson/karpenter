@@ -67,6 +67,9 @@ func (c *ProvisioningCopy) Move(results pscheduling.Results) *disruption.Move {
 // Reason is empty: a provisioning move deletes nothing, so it is budgeted against no disruption reason.
 func (c *ProvisioningCopy) Reason() v1.DisruptionReason { return "" }
 
+// BudgetReason is empty: a provisioning move deletes nothing, so it counts against no budget.
+func (c *ProvisioningCopy) BudgetReason() v1.DisruptionReason { return "" }
+
 // Class is empty: a provisioning move has no sources to check.
 func (c *ProvisioningCopy) Class() string { return "" }
 

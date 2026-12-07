@@ -54,11 +54,12 @@ func checkFunc(f func(context.Context, disruption.Step) error) []disruption.Chec
 // bit.
 type testGenerator struct{}
 
-func (testGenerator) Reason() v1.DisruptionReason   { return "" }
-func (testGenerator) Class() string                 { return "" }
-func (testGenerator) ConsolidationType() string     { return "" }
-func (testGenerator) Priority() disruption.Priority { return disruption.PriorityCost }
-func (testGenerator) Delay() time.Duration          { return 0 }
+func (testGenerator) Reason() v1.DisruptionReason       { return "" }
+func (testGenerator) Class() string                     { return "" }
+func (testGenerator) BudgetReason() v1.DisruptionReason { return "" }
+func (testGenerator) ConsolidationType() string         { return "" }
+func (testGenerator) Priority() disruption.Priority     { return disruption.PriorityCost }
+func (testGenerator) Delay() time.Duration              { return 0 }
 
 func pass(context.Context, disruption.Step) error { return nil }
 

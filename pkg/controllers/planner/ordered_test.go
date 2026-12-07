@@ -41,11 +41,12 @@ type rank struct {
 // rankGenerator is the generator of a ranked move. Only its priority matters to the order.
 type rankGenerator struct{ priority disruption.Priority }
 
-func (rankGenerator) Reason() v1.DisruptionReason     { return v1.DisruptionReasonUnderutilized }
-func (rankGenerator) Class() string                   { return "" }
-func (rankGenerator) ConsolidationType() string       { return "" }
-func (g rankGenerator) Priority() disruption.Priority { return g.priority }
-func (rankGenerator) Delay() time.Duration            { return 0 }
+func (rankGenerator) Reason() v1.DisruptionReason       { return v1.DisruptionReasonUnderutilized }
+func (rankGenerator) Class() string                     { return "" }
+func (rankGenerator) BudgetReason() v1.DisruptionReason { return v1.DisruptionReasonUnderutilized }
+func (rankGenerator) ConsolidationType() string         { return "" }
+func (g rankGenerator) Priority() disruption.Priority   { return g.priority }
+func (rankGenerator) Delay() time.Duration              { return 0 }
 
 func ranked(r rank) *disruption.Move {
 	m := &disruption.Move{Generator: rankGenerator{priority: lo.Ternary(r.priority == 0, disruption.PriorityCost, r.priority)}, Score: r.score}

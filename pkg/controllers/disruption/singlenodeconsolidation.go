@@ -86,7 +86,7 @@ func (s *SingleNodeConsolidation) Generate(ctx context.Context, budgets BudgetsL
 		unseenNodePools.Delete(candidate.NodePool.Name)
 
 		// A move has this one source, so the budget only needs to cover it; nothing is taken.
-		if budgets.Covers([]*Candidate{candidate}, s.Reason()) != nil {
+		if budgets.Covers([]*Candidate{candidate}, s.BudgetReason()) != nil {
 			constrainedByBudgets = true
 			continue
 		}
@@ -131,6 +131,11 @@ func (s *SingleNodeConsolidation) Generate(ctx context.Context, budgets BudgetsL
 }
 
 func (s *SingleNodeConsolidation) Reason() v1.DisruptionReason {
+	return v1.DisruptionReasonUnderutilized
+}
+
+// BudgetReason is Underutilized: its moves count against the Underutilized budgets.
+func (s *SingleNodeConsolidation) BudgetReason() v1.DisruptionReason {
 	return v1.DisruptionReasonUnderutilized
 }
 

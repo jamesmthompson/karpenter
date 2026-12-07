@@ -65,7 +65,7 @@ func (d *StaticDrift) Generate(ctx context.Context, budgets BudgetsLeft, candida
 	for _, npCandidates := range candidatesByNodePool {
 		np := npCandidates[0].NodePool
 		// maxDrifts is how many of the NodePool's candidates its budget covers, one at a time.
-		maxDrifts := int64(len(budgets.TakeEach(npCandidates, d.Reason())))
+		maxDrifts := int64(len(budgets.TakeEach(npCandidates, d.BudgetReason())))
 		if maxDrifts == 0 {
 			continue
 		}
@@ -100,6 +100,9 @@ func (d *StaticDrift) publishBlocked(c *Candidate, why string) {
 func (d *StaticDrift) Reason() v1.DisruptionReason {
 	return v1.DisruptionReasonDrifted
 }
+
+// BudgetReason is Drifted: its moves count against the Drifted budgets.
+func (d *StaticDrift) BudgetReason() v1.DisruptionReason { return v1.DisruptionReasonDrifted }
 
 func (d *StaticDrift) Class() string {
 	return EventualDisruptionClass

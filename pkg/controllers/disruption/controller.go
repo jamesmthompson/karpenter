@@ -341,7 +341,7 @@ func (p *pass) generate(ctx context.Context, m Method, before planned, budgets B
 
 // generateAgainst is generate with the budgets the moves before leave read now.
 func (p *pass) generateAgainst(ctx context.Context, m Method, before planned, listing *candidateListing) ([]*Move, error) {
-	budgets, err := budgetsLeft(ctx, p.c.checks().planningReader(), m.Reason(), before)
+	budgets, err := budgetsLeft(ctx, p.c.checks().planningReader(), m.BudgetReason(), before)
 	if err != nil {
 		return nil, err
 	}
@@ -534,13 +534,13 @@ func (c *Controller) budgetsLeftFor(ctx context.Context, methods []Method, befor
 	byReason := map[v1.DisruptionReason]BudgetsLeft{}
 	out := make([]BudgetsLeft, len(methods))
 	for i, m := range methods {
-		b, ok := byReason[m.Reason()]
+		b, ok := byReason[m.BudgetReason()]
 		if !ok {
 			var err error
-			if b, err = budgetsLeft(ctx, s, m.Reason(), before); err != nil {
+			if b, err = budgetsLeft(ctx, s, m.BudgetReason(), before); err != nil {
 				return nil, err
 			}
-			byReason[m.Reason()] = b
+			byReason[m.BudgetReason()] = b
 		}
 		out[i] = maps.Clone(b)
 	}
@@ -643,7 +643,7 @@ func (c *Controller) logInvalidBudgets(ctx context.Context) {
 	for _, np := range nps {
 		// Use a dummy value of 100 since we only care if this errors.
 		for _, method := range c.methods {
-			if _, err := np.GetAllowedDisruptionsByReason(c.clock, 100, method.Reason()); err != nil {
+			if _, err := np.GetAllowedDisruptionsByReason(c.clock, 100, method.BudgetReason()); err != nil {
 				fmt.Fprintf(&buf, "invalid disruption budgets in nodepool %s, %s", np.Name, err)
 				break // Prevent duplicate error message
 			}

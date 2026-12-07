@@ -94,7 +94,7 @@ func (e *Emptiness) Generate(ctx context.Context, budgets BudgetsLeft, candidate
 			log.FromContext(ctx).V(1).Info("stopping emptiness, the generation budget ran out", "candidates_evaluated", i, "moves", len(moves))
 			return moves, nil
 		}
-		if budgets.Take([]*Candidate{c}, e.Reason()) == nil {
+		if budgets.Take([]*Candidate{c}, e.BudgetReason()) == nil {
 			moves = append(moves, e.newMove(c))
 		}
 	}
@@ -104,6 +104,9 @@ func (e *Emptiness) Generate(ctx context.Context, budgets BudgetsLeft, candidate
 func (e *Emptiness) Reason() v1.DisruptionReason {
 	return v1.DisruptionReasonEmpty
 }
+
+// BudgetReason is Empty: its moves count against the Empty budgets.
+func (e *Emptiness) BudgetReason() v1.DisruptionReason { return v1.DisruptionReasonEmpty }
 
 func (e *Emptiness) Class() string {
 	return GracefulDisruptionClass

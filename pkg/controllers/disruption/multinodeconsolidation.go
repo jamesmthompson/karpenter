@@ -85,7 +85,7 @@ func (m *MultiNodeConsolidation) Generate(ctx context.Context, budgets BudgetsLe
 	// the optimal consolidation command, this pre-filters out nodes that
 	// would have violated the budget anyway, preserving the ordering
 	// and only considering a number of nodes that can be disrupted.
-	disruptableCandidates := budgets.TakeEach(candidates, m.Reason())
+	disruptableCandidates := budgets.TakeEach(candidates, m.BudgetReason())
 	constrainedByBudgets := len(disruptableCandidates) < len(candidates)
 
 	// Only consider a maximum batch of maxMultiNodeSources NodeClaims to save on computation.
@@ -293,6 +293,11 @@ func filterOutSameInstanceType(replacement *Replacement, consolidate []*Candidat
 }
 
 func (m *MultiNodeConsolidation) Reason() v1.DisruptionReason {
+	return v1.DisruptionReasonUnderutilized
+}
+
+// BudgetReason is Underutilized: its moves count against the Underutilized budgets.
+func (m *MultiNodeConsolidation) BudgetReason() v1.DisruptionReason {
 	return v1.DisruptionReasonUnderutilized
 }
 

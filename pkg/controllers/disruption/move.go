@@ -104,8 +104,13 @@ func NodeKey(n *state.StateNode) string {
 // Generator is what made a move: a disruption method or the provisioning copy. A move keeps a
 // reference to it and asks it for the facts every move it makes shares.
 type Generator interface {
-	// Reason is the disruption reason the moves' deletions are budgeted against. Provisioning moves have none.
+	// Reason is the reason the moves are reported under: their events, metrics, log lines and the DisruptionReason
+	// condition on their NodeClaims. Behavior a reason has of its own keys on it too, such as drift's back-off. Provisioning
+	// moves have none.
 	Reason() v1.DisruptionReason
+	// BudgetReason is the reason whose NodePool disruption budgets the moves count against. It is usually Reason, but a
+	// method may share another reason's budget without sharing anything else of it. Provisioning moves have none.
+	BudgetReason() v1.DisruptionReason
 	// Class is the disruption class the moves' sources are checked with (graceful, eventual or repair).
 	Class() string
 	// ConsolidationType labels consolidation moves' metrics: "empty", "single" or "multi"; "" for other moves.
@@ -134,7 +139,7 @@ const (
 type Move struct {
 	ID        uuid.UUID
 	CreatedAt time.Time
-	// Generator made the move. Reason, Class, ConsolidationType, Priority and Delay come from it.
+	// Generator made the move. Reason, BudgetReason, Class, ConsolidationType, Priority and Delay come from it.
 	Generator Generator
 
 	Actions              []Action
@@ -167,8 +172,11 @@ type Move struct {
 	record *placementRecord
 }
 
-// Reason is the disruption reason the move's deletions are budgeted against (its generator's).
+// Reason is the reason the move is reported under, and that behavior of its own keys on (its generator's).
 func (m *Move) Reason() v1.DisruptionReason { return m.Generator.Reason() }
+
+// BudgetReason is the reason whose disruption budgets the move's sources count against (its generator's).
+func (m *Move) BudgetReason() v1.DisruptionReason { return m.Generator.BudgetReason() }
 
 // Class is the disruption class the move's sources are checked with (its generator's).
 func (m *Move) Class() string { return m.Generator.Class() }

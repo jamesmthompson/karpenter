@@ -2551,8 +2551,9 @@ func (t testMove) build() *disruption.Move {
 // and the cost bit.
 type handBuilt struct{}
 
-func (handBuilt) Reason() v1.DisruptionReason   { return "" }
-func (handBuilt) Class() string                 { return "" }
-func (handBuilt) ConsolidationType() string     { return "" }
-func (handBuilt) Priority() disruption.Priority { return disruption.PriorityCost }
-func (handBuilt) Delay() time.Duration          { return 0 }
+func (handBuilt) Reason() v1.DisruptionReason       { return "" }
+func (handBuilt) Class() string                     { return "" }
+func (handBuilt) BudgetReason() v1.DisruptionReason { return "" }
+func (handBuilt) ConsolidationType() string         { return "" }
+func (handBuilt) Priority() disruption.Priority     { return disruption.PriorityCost }
+func (handBuilt) Delay() time.Duration              { return 0 }

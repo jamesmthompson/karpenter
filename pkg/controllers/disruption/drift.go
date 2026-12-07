@@ -79,7 +79,7 @@ func (d *Drift) Generate(ctx context.Context, budgets BudgetsLeft, candidates ..
 	// the pods from that node can reschedule on the empty nodes and will need to move again when those nodes get disrupted.
 	for _, candidate := range slices.Concat(emptyCandidates, nonEmptyCandidates) {
 		// A move has this one source, so the budget only needs to cover it; nothing is taken.
-		if budgets.Covers([]*Candidate{candidate}, d.Reason()) != nil {
+		if budgets.Covers([]*Candidate{candidate}, d.BudgetReason()) != nil {
 			continue
 		}
 		if isDriftBackedOff(ctx, d.backoff(), d.recorder, candidate.NodePool) {
@@ -115,6 +115,9 @@ func (d *Drift) Generate(ctx context.Context, budgets BudgetsLeft, candidates ..
 func (d *Drift) Reason() v1.DisruptionReason {
 	return v1.DisruptionReasonDrifted
 }
+
+// BudgetReason is Drifted: its moves count against the Drifted budgets.
+func (d *Drift) BudgetReason() v1.DisruptionReason { return v1.DisruptionReasonDrifted }
 
 func (d *Drift) Class() string {
 	return EventualDisruptionClass
