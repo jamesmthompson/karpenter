@@ -277,6 +277,8 @@ const (
 	TerminateFirstNoReservedCapacity TerminateFirstReason = "no-reserved-capacity"
 	// TerminateFirstStaticAtLimit means a static NodePool at its node limit can't launch the replacement alongside the node.
 	TerminateFirstStaticAtLimit TerminateFirstReason = "static-at-limit"
+	// TerminateFirstLegacyRepair means legacy node repair deletes the node and lets provisioning replace it.
+	TerminateFirstLegacyRepair TerminateFirstReason = "legacy-repair"
 )
 
 // Explanation says in plain words why the node goes before its replacement, and is empty when it doesn't.
@@ -286,6 +288,8 @@ func (r TerminateFirstReason) Explanation() string {
 		return "its capacity reservation is full"
 	case TerminateFirstStaticAtLimit:
 		return "its NodePool is at its node limit"
+	case TerminateFirstLegacyRepair:
+		return "legacy node repair deletes it before it is replaced"
 	default:
 		return string(r)
 	}

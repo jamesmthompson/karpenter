@@ -115,6 +115,10 @@ var (
 				Name: string(TerminateFirstStaticAtLimit),
 				Help: "The node's static NodePool is at its node limit, so the replacement can't launch alongside it.",
 			},
+			{
+				Name: string(TerminateFirstLegacyRepair),
+				Help: "Legacy node repair (--legacy-node-repair) deletes the unhealthy node and lets provisioning replace it.",
+			},
 		},
 	}
 )

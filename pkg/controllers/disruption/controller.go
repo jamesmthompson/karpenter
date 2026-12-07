@@ -157,9 +157,13 @@ func NewMethods(ctx context.Context, clk clock.Clock, cluster *state.Cluster, ku
 	methods := []Method{}
 	// Repair runs first: fixing a fault outranks any discretionary rebalance. Do not register the method while the
 	// feature gate is disabled, since candidate construction performs cluster-wide API and scheduling work.
-	// --legacy-node-repair runs the legacy node.health controller in place of this method.
-	if options.FromContext(ctx).FeatureGates.NodeRepair && !options.FromContext(ctx).LegacyNodeRepair {
-		methods = append(methods, NewRepair(c))
+	// --legacy-node-repair runs legacy repair in its place, when the cloud provider has a policy that replaces nodes.
+	if options.FromContext(ctx).FeatureGates.NodeRepair {
+		if !options.FromContext(ctx).LegacyNodeRepair {
+			methods = append(methods, NewRepair(c))
+		} else if len(legacyPolicies(cp)) > 0 {
+			methods = append(methods, NewLegacyRepair(c))
+		}
 	}
 	return append(methods, []Method{
 		// Terminate and create replacement for drifted NodeClaims in Static NodePool

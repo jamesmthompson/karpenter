@@ -101,7 +101,7 @@ func (r *Repair) recheckFilter(ctx context.Context, c *Candidate) bool {
 }
 
 func (r *Repair) shouldDisrupt(ctx context.Context, c *Candidate, recorder events.Recorder) bool {
-	// Repair is behind the NodeRepair feature gate, and --legacy-node-repair replaces it with the node.health controller.
+	// Repair is behind the NodeRepair feature gate, and --legacy-node-repair replaces it with LegacyRepair.
 	if !options.FromContext(ctx).FeatureGates.NodeRepair || options.FromContext(ctx).LegacyNodeRepair {
 		return false
 	}
@@ -163,7 +163,7 @@ func (r *Repair) generate(ctx context.Context, budgets BudgetsLeft, candidates .
 		}
 		return candidates[i].Name() < candidates[j].Name()
 	})
-	trippedPools, err := r.breakerTrippedPools(ctx)
+	trippedPools, err := unhealthyPools(ctx, r.kubeClient, r.policyMatcher.Matches)
 	if err != nil {
 		return nil, err
 	}
@@ -300,10 +300,10 @@ func (q *Queue) commitReboot(ctx context.Context, candidate *Candidate) error {
 // counts as unhealthy as soon as one of its current conditions matches the provider policy set, regardless of policy
 // toleration. The threshold rounds up so one unhealthy node does not halt repair in small pools.
 // breaker: none of the move's NodePools has more than repairUnhealthyThreshold of its nodes unhealthy now
-// (breakerTrippedPools), the cutoff repair applied at generation.
+// (unhealthyPools), the cutoff repair applied at generation.
 func (r *Repair) breaker() Check {
 	return r.check(CheckBreaker, beforeSteps1And2, func(ctx context.Context, _ *Reader, m *Move, _ Step) error {
-		tripped, err := r.breakerTrippedPools(ctx)
+		tripped, err := unhealthyPools(ctx, r.kubeClient, r.policyMatcher.Matches)
 		if err != nil {
 			return err
 		}
@@ -316,10 +316,12 @@ func (r *Repair) breaker() Check {
 	})
 }
 
-func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, error) {
+// unhealthyPools returns the NodePools more than repairUnhealthyThreshold of whose nodes have a condition that matches
+// says is unhealthy. Repair and legacy repair both stop at this cutoff.
+func unhealthyPools(ctx context.Context, kubeClient client.Client, matches func(corev1.NodeCondition) bool) (map[string]bool, error) {
 	// TODO: cache unhealthy node counts by NodePool from Node updates instead of recalculating them on every repair pass.
 	nodeList := &corev1.NodeList{}
-	if err := r.kubeClient.List(ctx, nodeList, client.UnsafeDisableDeepCopy); err != nil {
+	if err := kubeClient.List(ctx, nodeList, client.UnsafeDisableDeepCopy); err != nil {
 		return nil, err
 	}
 	total := map[string]int{}
@@ -331,7 +333,7 @@ func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, erro
 			continue
 		}
 		total[nodePool]++
-		if lo.SomeBy(node.Status.Conditions, r.policyMatcher.Matches) {
+		if lo.SomeBy(node.Status.Conditions, matches) {
 			unhealthy[nodePool]++
 		}
 	}

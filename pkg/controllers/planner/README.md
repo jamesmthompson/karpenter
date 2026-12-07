@@ -71,6 +71,12 @@ What is automatic:
   NodeClaims deleted.
 - **Budgets, PDBs, do-not-disrupt, nomination, ranking, footprints and rollback**, as for every other method, from
   the move's actions and the method's facts.
+- **Every node a method disrupts goes through the executor.** No controller deletes NodeClaims for a disruption
+  reason on its own: legacy node repair (`--legacy-node-repair`) is the `LegacyRepair` method (legacyrepair.go), so
+  admission, budgets and the checks its actions require, and anything later added to them, apply to it. A method
+  that must be forceful is forceful only in how its sources drain: it sets the candidate's `TerminationGracePeriod`
+  (legacy repair sets 0, as the old controller's termination timestamp of now did), and its move is still admitted
+  against its budget reason and checked before each step.
 
 What the author still decides:
 
@@ -441,6 +447,13 @@ fails on upstream main.
   template dropped is replaced and its pods are left pending. A static move also stops when its pods would need a
   dynamic NodePool's new node: it plans none. The destinations check claims the nodes it places pods on, so these
   moves no longer run alongside a move that uses the same free capacity.
+- **Legacy repair is a disruption method.** With `--legacy-node-repair`, the node.health controller no longer
+  deletes unhealthy NodeClaims itself. `LegacyRepair` builds a terminate-first move for each node past its toleration,
+  which the executor admits against the NodePool's Unhealthy budgets (a budget must name the Unhealthy reason to
+  apply, as for repair; the old controller ignored budgets), and checks for its sources, budget, the 20% unhealthy
+  cutoff, its pods' destinations (on existing nodes or the NodeClaims provisioning would launch) and its pods. It
+  drains at once, as before. A NodeClaim without a NodePool, which the controller deleted, is left alone: it has no
+  budget or limits, so it can't be a move's source.
 - **Drift and repair replacements check limits.** A move that replaces a node stops before step 1 if a NodePool it
   launches in is over its limits, where today the launch fails at step 2 after the taint. Such moves now wait for
   other moves that launch in the same NodePool.
