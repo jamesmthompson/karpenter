@@ -14,7 +14,7 @@ then, in full, keeping nothing from earlier runs ("How a predicate is evaluated 
 | Paper | Code |
 |---|---|
 | action: add-node, remove-node, bind-pod, unbind-pod | `disruption.Action`, `disruption.ActionKind`, plus `RebootNode`, which repair uses to reboot a node in place |
-| move: an ordered list of actions, with its expected change in cost and disruption | `disruption.Move` (move.go), built with `NewMove(generator, checks, ...)`. The move keeps a reference to its `Generator` and asks it for its reason, class, labels, priority and delay. Its savings come from its actions (`Savings()`, sources' price minus new nodes' price, computed once). `Kind()` is derived from its actions and its priority's cost bit. The queue executes it from its actions alone (`Move.Results` turns the add-node and bind-pod actions into what the provisioner records) |
+| move: an ordered list of actions, with its expected change in cost and disruption | `disruption.Move` (move.go), built with `Checks.NewMove(generator, filter, own checks, ...)`, `Checks.NewRebootMove` or `NewProvisioningMove`, which add the checks its actions require. The move keeps a reference to its `Generator` and asks it for its reason, budget reason, class, labels, priority and delay. Its savings come from its actions (`Savings()`, sources' price minus new nodes' price, computed once). `Kind()` is derived from its actions and its priority's cost bit. The queue executes it from its actions alone (`Move.Results` turns the add-node and bind-pod actions into what the provisioner records) |
 | moves sharing "no node, pod or budget" | `disruption.Footprint` (`Sources`, `Destinations`, `Pods`, `Limits`), from `Move.Footprint`, which reads the move's actions. Budgets are counted rather than held (see "Which moves run") |
 | predicate, evaluated before each step | `Move.Predicate`, a list of named checks (`disruption.Check`, checks.go), each run before the steps it lists (`StepTaint`, `StepLaunch`, `StepDelete`), reading the cluster through a `disruption.Reader` (reader.go) |
 | stage 1, candidate identification | `disruption.Reader` (`Candidates`, `Totals`, `Budgets`), read by each method as it starts generating (`Controller.generateFrom`) |
@@ -33,14 +33,59 @@ then, in full, keeping nothing from earlier runs ("How a predicate is evaluated 
   predicate runs (results.go), the test-only counters and shadow mode (instrument.go), the priority bits and ordering
   (order.go), the executor, the queue, the controller,
   and every disruption method. Each method file declares its moves' facts
-  (`Reason`, `Class`, `ConsolidationType`, `Priority`, `Delay`) and builds its moves with their checks.
+  (`Reason`, `BudgetReason`, `Class`, `ConsolidationType`, `Priority`, `Delay`) and builds its moves with the checks
+  of its reason; the constructor adds the checks the moves' actions require.
 - `pkg/controllers/planner`: the planner's options, and the provisioning copy, which is also the provisioning moves'
   generator (copies.go). It imports `disruption`; nothing in `disruption` imports it.
 
-Adding a disruption reason is one file that implements `disruption.Method`: its five facts, `ShouldDisrupt`, and
-`Generate`, which builds moves with `NewMove(m, checks, ...)`. Plus one line in `disruption.NewMethods`, whose order
-only decides which moves start before later methods generate. If its moves need a priority no existing bit gives, add
-a bit in order.go. A new budget reason also needs the API's `DisruptionReason` value.
+Adding a disruption reason is one file that implements `disruption.Method`, plus one line in
+`disruption.NewMethods`: see "How to add a disruption method".
+
+## How to add a disruption method
+
+A method implements `disruption.Method`: its facts, `ShouldDisrupt`, and `Generate`, which builds each move with
+`Checks.NewMove(m, filter, own, sources, launches, results, terminateFirst)` (or `NewRebootMove`). Add it to
+`disruption.NewMethods`; the order there only decides which moves start before later methods generate.
+
+What is automatic:
+
+- **The checks the move's actions require.** `NewMove` adds them from what the move does, and the method can't leave
+  one out or declare one again (it panics), and the executor refuses a move built any other way that lacks one:
+  - it removes or reboots nodes: **sources** (with `filter`, the method's candidate filter without events) and
+    **budget**;
+  - it removes nodes and adds nodes: **limits**;
+  - it moves pods off its sources: **destinations** before steps 1 and 2, and **pods** before step 3;
+  - it moves pods to save cost (the priority's cost bit): **balanced**.
+- **The destinations check simulates as planning did.** It reruns the scheduling simulation for the move's sources
+  and judges the move's pods against its launches, or, for a terminate-first move, its refills (the NodeClaims
+  provisioning launches after it, which its simulation planned). A static NodeClaim is opened from the move's
+  template, with its labels and taints, so a pod that doesn't fit the template stops the move. A pod constraint a
+  method adds to pod or NodeClaim requirements is therefore rechecked for every move that moves pods.
+- **Every check runs before every step it lists**, including step 3, where the sources' pods are evicted and their
+  NodeClaims deleted.
+- **Budgets, PDBs, do-not-disrupt, nomination, ranking, footprints and rollback**, as for every other method, from
+  the move's actions and the method's facts.
+
+What the author still decides:
+
+- **Which nodes are candidates** (`ShouldDisrupt`, and its event-free form for the sources check) and their class
+  (graceful, eventual or repair), which decides how PDBs and do-not-disrupt apply.
+- **What each move does**: which nodes it removes, what it launches, and whether it terminates first. A method that
+  launches from a template rather than from a simulation (as static drift does) must give its launches the template
+  the queue will create.
+- **The checks of its reason** (`own`): any rule it applied at generation that can change before the move acts, such
+  as drift's back-off, the static replacement rule, repair's unhealthy cutoff, a reboot's eligibility, or a price
+  limit. They run after sources, budget and limits, and before destinations. Each says which steps it runs before.
+- **Its two reasons.** `Reason` is what its moves are reported under (events, metrics, the DisruptionReason
+  condition, log lines) and what reason-keyed behavior, such as drift's back-off, keys on. `BudgetReason` is whose
+  NodePool budgets they count against. A method that shares drift's budget returns `Drifted` from `BudgetReason` and
+  its own `Reason`, so it doesn't share drift's back-off or reporting. A new budget reason also needs the API's
+  `DisruptionReason` value.
+- **Its priority bit** in order.go, if no existing bit gives its moves the right rank, and its delay.
+- **How it simulates**, if not as drift, consolidation or repair do: the destinations check simulates a move as
+  `Move.simulation` derives from the move (a cost move doesn't use nodes within consolidateAfter, a repair move
+  includes pods whose eviction is blocked, a terminate-first move credits back its source's reservation). A method
+  that plans with other simulation options must add its case there.
 
 ## A pass of each copy
 
@@ -151,8 +196,9 @@ reboot-node actions. The move's footprint and its checks both read the actions, 
 executed, checked and kept apart from other moves.
 
 Today's validation re-simulates scheduling for the whole cluster and throws a command away if the result differs at
-all. A predicate rechecks only what its move depends on. Each generator builds its move's predicate from these named
-checks (checks.go). Every check reads the cluster through a `disruption.Reader` (reader.go), as planning does: the nodes, each node's candidate for a class, budgets, NodePool totals, pending
+all. A predicate rechecks only what its move depends on. The constructors build a move's predicate from these named
+checks (checks.go): the ones its actions require, then the ones its generator adds for its reason (see "How to add a
+disruption method"). Every check reads the cluster through a `disruption.Reader` (reader.go), as planning does: the nodes, each node's candidate for a class, budgets, NodePool totals, pending
 pods, PDBs, each node's pods, NodePools and NodeClaims. The reader keeps nothing: it reads every value, and the clock,
 as they are at the read (see "How a predicate is evaluated again"). Readers for checks publish no events, and the methods give their checks a filter that publishes none either. The
 destinations check simulates against the nodes, pending pods and PDBs as they are; the scheduler it builds still reads its
@@ -161,15 +207,19 @@ NodePools, instance types, daemonsets and topology itself, as every simulation d
 - **sources** (before steps 1 and 2): each source is still a candidate (`Reader.Sources`). An
   existing node is still a candidate of the move's class (`NewCandidate`: do-not-disrupt, PDBs, nomination, not
   already being disrupted) and the method's filter still accepts it.
-- **budget** (1, 2): the disruption budgets for the move's reason still cover its sources in each NodePool
+- **budget** (1, 2): the disruption budgets for the move's budget reason still cover its sources in each NodePool
   (`Reader.Budgets`, the count planning reads too). Only initialized sources count; for repair's Unhealthy reason,
   NotReady nodes don't consume the budget either.
 - **limits** (1, 2): the NodePools the move launches in are not over their limits, the check `Provisioner.Create`
   makes before it creates each NodeClaim; and a static NodePool has room under its node limit for the move's static
   NodeClaims (`RemainingNodeCount`). The queue reserves that room just before it creates them.
 - **destinations** (1, 2): `SimulateScheduling`, the simulation every method plans with, run for the move's current
-  sources. DRA, PDBs and pending pods are handled there, in one place. But only the move's own pods are judged. They
-  must all be placed, on initialized nodes or on no more new nodes than the move launches. New nodes that hold only
+  sources with the options the move's method planned it with (`Move.simulation`). DRA, PDBs and pending pods are
+  handled there, in one place. But only the move's own pods are judged. They must all be placed, on initialized nodes
+  or on no more new nodes than the move plans: its launches, or a terminate-first move's refills (`Move.Refills`, the
+  NodeClaims its simulation planned for reactive provisioning, or static provisioning's refill from the template). A
+  static NodePool isn't reactively scheduled, so the move's static NodeClaims are opened from their templates before
+  scheduling (`scheduling.OpenStaticNodeClaims`) and its pods may be placed on them, as on any new node. New nodes that hold only
   other pods are ignored, so an unrelated pending pod that needs its own node no longer throws the move away. As today,
   a single replacement's instance types must still fit. Unlike today, it doesn't fail a move whose pods now fit with no
   new node: that a cheaper move exists is left to the next planning simulation, which still prefers existing nodes, as
@@ -192,14 +242,17 @@ NodePools, instance types, daemonsets and topology itself, as every simulation d
 - **not-rechecked** (`NotRechecked(why)`): runs before no step. A move must have at least one check, and `NewMove`
   panics without one, so a move that is deliberately not rechecked says so and why.
 
-| Generator | Checks |
-|---|---|
-| emptiness (one move per empty node) | sources, budget |
-| single-node and multi-node consolidation | sources, budget, limits, destinations, pods, balanced |
-| drift | sources, budget, backoff |
-| static drift | sources, budget, limits, backoff, static |
-| repair | sources, budget, unhealthy-breaker; limits too when it launches a static replacement; static when its source is in a static NodePool; rebootable for a reboot |
-| provisioning | not-rechecked, as today |
+| Generator | Checks its moves' actions require | Checks of its reason |
+|---|---|---|
+| emptiness (one move per empty node) | sources, budget | |
+| single-node and multi-node consolidation | sources, budget, limits (when it replaces), destinations, pods, balanced | |
+| drift | sources, budget, limits (when it replaces), destinations and pods (when the node has pods) | backoff |
+| static drift | as drift | backoff, static |
+| repair | as drift; sources and budget for a reboot | unhealthy-breaker; static when its source is in a static NodePool; rebootable for a reboot |
+| provisioning | none | not-rechecked, as today |
+
+A reboot gets no destinations check: its pods return to the same node, and the reboot controller's drain leaves the
+ones it can't evict on it, so it plans no destination for them.
 
 Before steps 1 and 2, the existing nodes the **destinations** check placed the move's pods on are added to the move's
 footprint (`Move.Claim`) by an optimistic claim (`Executor.claim`). Destinations checks run in parallel; only the claim
@@ -354,6 +407,16 @@ fails on upstream main.
 - **Drift, static drift and repair are rechecked.** Their moves are checked before each step for their sources and
   budget, where today they are not rechecked. Repair's budget check keeps its rule (uninitialized and NotReady nodes
   don't count against the Unhealthy budget).
+- **Drift, static drift, repair and terminate-first moves check their pods' destinations.** Before steps 1 and 2 a
+  move that moves pods simulates them again, as its method planned, and stops if one of them no longer fits on
+  existing nodes and the NodeClaims the move plans; before step 3 it stops for a pod that bound before the taint and
+  has no destination. Today none of these is rechecked, so a drifted static node whose pods need a label the new
+  template dropped is replaced and its pods are left pending. A static move also stops when its pods would need a
+  dynamic NodePool's new node: it plans none. The destinations check claims the nodes it places pods on, so these
+  moves no longer run alongside a move that uses the same free capacity.
+- **Drift and repair replacements check limits.** A move that replaces a node stops before step 1 if a NodePool it
+  launches in is over its limits, where today the launch fails at step 2 after the taint. Such moves now wait for
+  other moves that launch in the same NodePool.
 - **The back-off check.** Drift and static drift moves stop if their NodePool entered drift back-off after they were
   planned, for example because an earlier static drift move in the same pool failed to launch.
 - **Static room is a check.** Static drift moves, and repair moves that launch a static replacement, stop before step
