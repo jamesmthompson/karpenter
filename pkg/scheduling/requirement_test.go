@@ -764,6 +764,25 @@ var _ = Describe("Requirement", func() {
 			Entry(nil, lessThan9OperatorWithFlexibility, lessThan9OperatorWithFlexibility, lessThan9OperatorWithFlexibility),
 		)
 	})
+	Context("Within", func() {
+		It("is true when every value the requirement allows, the other allows", func() {
+			in := func(vs ...string) *Requirement { return NewRequirement("key", corev1.NodeSelectorOpIn, vs...) }
+			notIn := func(vs ...string) *Requirement { return NewRequirement("key", corev1.NodeSelectorOpNotIn, vs...) }
+			exists := NewRequirement("key", corev1.NodeSelectorOpExists)
+			Expect(in("a").Within(in("a", "b"))).To(BeTrue())
+			Expect(in("a", "b").Within(in("a", "b"))).To(BeTrue())
+			Expect(in("a", "b").Within(in("a"))).To(BeFalse())
+			Expect(in("a").Within(in("b"))).To(BeFalse())
+			Expect(in("a").Within(notIn("b"))).To(BeTrue())
+			Expect(in("a").Within(notIn("a"))).To(BeFalse())
+			Expect(in("a").Within(exists)).To(BeTrue())
+			Expect(exists.Within(in("a"))).To(BeFalse())
+			Expect(notIn("a", "b").Within(notIn("a"))).To(BeTrue())
+			Expect(notIn("a").Within(notIn("a", "b"))).To(BeFalse())
+			Expect(NewRequirement("key", corev1.NodeSelectorOpGt, "5").Within(NewRequirement("key", corev1.NodeSelectorOpGt, "3"))).To(BeTrue())
+			Expect(NewRequirement("key", corev1.NodeSelectorOpGt, "3").Within(NewRequirement("key", corev1.NodeSelectorOpGt, "5"))).To(BeFalse())
+		})
+	})
 	Context("Has", func() {
 		DescribeTable("should have the right values",
 			func(requirement *Requirement, value string, expected types.GomegaMatcher) {

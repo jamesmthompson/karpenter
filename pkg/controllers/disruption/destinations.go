@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
@@ -309,5 +310,55 @@ func judgeDestinations(results pscheduling.Results, moving sets.Set[types.UID], 
 	case len(got) > 0 && CheapestLaunchCost(got) > CheapestLaunchCost(planned)+1e-9:
 		return nil, fmt.Errorf("the pods need new nodes costing %.4f/h, the move launches %.4f/h", CheapestLaunchCost(got), CheapestLaunchCost(planned))
 	}
+	if err := matchLaunches(got, planned); err != nil {
+		return nil, err
+	}
 	return used, nil
+}
+
+// matchLaunches pairs each new NodeClaim the simulation needs for the move's pods with a different one the move plans,
+// that launchFits. Count and cost alone don't say the planned NodeClaims can take the pods: a pod whose constraints
+// changed after planning (a selector a method derives from an annotation, for example) needs a node with other labels
+// than the one the move would launch. It pairs greedily, so it can refuse a move a better pairing would allow; that
+// only stops the move, which is safe.
+func matchLaunches(got, planned []*pscheduling.NodeClaim) error {
+	free := append([]*pscheduling.NodeClaim(nil), planned...)
+	for _, nc := range got {
+		var why error
+		i := lo.IndexOf(lo.Map(free, func(p *pscheduling.NodeClaim, _ int) bool {
+			err := launchFits(p, nc)
+			if err != nil && why == nil {
+				why = err
+			}
+			return err == nil
+		}), true)
+		if i < 0 {
+			return fmt.Errorf("no NodeClaim the move launches fits the new node its pods need: %w", why)
+		}
+		free = append(free[:i], free[i+1:]...)
+	}
+	return nil
+}
+
+// launchFits returns why planned, a NodeClaim the move launches, can't stand in for needed, a NodeClaim the
+// simulation needs for the move's pods, or nil. planned must come from the same NodePool, carry the same labels from
+// its template, and be at least as narrow as needed on every requirement: each value planned allows for a key, needed
+// allows. Then any node the planned NodeClaim becomes has labels the simulation's pods accept. Instance types are
+// judged separately (judgeDestinations), and hostnames are placeholders that differ between simulations.
+func launchFits(planned, needed *pscheduling.NodeClaim) error {
+	if planned.NodePoolName != needed.NodePoolName {
+		return fmt.Errorf("the pods need a node from NodePool %s, the move launches one from %s", needed.NodePoolName, planned.NodePoolName)
+	}
+	if !maps.Equal(planned.Labels, needed.Labels) {
+		return fmt.Errorf("the pods need a node labelled %v, the move launches one labelled %v", needed.Labels, planned.Labels)
+	}
+	for key, req := range needed.Requirements {
+		if key == corev1.LabelHostname || key == corev1.LabelInstanceTypeStable {
+			continue
+		}
+		if !planned.Requirements.Get(key).Within(req) {
+			return fmt.Errorf("the pods need %s, the move launches %s", req, planned.Requirements.Get(key))
+		}
+	}
+	return nil
 }

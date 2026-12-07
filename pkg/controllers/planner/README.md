@@ -61,8 +61,12 @@ What is automatic:
 - **The destinations check simulates as planning did.** It reruns the scheduling simulation for the move's sources
   and judges the move's pods against its launches, or, for a terminate-first move, its refills (the NodeClaims
   provisioning launches after it, which its simulation planned). A static NodeClaim is opened from the move's
-  template, with its labels and taints, so a pod that doesn't fit the template stops the move. A pod constraint a
-  method adds to pod or NodeClaim requirements is therefore rechecked for every move that moves pods.
+  template, with its labels and taints, so a pod that doesn't fit the template stops the move. Each new node the
+  simulation needs for the move's pods must match a different one the move launches: the same NodePool, the same
+  labels from its template, and requirements at least as narrow on every key (`Requirement.Within`), not just the
+  same count and cost. A pod constraint a method adds to pod or NodeClaim requirements, such as a selector derived
+  from an annotation, is therefore rechecked for every move that moves pods, and a change to it after planning stops
+  the move; the next pass plans it again.
 - **Every check runs before every step it lists**, including step 3, where the sources' pods are evicted and their
   NodeClaims deleted.
 - **Budgets, PDBs, do-not-disrupt, nomination, ranking, footprints and rollback**, as for every other method, from
@@ -231,7 +235,10 @@ NodePools, instance types, daemonsets and topology itself, as every simulation d
   static NodePool isn't reactively scheduled, so the move's static NodeClaims are opened from their templates before
   scheduling (`scheduling.OpenStaticNodeClaims`) and its pods may be placed on them, as on any new node. New nodes that hold only
   other pods are ignored, so an unrelated pending pod that needs its own node no longer throws the move away. As today,
-  a single replacement's instance types must still fit. Unlike today, it doesn't fail a move whose pods now fit with no
+  a single replacement's instance types must still fit. Each new node the pods need must also match a NodeClaim the
+  move launches (`matchLaunches`): the same NodePool and template labels, and requirements at least as narrow on every
+  key but the hostname and instance type, so a launch whose labels no longer suit its pods stops the move even when
+  the count and cost still match. Unlike today, it doesn't fail a move whose pods now fit with no
   new node: that a cheaper move exists is left to the next planning simulation, which still prefers existing nodes, as
   a cheaper replacement is. The simulation runs before step 1 and again before step 2; nothing from the first run is
   kept but where it placed the pods (below). For a move that launches replacements it runs once more before step 3
@@ -428,7 +435,9 @@ fails on upstream main.
   existing nodes and the NodeClaims the move plans; before step 3 it stops for a pod that bound before the taint and
   has no destination, and a move that launched replacements simulates its pods once more and stops if one no longer
   fits on an existing node, so a destination relabelled or tainted while the replacements started is caught before the
-  sources are deleted. Today the queue deletes the sources once the replacements are initialized. Today none of these is rechecked, so a drifted static node whose pods need a label the new
+  sources are deleted. Today the queue deletes the sources once the replacements are initialized. The new nodes the
+  pods need are matched to the move's launches by NodePool, template labels and requirements, where today's
+  validation compares only their number and instance types. Today none of these is rechecked, so a drifted static node whose pods need a label the new
   template dropped is replaced and its pods are left pending. A static move also stops when its pods would need a
   dynamic NodePool's new node: it plans none. The destinations check claims the nodes it places pods on, so these
   moves no longer run alongside a move that uses the same free capacity.

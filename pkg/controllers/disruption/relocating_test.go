@@ -29,6 +29,7 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
@@ -104,6 +105,39 @@ var _ = Describe("Moves that relocate pods check their destinations", func() {
 		bindPodTo(node, map[string]string{deviceLabel: "nowhere"})
 		expectStoppedBy(executeMoves(moves...), disruption.CheckDestinations, node)
 		Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
+	})
+	Context("Planned launches", func() {
+		var move *disruption.Move
+		BeforeEach(func() {
+			// The NodePool offers gpu-a and gpu-b nodes; the drifted node's pod needs gpu-b, so drift plans a gpu-b
+			// replacement.
+			nodePool := backoffNodePool()
+			nodePool.Spec.Template.Spec.Requirements = []v1.NodeSelectorRequirementWithMinValues{{
+				Key: deviceLabel, Operator: corev1.NodeSelectorOpIn, Values: []string{"gpu-a", "gpu-b"},
+			}}
+			nc, node, _ := driftedNodeClaimAndNode(nodePool.Name, -time.Hour, nil)
+			ExpectApplied(ctx, env.Client, nodePool, nc, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nc})
+			bindPodTo(node, map[string]string{deviceLabel: "gpu-b"})
+
+			moves := generateMoves(disruption.NewDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)))
+			Expect(moves).To(HaveLen(1))
+			Expect(moves[0].Launches()).To(HaveLen(1))
+			Expect(moves[0].Launches()[0].Requirements.Get(deviceLabel).Values()).To(ConsistOf("gpu-b"))
+			move = moves[0]
+		})
+		It("starts the move while its launch still fits its pods", func() {
+			out := executeMoves(move)
+			Expect(out.Stopped).To(BeEmpty())
+			Expect(out.Started).To(HaveLen(1))
+		})
+		It("stops the move when its pods need other labels than the launch it planned", func() {
+			// The move was planned while the pod needed gpu-a, as when a method derives the selector from an annotation
+			// that changed after planning: the launch has the right count, instance types and cost, and the wrong label.
+			move.Launches()[0].Requirements[deviceLabel] = scheduling.NewRequirement(deviceLabel, corev1.NodeSelectorOpIn, "gpu-a")
+			expectStoppedBy(executeMoves(move), disruption.CheckDestinations, move.Sources()[0].Node)
+			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
+		})
 	})
 	Context("Before step 3", func() {
 		var nc *v1.NodeClaim
