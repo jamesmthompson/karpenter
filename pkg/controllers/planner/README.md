@@ -101,6 +101,9 @@ What the author still decides:
   NodePool budgets they count against. A method that shares drift's budget returns `Drifted` from `BudgetReason` and
   its own `Reason`, so it doesn't share drift's back-off or reporting. A new budget reason also needs the API's
   `DisruptionReason` value.
+- **Which undefined labels a compatibility check accepts.** Each check passes its own set to
+  `scheduling.AllowUndefined` (most pass `v1.WellKnownLabels`). To let one check accept a new key, pass a wider set
+  at that check; there is no shared option to widen, so the other checks are unaffected.
 - **Its priority bit** in order.go, if no existing bit gives its moves the right rank, and its delay.
 - **How it simulates**, if not as drift, consolidation or repair do: the destinations check simulates a move as
   `Move.simulation` derives from the move (a cost move doesn't use nodes within consolidateAfter, a repair move

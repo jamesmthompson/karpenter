@@ -204,7 +204,7 @@ func (n *NodeClaim) checkVolumeLimits(in nodeClaimInput, fit nodeClaimFit) (node
 
 func (n *NodeClaim) checkRequirements(in nodeClaimInput, fit nodeClaimFit) (nodeClaimFit, error) {
 	baseRequirements := scheduling.NewRequirements(n.Requirements.Values()...)
-	if err := baseRequirements.Compatible(in.podData.Requirements, scheduling.AllowUndefinedWellKnownLabels); err != nil {
+	if err := baseRequirements.Compatible(in.podData.Requirements, scheduling.AllowUndefined(v1.WellKnownLabels)); err != nil {
 		return fit, fmt.Errorf("incompatible requirements, %w", err)
 	}
 	baseRequirements.Add(in.podData.Requirements.Values()...)
@@ -242,7 +242,7 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 	// This ensures the NodeClaim satisfies the selected volume topology constraints,
 	// while TSC counting uses pod's original affinity.
 	if volReqs != nil {
-		if err := nodeClaimRequirements.Compatible(volReqs, scheduling.AllowUndefinedWellKnownLabels); err != nil {
+		if err := nodeClaimRequirements.Compatible(volReqs, scheduling.AllowUndefined(v1.WellKnownLabels)); err != nil {
 			return nil, nil, nil, nil, fmt.Errorf("incompatible volume requirements, %w", err)
 		}
 		nodeClaimRequirements.Add(volReqs.Values()...)
@@ -260,7 +260,7 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 			return nil, nil, nil, nil, fmt.Errorf("allocating dynamic resources, %w", err)
 		}
 		// Merge the allocation's topology requirements into the NodeClaim's requirements (intersection-based narrowing).
-		if err := nodeClaimRequirements.Compatible(result.Requirements, scheduling.AllowUndefinedWellKnownLabels); err != nil {
+		if err := nodeClaimRequirements.Compatible(result.Requirements, scheduling.AllowUndefined(v1.WellKnownLabels)); err != nil {
 			return nil, nil, nil, nil, fmt.Errorf("incompatible dynamic resource requirements, %w", err)
 		}
 		nodeClaimRequirements.Add(result.Requirements.Values()...)
@@ -272,11 +272,11 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 	// affinity.
 	// NOTE: Topology requirements should come last since they can result in a single domain from a set of compatible
 	// domains. This can result in unnecessary failures from subsequent checks that narrow requirements.
-	topologyRequirements, err := n.topology.AddRequirements(pod, n.Spec.Taints, podData.StrictRequirements, nodeClaimRequirements, scheduling.AllowUndefinedWellKnownLabels)
+	topologyRequirements, err := n.topology.AddRequirements(pod, n.Spec.Taints, podData.StrictRequirements, nodeClaimRequirements, scheduling.AllowUndefined(v1.WellKnownLabels))
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	if err = nodeClaimRequirements.Compatible(topologyRequirements, scheduling.AllowUndefinedWellKnownLabels); err != nil {
+	if err = nodeClaimRequirements.Compatible(topologyRequirements, scheduling.AllowUndefined(v1.WellKnownLabels)); err != nil {
 		return nil, nil, nil, nil, err
 	}
 	nodeClaimRequirements.Add(topologyRequirements.Values()...)
@@ -327,7 +327,7 @@ func (n *NodeClaim) Add(ctx context.Context, pod *corev1.Pod, podData *PodData, 
 	n.Spec.Resources.Requests = resources.Merge(n.Spec.Resources.Requests, podData.Requests)
 	n.Requirements = nodeClaimRequirements
 	n.topology.Register(corev1.LabelHostname, n.hostname)
-	n.topology.Record(pod, n.Spec.Taints, nodeClaimRequirements, scheduling.AllowUndefinedWellKnownLabels)
+	n.topology.Record(pod, n.Spec.Taints, nodeClaimRequirements, scheduling.AllowUndefined(v1.WellKnownLabels))
 	hostPorts := scheduling.GetHostPorts(pod)
 	for _, group := range n.daemonOverheadGroups {
 		group.HostPortUsage.Add(pod, hostPorts)
@@ -398,7 +398,7 @@ func (n *NodeClaim) offeringsToReserve(
 			}
 			// Track every incompatible offering for release. Since releasing a reservation is a no-op when there is no
 			// reservation for the given host, there's no need to check that a reservation actually exists for the offering.
-			if !nodeClaimRequirements.IsCompatible(o.Requirements, scheduling.AllowUndefinedWellKnownLabels) {
+			if !nodeClaimRequirements.IsCompatible(o.Requirements, scheduling.AllowUndefined(v1.WellKnownLabels)) {
 				continue
 			}
 			if o.CapacityType() != v1.CapacityTypeReserved {
@@ -727,7 +727,7 @@ func fits(instanceType *cloudprovider.InstanceType, requests corev1.ResourceList
 	for _, group := range instanceType.AllocatableOfferingsList() {
 		resourceFit := resources.Fits(requests, group.Allocatable)
 		for _, of := range group.Offerings {
-			if requirements.IsCompatible(of.Requirements, scheduling.AllowUndefinedWellKnownLabels) {
+			if requirements.IsCompatible(of.Requirements, scheduling.AllowUndefined(v1.WellKnownLabels)) {
 				hasOffering = true
 				if resourceFit {
 					return true, true

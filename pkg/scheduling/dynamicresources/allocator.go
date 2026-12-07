@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 )
@@ -1078,7 +1079,7 @@ func compatibilityOptions(superposed bool) []option.Function[scheduling.Compatib
 	if !superposed {
 		return nil
 	}
-	return []option.Function[scheduling.CompatibilityOptions]{scheduling.AllowUndefinedWellKnownLabels}
+	return []option.Function[scheduling.CompatibilityOptions]{scheduling.AllowUndefined(v1.WellKnownLabels)}
 }
 
 // copyRequirements creates a shallow copy of a Requirements map.

@@ -27,6 +27,7 @@ import (
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/utils/pod"
@@ -271,7 +272,7 @@ func (s *Scheduler) claimCompetition() string {
 			continue
 		}
 		for _, q := range s.replay.competing {
-			if s.preferences.CouldLand(t.Spec.Taints, t.Requirements, q, scheduling.AllowUndefinedWellKnownLabels) {
+			if s.preferences.CouldLand(t.Spec.Taints, t.Requirements, q, scheduling.AllowUndefined(v1.WellKnownLabels)) {
 				return fmt.Sprintf("competing pod: pod %s, which isn't replayed, could go on a new NodeClaim of NodePool %s", klog.KObj(q), t.NodePoolName)
 			}
 		}

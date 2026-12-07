@@ -25,6 +25,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 )
@@ -35,6 +36,13 @@ var _ = Describe("Requirements", func() {
 			requirements := NewRequirements(NewRequirement(corev1.LabelFailureDomainBetaZone, corev1.NodeSelectorOpIn, "test"))
 			Expect(requirements.Has(corev1.LabelFailureDomainBetaZone)).To(BeFalse())
 			Expect(requirements.Get(corev1.LabelTopologyZone).Has("test")).To(BeTrue())
+		})
+
+		It("should allow undefined only the keys a caller passes to AllowUndefined", func() {
+			custom := NewRequirements(NewRequirement("example.com/device", corev1.NodeSelectorOpIn, "gpu"))
+			Expect(NewRequirements().Compatible(custom, AllowUndefined(sets.New("example.com/device")))).To(Succeed())
+			Expect(NewRequirements().Compatible(custom, AllowUndefined(v1.WellKnownLabels))).ToNot(Succeed())
+			Expect(NewRequirements().Compatible(custom)).ToNot(Succeed())
 		})
 
 		// Use a well known label like zone, because it behaves differently than custom labels

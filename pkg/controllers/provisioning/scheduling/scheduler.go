@@ -1201,7 +1201,7 @@ func isDaemonPodCompatible(nodeClaimTemplate *NodeClaimTemplate, it *cloudprovid
 	for {
 		podRequirements := scheduling.NewStrictPodRequirements(pod)
 		// We don't consider pod preferences for scheduling requirements since we know that pod preferences won't matter with Daemonset scheduling
-		if nodeClaimTemplate.Requirements.IsCompatible(podRequirements, scheduling.AllowUndefinedWellKnownLabels) &&
+		if nodeClaimTemplate.Requirements.IsCompatible(podRequirements, scheduling.AllowUndefined(v1.WellKnownLabels)) &&
 			// We use Intersects instead of IsCompatible for instance type requirements since we want to ignore any custom keys on the daemonset pod since they
 			// will not be available on the instance type requirements.
 			it.Requirements.Intersects(podRequirements) == nil {

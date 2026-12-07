@@ -215,7 +215,7 @@ func drawScenario(t *caseT, cfg Config, satisfiable bool) scenario {
 			return nil
 		}
 		return lo.Filter(it.Offerings.Available(), func(o *cloudprovider.Offering, _ int) bool {
-			return npRequirements.IsCompatible(o.Requirements, pkgscheduling.AllowUndefinedWellKnownLabels)
+			return npRequirements.IsCompatible(o.Requirements, pkgscheduling.AllowUndefined(v1.WellKnownLabels))
 		})
 	}
 	candidates := lo.Filter(its, func(it *cloudprovider.InstanceType, _ int) bool { return len(launchable(it)) > 0 })

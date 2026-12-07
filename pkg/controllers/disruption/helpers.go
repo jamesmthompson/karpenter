@@ -368,13 +368,13 @@ func templateCompatible(nct *scheduling.NodeClaimTemplate, it *cloudprovider.Ins
 
 // templateCompatibleInstanceType is templateCompatible's instance-type half.
 func templateCompatibleInstanceType(nct *scheduling.NodeClaimTemplate, it *cloudprovider.InstanceType) bool {
-	return nct.Requirements.IsCompatible(it.Requirements, pkgscheduling.AllowUndefinedWellKnownLabels)
+	return nct.Requirements.IsCompatible(it.Requirements, pkgscheduling.AllowUndefined(v1.WellKnownLabels))
 }
 
 // templateCompatibleOffering is templateCompatible's offering half.
 func templateCompatibleOffering(nct *scheduling.NodeClaimTemplate, it *cloudprovider.InstanceType, o *cloudprovider.Offering) bool {
 	return it.Requirements.Get(corev1.LabelTopologyZone).Has(o.Zone()) &&
-		nct.Requirements.IsCompatible(o.Requirements, pkgscheduling.AllowUndefinedWellKnownLabels)
+		nct.Requirements.IsCompatible(o.Requirements, pkgscheduling.AllowUndefined(v1.WellKnownLabels))
 }
 
 // staticReservations reports whether a static NodePool's replacement can only land in full capacity reservations, so
@@ -430,7 +430,7 @@ func awaitsTransientCapacity(ctx context.Context, cloudProvider cloudprovider.Cl
 				continue
 			}
 			if lo.EveryBy(podReqs, func(r pkgscheduling.Requirements) bool {
-				return r.IsCompatible(it.Requirements, pkgscheduling.AllowUndefinedWellKnownLabels) && r.IsCompatible(o.Requirements, pkgscheduling.AllowUndefinedWellKnownLabels)
+				return r.IsCompatible(it.Requirements, pkgscheduling.AllowUndefined(v1.WellKnownLabels)) && r.IsCompatible(o.Requirements, pkgscheduling.AllowUndefined(v1.WellKnownLabels))
 			}) {
 				return true
 			}
