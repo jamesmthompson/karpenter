@@ -166,7 +166,8 @@ func (p *staticPool) staticMove(c *Candidate, replacing int64, publishBlocked fu
 		results := scheduling.Results{NewNodeClaims: []*scheduling.NodeClaim{{NodeClaimTemplate: *p.template}}}
 		return newMove(c, replacementsFromNodeClaims(results.NewNodeClaims...), results, "")
 	case staticTerminateFirst:
-		return newMove(c, nil, scheduling.Results{}, reason)
+		// Static provisioning refills the NodePool from its template once the candidate is gone.
+		return newMove(c, nil, scheduling.Results{NewNodeClaims: []*scheduling.NodeClaim{{NodeClaimTemplate: *p.template}}}, reason)
 	case staticBlocked:
 		publishBlocked(c, blocked)
 	}

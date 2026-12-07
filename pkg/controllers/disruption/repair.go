@@ -82,9 +82,10 @@ func (r *Repair) newMove(c *Candidate, launches []*Replacement, results pschedul
 	if c.OwnedByStaticNodePool() {
 		checks = append(checks, r.Static())
 	}
-	m := NewMove(r, checks, []*Candidate{c}, launches, results)
-	m.TerminateFirstReason = terminateFirst
-	return m
+	if len(c.ReschedulablePods()) > 0 {
+		checks = append(checks, r.Destinations(), r.Pods())
+	}
+	return withTerminateFirst(NewMove(r, checks, []*Candidate{c}, launches, results), terminateFirst, results)
 }
 
 // newRebootMove builds a move that hands the node to the reboot controller when it executes. It is rechecked for its

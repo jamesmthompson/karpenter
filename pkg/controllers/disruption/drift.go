@@ -49,11 +49,14 @@ func NewDrift(c consolidation) *Drift {
 	return &Drift{Checks: c.Checks}
 }
 
-// newMove builds a drift move. It is rechecked for its source, budget and the NodePool's drift back-off.
+// newMove builds a drift move. It is rechecked for its source, budget, the NodePool's drift back-off, and, if it
+// moves pods, their destinations and the pods before step 3.
 func (d *Drift) newMove(c *Candidate, launches []*Replacement, results scheduling.Results, terminateFirst TerminateFirstReason) *Move {
-	m := NewMove(d, []Check{d.Sources(d.ShouldDisrupt), d.Budget(), d.Backoff()}, []*Candidate{c}, launches, results)
-	m.TerminateFirstReason = terminateFirst
-	return m
+	checks := []Check{d.Sources(d.ShouldDisrupt), d.Budget(), d.Backoff()}
+	if len(c.ReschedulablePods()) > 0 {
+		checks = append(checks, d.Destinations(), d.Pods())
+	}
+	return withTerminateFirst(NewMove(d, checks, []*Candidate{c}, launches, results), terminateFirst, results)
 }
 
 // ShouldDisrupt is a predicate used to filter candidates

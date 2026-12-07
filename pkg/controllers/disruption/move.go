@@ -144,6 +144,11 @@ type Move struct {
 
 	Actions              []Action
 	TerminateFirstReason TerminateFirstReason
+	// Refills are the NodeClaims provisioning launches after a terminate-first move deletes its sources: reactive
+	// provisioning for the pods its simulation placed on new nodes, or static provisioning refilling a static NodePool.
+	// The move doesn't launch them, but its pods are planned onto them: its bind-pod actions name them after its
+	// launches (NewNodeName), and the destinations check judges against them as it does against launches.
+	Refills []*pscheduling.NodeClaim
 
 	// Score breaks ties in ExecutionOrder: the lowest score BalancedVerdict gave the move when its generator approved
 	// it, in the NodePools the generator's scope judges. A move no Balanced score judged (emptiness, drift, repair,
@@ -212,6 +217,16 @@ func NewMove(gen Generator, predicate []Check, sources []*Candidate, launches []
 	return m
 }
 
+// withTerminateFirst makes m a terminate-first move for reason, if reason isn't "": it deletes its sources before
+// anything replaces them, and the new NodeClaims of the simulation that planned it are its refills.
+func withTerminateFirst(m *Move, reason TerminateFirstReason, results pscheduling.Results) *Move {
+	m.TerminateFirstReason = reason
+	if reason != "" {
+		m.Refills = results.NewNodeClaims
+	}
+	return m
+}
+
 // NewRebootMove builds a move that reboots one node in place.
 func NewRebootMove(gen Generator, predicate []Check, source *Candidate) *Move {
 	return &Move{ID: uuid.New(), Generator: gen, Predicate: requireChecks(predicate), Actions: []Action{{Kind: RebootNode, Source: source}}}
@@ -255,6 +270,11 @@ func (m *Move) Sources() []*Candidate {
 // Launches are the NodeClaims the move adds, in order.
 func (m *Move) Launches() []*Replacement {
 	return lo.FilterMap(m.Actions, func(a Action, _ int) (*Replacement, bool) { return a.Launch, a.Kind == AddNode })
+}
+
+// newNodes are the NodeClaims the move's pods are planned onto: its launches, then its refills.
+func (m *Move) newNodes() []*pscheduling.NodeClaim {
+	return append(lo.Map(m.Launches(), func(r *Replacement, _ int) *pscheduling.NodeClaim { return r.NodeClaim }), m.Refills...)
 }
 
 // Of returns the move's actions of a kind.

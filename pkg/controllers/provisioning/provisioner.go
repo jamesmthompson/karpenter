@@ -306,9 +306,11 @@ func (p *Provisioner) NewScheduler(
 	if err != nil {
 		return nil, fmt.Errorf("listing nodepools, %w", err)
 	}
+	// A static NodePool is given to the scheduler only for the static NodeClaims opts open (OpenStaticNodeClaims).
+	static := scheduler.StaticNodePools(opts...)
 	nodePools = lo.Filter(nodePools, func(np *v1.NodePool, _ int) bool {
 		if nodepoolutils.IsStatic(np) {
-			return false
+			return static.Has(np.Name)
 		}
 		if !np.StatusConditions(status.WithObservedOnly()).IsTrue(status.ConditionReady) {
 			log.FromContext(ctx).WithValues("NodePool", klog.KObj(np)).Error(err, "ignoring nodepool, not ready")

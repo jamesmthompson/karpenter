@@ -107,6 +107,21 @@ type options struct {
 	replay *replay
 	// leftOut are the provider IDs of the nodes the simulation removes (LeavingOut).
 	leftOut []string
+	// static are the templates of the static NodeClaims opened before scheduling (OpenStaticNodeClaims).
+	static []*NodeClaimTemplate
+}
+
+// OpenStaticNodeClaims opens a NodeClaim from each template before any pod is scheduled, so pods may be placed on it:
+// the static NodeClaims a disruption move launches, or that static provisioning launches to refill a static NodePool.
+// The scheduler opens no other NodeClaim from a static NodePool. The provisioner gives the scheduler these NodePools
+// and their instance types (StaticNodePools).
+func OpenStaticNodeClaims(templates ...*NodeClaimTemplate) Options {
+	return func(opts *options) { opts.static = append(opts.static, templates...) }
+}
+
+// StaticNodePools are the NodePools of the static NodeClaims opts open (OpenStaticNodeClaims).
+func StaticNodePools(opts ...Options) sets.Set[string] {
+	return sets.New(lo.Map(option.Resolve(opts...).static, func(t *NodeClaimTemplate, _ int) string { return t.NodePoolName })...)
 }
 
 // LeavingOut says the simulation removes the nodes with these provider IDs, a disruption's sources: they don't count
@@ -192,6 +207,10 @@ func NewScheduler(
 	// Pre-filter instance types eligible for NodePools to reduce work done during scheduling loops for pods
 	// if no templates remain, we still want to build the scheduler so that Karpenter can ack pods which can schedule to existing and in-flight capacity
 	templates := lo.FilterMap(nodePools, func(np *v1.NodePool, _ int) (*NodeClaimTemplate, bool) {
+		// A static NodePool's NodeClaims are only those OpenStaticNodeClaims opens.
+		if np.Spec.Replicas != nil {
+			return nil, false
+		}
 		var err error
 		nct := NewNodeClaimTemplate(np)
 		nct.InstanceTypeOptions, _, err = filterInstanceTypesByRequirements(instanceTypes[np.Name], nct.Requirements, &corev1.Pod{}, corev1.ResourceList{}, []DaemonOverheadGroup{{InstanceTypes: instanceTypes[np.Name], HostPortUsage: scheduling.NewHostPortUsage()}}, corev1.ResourceList{}, minValuesPolicy == karpopts.MinValuesPolicyBestEffort)
@@ -243,7 +262,11 @@ func NewScheduler(
 		if resolved.reservedOfferingMode == ReservedOfferingModeStrict || len(resolved.creditReservationCapacity) > 0 {
 			s.record.unreplayable("reserved capacity was simulated in strict mode or with credited reservations")
 		}
+		if len(resolved.static) > 0 {
+			s.record.unreplayable("static NodeClaims were opened before scheduling")
+		}
 	}
+	s.openStaticNodeClaims(ctx, resolved.static, daemonSetPods)
 
 	npByName := lo.SliceToMap(nodePools, func(np *v1.NodePool) (string, *v1.NodePool) {
 		return np.Name, np
@@ -261,6 +284,25 @@ func NewScheduler(
 		}
 	}
 	return s
+}
+
+// openStaticNodeClaims opens a NodeClaim from each template (OpenStaticNodeClaims), with the instance types of its
+// NodePool that its requirements allow, as a NodePool's template is given. A template none of whose instance types
+// fits opens nothing.
+func (s *Scheduler) openStaticNodeClaims(ctx context.Context, templates []*NodeClaimTemplate, daemonSetPods []*corev1.Pod) {
+	for _, t := range templates {
+		nct := *t
+		its := s.instanceTypes[nct.NodePoolName]
+		nct.InstanceTypeOptions, _, _ = filterInstanceTypesByRequirements(its, nct.Requirements, &corev1.Pod{}, corev1.ResourceList{},
+			[]DaemonOverheadGroup{{InstanceTypes: its, HostPortUsage: scheduling.NewHostPortUsage()}}, corev1.ResourceList{}, s.minValuesPolicy == karpopts.MinValuesPolicyBestEffort)
+		if len(nct.InstanceTypeOptions) == 0 {
+			continue
+		}
+		overhead := buildDaemonOverheadGroups(ctx, s.predictionStore, []*NodeClaimTemplate{&nct}, daemonSetPods)
+		s.daemonOverheadGroups[&nct] = overhead[&nct]
+		s.newNodeClaims = append(s.newNodeClaims, NewNodeClaim(&nct, s.topology, overhead[&nct], nct.InstanceTypeOptions, s.reservationManager,
+			s.reservedOfferingMode, s.creditReservationCapacity))
+	}
 }
 
 type PodData struct {

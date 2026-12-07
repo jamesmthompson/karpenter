@@ -204,8 +204,10 @@ func shadowReplayKept(ctx context.Context, s *Reader, m *Move, pdbs *pdb.Limits,
 	fresh := s.ch.Reader()
 	fresh.dry = true
 	shadowCompared.Add(1)
-	results, err := fresh.Simulate(ctx, pdbs, []pscheduling.Options{pscheduling.IsConsolidationSimulation},
-		SimulationOptions{Replay: &replayInput{record: record, destinationsOnly: false}}, sources...)
+	opts, sim := m.simulation()
+	replay := sim
+	replay.Replay = &replayInput{record: record, destinationsOnly: false}
+	results, err := fresh.Simulate(ctx, pdbs, opts, replay, sources...)
 	if err != nil {
 		shadowMismatch("move %s: the kept record's replay against every node failed: %v", m.ID, err)
 		return
@@ -213,7 +215,7 @@ func shadowReplayKept(ctx context.Context, s *Reader, m *Move, pdbs *pdb.Limits,
 	if why := replayFailure(results, record); why != "" {
 		shadowMismatch("move %s: the destinations check kept its record, but against every node %s", m.ID, why)
 	}
-	results, err = fresh.Simulate(ctx, pdbs, []pscheduling.Options{pscheduling.IsConsolidationSimulation}, SimulationOptions{}, sources...)
+	results, err = fresh.Simulate(ctx, pdbs, opts, sim, sources...)
 	if err != nil {
 		count("shadow/divergence")
 		return

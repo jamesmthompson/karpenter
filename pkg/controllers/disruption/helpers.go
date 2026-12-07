@@ -56,6 +56,9 @@ type SimulationOptions struct {
 	Record bool
 	// Replay replays a record instead of simulating afresh (placementRecord, replayInput).
 	Replay *replayInput
+	// Static are the templates of static NodeClaims to open before scheduling (scheduling.OpenStaticNodeClaims): a
+	// static NodePool isn't reactively scheduled, so a simulation places pods on its NodeClaims only through these.
+	Static []*scheduling.NodeClaimTemplate
 }
 
 // Simulate simulates rescheduling the candidates' pods, with the pending pods, onto the cluster as it is now without
@@ -163,6 +166,9 @@ func simulateScheduling(ctx context.Context, kubeClient client.Client, provision
 	opts = append(opts, schedulerOpts...)
 	if simulationOpts.Record {
 		opts = append(opts, scheduling.RecordPlacements)
+	}
+	if len(simulationOpts.Static) > 0 {
+		opts = append(opts, scheduling.OpenStaticNodeClaims(simulationOpts.Static...))
 	}
 	if simulationOpts.Replay != nil {
 		replayed, replay, why := simulationOpts.Replay.prepare(pods, candidatePods)

@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
+	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
@@ -94,7 +95,7 @@ func (ch Checks) destinations(ctx context.Context, s *Reader, m *Move) (sets.Set
 	if err != nil {
 		return nil, err
 	}
-	planned := lo.Map(m.Launches(), func(r *Replacement, _ int) *pscheduling.NodeClaim { return r.NodeClaim })
+	planned := m.newNodes()
 	results, used, why := ch.replay(ctx, s, m, pdbs, sources, moving, planned)
 	if why == "" {
 		count("destinations/kept")
@@ -102,7 +103,9 @@ func (ch Checks) destinations(ctx context.Context, s *Reader, m *Move) (sets.Set
 	} else {
 		countf("destinations/fallback/%s", reasonKind(why))
 		count("destinations/simulations")
-		results, err = s.Simulate(ctx, pdbs, []pscheduling.Options{pscheduling.IsConsolidationSimulation}, SimulationOptions{Record: true}, sources...)
+		opts, sim := m.simulation()
+		sim.Record = true
+		results, err = s.Simulate(ctx, pdbs, opts, sim, sources...)
 		if err != nil {
 			return nil, failed(err)
 		}
@@ -142,8 +145,9 @@ func (ch Checks) replay(ctx context.Context, s *Reader, m *Move, pdbs *pdb.Limit
 	case record.Unreplayable != "":
 		return pscheduling.Results{}, nil, "unreplayable: " + record.Unreplayable
 	}
-	results, err := s.Simulate(ctx, pdbs, []pscheduling.Options{pscheduling.IsConsolidationSimulation},
-		SimulationOptions{Replay: &replayInput{record: record, destinationsOnly: true}}, sources...)
+	opts, sim := m.simulation()
+	sim.Replay = &replayInput{record: record, destinationsOnly: true}
+	results, err := s.Simulate(ctx, pdbs, opts, sim, sources...)
 	if err != nil {
 		return pscheduling.Results{}, nil, fmt.Sprintf("replay error: %s", err)
 	}
@@ -155,6 +159,33 @@ func (ch Checks) replay(ctx context.Context, s *Reader, m *Move, pdbs *pdb.Limit
 		return pscheduling.Results{}, nil, fmt.Sprintf("judged: %s", err)
 	}
 	return results, used, ""
+}
+
+// simulation is how the destinations check simulates the move: as its method planned it.
+//   - A move made to save cost (consolidation) doesn't place pods on nodes still within their consolidateAfter.
+//   - A repair move simulates all of its sources' reschedulable pods, even those whose eviction is blocked now.
+//   - A terminate-first move whose source holds a full reservation simulates with the source's slot credited back, in
+//     strict mode, as SimulateSchedulingWithReservedFallback's second pass does.
+//   - A static NodePool isn't reactively scheduled, so the move's static NodeClaims, launches or refills, are opened
+//     from their templates before scheduling, with their labels and taints, and the pods may be placed on them.
+func (m *Move) simulation() ([]pscheduling.Options, SimulationOptions) {
+	var opts []pscheduling.Options
+	if m.Kind() == ConsolidationMove {
+		opts = append(opts, pscheduling.IsConsolidationSimulation)
+	}
+	if m.TerminateFirstReason == TerminateFirstNoReservedCapacity {
+		for _, c := range m.Sources() {
+			if id := c.Labels()[cloudprovider.ReservationIDLabel]; id != "" && c.capacityType == v1.CapacityTypeReserved {
+				opts = append(opts, pscheduling.DisableReservedCapacityFallback, pscheduling.CreditReservationCapacity(id, 1))
+			}
+		}
+	}
+	return opts, SimulationOptions{
+		IncludeBlockedCandidatePods: m.Class() == RepairDisruptionClass,
+		Static: lo.FilterMap(m.newNodes(), func(nc *pscheduling.NodeClaim, _ int) (*pscheduling.NodeClaimTemplate, bool) {
+			return &nc.NodeClaimTemplate, nc.IsStaticNodeClaim
+		}),
+	}
 }
 
 // claimedSinceError says another move claimed some of the nodes after the check that would claim them began.
@@ -189,6 +220,10 @@ func judgeDestinations(results pscheduling.Results, moving sets.Set[types.UID], 
 		}
 	}
 	got := lo.Filter(results.NewNodeClaims, func(nc *pscheduling.NodeClaim, _ int) bool { return holdsMovePod(nc.Pods) })
+	// The simulation's static NodeClaims are the move's own, opened from their templates (Move.simulation), so only
+	// the other new nodes are compared with what the move plans.
+	got = lo.Reject(got, func(nc *pscheduling.NodeClaim, _ int) bool { return nc.IsStaticNodeClaim })
+	planned = lo.Reject(planned, func(nc *pscheduling.NodeClaim, _ int) bool { return nc.IsStaticNodeClaim })
 	switch {
 	case len(got) > len(planned):
 		return nil, fmt.Errorf("the pods need %d new nodes, the move launches %d", len(got), len(planned))

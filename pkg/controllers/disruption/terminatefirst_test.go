@@ -552,6 +552,39 @@ var _ = Describe("TerminateFirstDrift", func() {
 			Expect(newNodeBinds(cmds[0])).ToNot(BeEmpty())
 		})
 
+		It("stops a terminate-first move when a pod on the source can no longer be placed", func() {
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true), ReservedCapacity: new(true)}}))
+			setupReservedOffering(0, true, v1.CapacityTypeReserved) // full but healthy, reserved-only pool
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+			bindReschedulablePod(node)
+			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
+
+			moves := generateMoves(disruption.NewDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)))
+			Expect(moves).To(HaveLen(1))
+			Expect(moves[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
+			// The move's pod is planned onto the slot its source frees, which reactive provisioning refills.
+			Expect(moves[0].Refills).To(HaveLen(1))
+
+			// After planning, a pod that no node can take binds to the source.
+			bindPodTo(node, map[string]string{deviceLabel: "nowhere"})
+			expectStoppedBy(executeMoves(moves...), disruption.CheckDestinations, node)
+			ExpectExists(ctx, env.Client, nodeClaim)
+		})
+		It("starts a terminate-first move whose pods still fit the slot its source frees", func() {
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true), ReservedCapacity: new(true)}}))
+			setupReservedOffering(0, true, v1.CapacityTypeReserved) // full but healthy, reserved-only pool
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+			bindReschedulablePod(node)
+			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
+
+			moves := generateMoves(disruption.NewDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)))
+			Expect(moves).To(HaveLen(1))
+			out := executeMoves(moves...)
+			Expect(out.Stopped).To(BeEmpty())
+			Expect(out.Started).To(HaveLen(1))
+		})
 		// kubectl describe node shows this event, so it should say why the node goes first.
 		It("says why the node goes before its replacement in the termination event", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true), ReservedCapacity: new(true)}}))
