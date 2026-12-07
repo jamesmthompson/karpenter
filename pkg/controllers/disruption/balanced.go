@@ -312,7 +312,7 @@ func balancedScore(ctx context.Context, s *Reader, m *Move) (bool, float64, erro
 	if err != nil {
 		return false, 0, err
 	}
-	savings := SumPrice(sources) - lo.SumBy(m.Launches(), func(r *Replacement) float64 { return currentLaunchPrice(pools, r) })
+	savings := SumPrice(sources) - lo.SumBy(m.Launches(), func(r *Replacement) float64 { return currentCheapestLaunchPrice(pools, r) })
 	approved, _, lowest := BalancedVerdict(savings, sources, totals)
 	return approved, lowest, nil
 }

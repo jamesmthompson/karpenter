@@ -18,6 +18,7 @@ package disruption
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -372,27 +373,73 @@ func (m *Move) Results() pscheduling.Results {
 	return out
 }
 
-// LaunchPrice is the hourly price a new NodeClaim is expected to launch at: its cheapest launchable offering compatible
-// with its requirements, across all its instance types. A NodeClaim with no such offering contributes 0. It is the one
-// price formula for new nodes: savings and the balanced check (with the instance types the NodePool offers now) both
-// use it.
-func LaunchPrice(nc *pscheduling.NodeClaim) float64 {
+// A planned launch has two prices, and a rule must pick the one that matches what it promises.
+//
+//   - MaxLaunchPrice is the most the launch can cost: its dearest launchable offering compatible with its
+//     requirements, across all its instance types and every capacity type its requirements allow. The cloud provider
+//     may launch any of them: a launch that allows spot and on-demand falls back to on-demand when spot runs out. Any
+//     rule that caps what a move may launch ("a replacement costs at most X") must use it.
+//   - CheapestLaunchPrice is the least the launch can cost. It is what the move is expected to save, and only savings,
+//     ranking and the balanced check use it. A cap checked against it holds only when the cheapest offering launches.
+//
+// To make a launch fit a cap, narrow it until its MaxLaunchPrice fits: drop its instance types over the cap
+// (pscheduling.NodeClaim.RemoveInstanceTypeOptionsByPriceAndMinValues) and pin it to spot (PinToSpot), as
+// consolidation does. Then the price the rule checked is the most the launch can cost.
+
+// MaxLaunchPrice is the most a new NodeClaim can launch at, per hour: its dearest launchable offering compatible with
+// its requirements, across all its instance types and capacity types. A NodeClaim with no such offering has no known
+// bound, so it is +Inf, and every cap refuses it.
+func MaxLaunchPrice(nc *pscheduling.NodeClaim) float64 {
+	offerings := launchableOfferings(nc.InstanceTypeOptions, nc.Requirements)
+	if len(offerings) == 0 {
+		return math.Inf(1)
+	}
+	return offerings.MostExpensive().Price
+}
+
+// MaxLaunchCost sums MaxLaunchPrice over NodeClaims: the most they can cost together.
+func MaxLaunchCost(ncs []*pscheduling.NodeClaim) float64 {
+	return lo.SumBy(ncs, MaxLaunchPrice)
+}
+
+// CheapestLaunchPrice is the least a new NodeClaim can launch at, per hour: its cheapest launchable offering
+// compatible with its requirements, across all its instance types. A NodeClaim with no such offering contributes 0.
+// It is the price savings, ranking and the balanced check use. It is not a bound on what the launch costs: a limit
+// uses MaxLaunchPrice.
+func CheapestLaunchPrice(nc *pscheduling.NodeClaim) float64 {
 	return cheapestLaunch(nc.InstanceTypeOptions, nc.Requirements)
 }
 
-func cheapestLaunch(its []*cloudprovider.InstanceType, reqs scheduling.Requirements) float64 {
-	cheapest := lo.FlatMap(its, func(it *cloudprovider.InstanceType, _ int) []*cloudprovider.Offering {
-		return it.Offerings.Launchable().Compatible(reqs)
-	})
-	if len(cheapest) == 0 {
-		return 0
-	}
-	return cloudprovider.Offerings(cheapest).Cheapest().Price
+// CheapestLaunchCost sums CheapestLaunchPrice over NodeClaims.
+func CheapestLaunchCost(ncs []*pscheduling.NodeClaim) float64 {
+	return lo.SumBy(ncs, CheapestLaunchPrice)
 }
 
-// LaunchCost sums LaunchPrice over NodeClaims.
-func LaunchCost(ncs []*pscheduling.NodeClaim) float64 {
-	return lo.SumBy(ncs, LaunchPrice)
+func cheapestLaunch(its []*cloudprovider.InstanceType, reqs scheduling.Requirements) float64 {
+	offerings := launchableOfferings(its, reqs)
+	if len(offerings) == 0 {
+		return 0
+	}
+	return offerings.Cheapest().Price
+}
+
+// launchableOfferings are the offerings of its that a launch with reqs can launch on.
+func launchableOfferings(its []*cloudprovider.InstanceType, reqs scheduling.Requirements) cloudprovider.Offerings {
+	return lo.FlatMap(its, func(it *cloudprovider.InstanceType, _ int) []*cloudprovider.Offering {
+		return it.Offerings.Launchable().Compatible(reqs)
+	})
+}
+
+// PinToSpot requires spot for a launch that allows spot and on-demand and has a launchable spot offering, so that a
+// spot shortage fails the launch instead of falling back to a dearer on-demand one. It leaves other launches alone:
+// with no spot offering, the launch is on-demand anyway. Consolidation pins its replacements this way after filtering
+// their instance types by their spot price.
+func PinToSpot(nc *pscheduling.NodeClaim) {
+	ct := nc.Requirements.Get(v1.CapacityTypeLabelKey)
+	if cloudprovider.HasCapacityTypeClass(ct, cloudprovider.CapacityTypeClassSpot) &&
+		cloudprovider.HasCapacityTypeClass(ct, cloudprovider.CapacityTypeClassOnDemand) && hasSpotOffering(nc) {
+		nc.Requirements.Add(scheduling.NewRequirement(v1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, v1.CapacityTypeSpot))
+	}
 }
 
 // DisruptionCost is the disruption cost of the move's deletions (SumDisruptionCost of its sources).
@@ -523,7 +570,7 @@ func (m *Move) SourceNodeNames() []string {
 func (m *Move) SourceCost() float64 { return SumPrice(m.Sources()) }
 
 // Savings is the expected hourly saving of the move's actions: its sources' price minus its launches' price
-// (LaunchCost). A reboot keeps the instance, so it saves nothing. It is computed once, from the prices at
+// (CheapestLaunchCost). A reboot keeps the instance, so it saves nothing. It is computed once, from the prices at
 // generation, the first time it is asked for, and again after keepSources drops sources; a generator must not change
 // the move's launches after that. It orders and reports moves; the balanced check computes the savings it judges from
 // current prices.
@@ -537,7 +584,7 @@ func (m *Move) Savings() float64 {
 	if !m.savingsKnown {
 		m.savings, m.savingsKnown = 0, true
 		if !m.IsReboot() {
-			m.savings = m.SourceCost() - LaunchCost(lo.Map(m.Launches(), func(r *Replacement, _ int) *pscheduling.NodeClaim { return r.NodeClaim }))
+			m.savings = m.SourceCost() - CheapestLaunchCost(lo.Map(m.Launches(), func(r *Replacement, _ int) *pscheduling.NodeClaim { return r.NodeClaim }))
 		}
 	}
 	return m.savings

@@ -233,8 +233,8 @@ func judgeDestinations(results pscheduling.Results, moving sets.Set[types.UID], 
 		if !lo.EveryBy(planned[0].InstanceTypeOptions, func(it *cloudprovider.InstanceType) bool { return names.Has(it.Name) }) {
 			return nil, fmt.Errorf("the move's instance types no longer fit its pods")
 		}
-	case len(got) > 0 && LaunchCost(got) > LaunchCost(planned)+1e-9:
-		return nil, fmt.Errorf("the pods need new nodes costing %.4f/h, the move launches %.4f/h", LaunchCost(got), LaunchCost(planned))
+	case len(got) > 0 && CheapestLaunchCost(got) > CheapestLaunchCost(planned)+1e-9:
+		return nil, fmt.Errorf("the pods need new nodes costing %.4f/h, the move launches %.4f/h", CheapestLaunchCost(got), CheapestLaunchCost(planned))
 	}
 	return used, nil
 }

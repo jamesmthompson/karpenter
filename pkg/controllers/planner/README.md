@@ -76,6 +76,14 @@ What the author still decides:
 - **The checks of its reason** (`own`): any rule it applied at generation that can change before the move acts, such
   as drift's back-off, the static replacement rule, repair's unhealthy cutoff, a reboot's eligibility, or a price
   limit. They run after sources, budget and limits, and before destinations. Each says which steps it runs before.
+- **Which price a rule uses.** A planned launch has two prices (move.go). `MaxLaunchPrice` (`MaxLaunchCost` for
+  several) is the most it can cost: its dearest launchable offering across all its instance types and every capacity
+  type its requirements allow, because the cloud provider may launch any of them, and a launch that allows spot and
+  on-demand falls back to on-demand when spot runs out. A rule that caps what a move launches ("a replacement costs
+  at most X") uses it, at generation and in its own check. `CheapestLaunchPrice` is what the move is expected to save
+  and is for savings and ranking only. To make a launch fit a cap, narrow the launch rather than the price: drop the
+  instance types over the cap (`RemoveInstanceTypeOptionsByPriceAndMinValues`) and pin it to spot (`PinToSpot`), as
+  consolidation does, so a spot shortage fails the launch instead of launching dearer on-demand.
 - **Its two reasons.** `Reason` is what its moves are reported under (events, metrics, the DisruptionReason
   condition, log lines) and what reason-keyed behavior, such as drift's back-off, keys on. `BudgetReason` is whose
   NodePool budgets they count against. A method that shares drift's budget returns `Drifted` from `BudgetReason` and
@@ -454,9 +462,11 @@ fails on upstream main.
   bound to, not every node its simulation placed pending pods on, and emits no scheduling-failure events for the
   simulation's other pods. When some of a move's sources fail to be tainted, the move also stops nominating the
   destinations of those sources' pods.
-- **One price formula.** A move's savings are its sources' price minus `LaunchCost` of its launches: each new node at
-  its cheapest launchable, compatible offering across all its instance types. Today's savings priced only the first
-  instance type option.
+- **Two launch prices, named for their use.** A move's savings are its sources' price minus `CheapestLaunchCost` of
+  its launches: each new node at its cheapest launchable, compatible offering across all its instance types. Today's
+  savings priced only the first instance type option. A rule that caps what a move may launch uses `MaxLaunchCost`:
+  each new node at its dearest launchable, compatible offering across all its instance types and capacity types,
+  since a launch that allows spot and on-demand falls back to on-demand when spot runs out.
 
 ## Decisions to revisit
 

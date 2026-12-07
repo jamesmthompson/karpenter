@@ -266,9 +266,9 @@ func (ch Checks) Pods() Check {
 	return c
 }
 
-// currentLaunchPrice is LaunchPrice of a launch with its instance types as its NodePool offers them now, leaving out
-// those it no longer offers.
-func currentLaunchPrice(pools *nodePools, r *Replacement) float64 {
+// currentCheapestLaunchPrice is CheapestLaunchPrice of a launch with its instance types as its NodePool offers them
+// now, leaving out those it no longer offers. The balanced check judges savings with it.
+func currentCheapestLaunchPrice(pools *nodePools, r *Replacement) float64 {
 	offered := pools.instanceTypes[r.NodePoolName]
 	return cheapestLaunch(lo.FilterMap(r.NodeClaim.InstanceTypeOptions, func(it *cloudprovider.InstanceType, _ int) (*cloudprovider.InstanceType, bool) {
 		cur, ok := offered[it.Name]

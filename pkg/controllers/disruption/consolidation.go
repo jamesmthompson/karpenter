@@ -256,10 +256,7 @@ func (c *consolidation) computeConsolidation(ctx context.Context, newMove moveBu
 	// are injected by the scheduler. If there are no spot offerings available, then there is no need to try spot since
 	// it will fail. In this case, do not add the spot requirement and instead allow launching an OD instance. This is okay
 	// to do since the pricing filter above works on available offerings, so the OD price is guaranteed to be cheaper.
-	ctReq := results.NewNodeClaims[0].Requirements.Get(v1.CapacityTypeLabelKey)
-	if cloudprovider.HasCapacityTypeClass(ctReq, cloudprovider.CapacityTypeClassSpot) && cloudprovider.HasCapacityTypeClass(ctReq, cloudprovider.CapacityTypeClassOnDemand) && hasSpotOffering(results.NewNodeClaims[0]) {
-		results.NewNodeClaims[0].Requirements.Add(scheduling.NewRequirement(v1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, v1.CapacityTypeSpot))
-	}
+	PinToSpot(results.NewNodeClaims[0])
 
 	return c.withinLimits(ctx, newMove(candidates, replacementsFromNodeClaims(results.NewNodeClaims...), results)), nil
 }
