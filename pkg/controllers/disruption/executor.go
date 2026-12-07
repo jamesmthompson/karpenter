@@ -19,6 +19,7 @@ package disruption
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
@@ -175,21 +176,34 @@ func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...Footpr
 	return e.ranked(ctx, moves).execute(ctx, earlier...)
 }
 
-// rankedPlan is a plan the executor has ranked (order) and not yet run.
+// rankedPlan is a plan the executor has ranked (order) and not yet run. refused are the plan's moves that lack a check
+// their actions require (missingChecks); they fail without running.
 type rankedPlan struct {
 	e       *Executor
 	ordered []*Move
+	refused map[*Move]error
 }
 
 // ranked ranks a plan's moves, so that they get budget ahead of the plans ranked after it, and returns it to execute.
 func (e *Executor) ranked(ctx context.Context, moves []*Move) rankedPlan {
-	return rankedPlan{e: e, ordered: e.order(ctx, moves)}
+	refused := map[*Move]error{}
+	moves = lo.Filter(moves, func(m *Move, _ int) bool {
+		if missing := missingChecks(m); len(missing) > 0 {
+			refused[m] = fmt.Errorf("move %s lacks the checks %v that its actions require", m.ID, missing)
+			log.FromContext(ctx).Error(refused[m], "not executing a move")
+			return false
+		}
+		return true
+	})
+	return rankedPlan{e: e, ordered: e.order(ctx, moves), refused: refused}
 }
 
 func (p rankedPlan) execute(ctx context.Context, earlier ...Footprint) Outcome {
 	deps := dependencies(p.ordered, earlier)
 	errs, deferred := p.e.runAll(ctx, p.ordered, deps)
-	return p.e.outcome(ctx, p.ordered, errs, deferred)
+	out := p.e.outcome(ctx, p.ordered, errs, deferred)
+	maps.Copy(out.Failed, p.refused)
+	return out
 }
 
 // reader returns a reader whose destinations checks claim through the executor. A nil executor's is nil: checks then

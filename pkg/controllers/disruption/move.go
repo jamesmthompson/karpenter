@@ -156,8 +156,9 @@ type Move struct {
 	Score float64
 
 	// Predicate is checked before each of the move's steps. A failing check stops the move, and the queue cleans up
-	// its earlier writes. Every move has at least one check; a move that is deliberately not rechecked says so with
-	// NotRechecked.
+	// its earlier writes. It holds every check the move's actions require (requiredChecks), which the constructors
+	// add, and the checks its generator adds for its reason. Every move has at least one check; a move that is
+	// deliberately not rechecked says so with NotRechecked.
 	Predicate []Check
 
 	// savings is cached once computed (savingsKnown); keepSources forgets it.
@@ -196,10 +197,41 @@ func (m *Move) Priority() Priority { return m.Generator.Priority() }
 func (m *Move) Delay() time.Duration { return m.Generator.Delay() }
 
 // NewMove builds a move that gen made: it removes sources, adds launches, unbinds the sources' reschedulable pods, and
-// binds them where the simulation placed them. predicate is the move's checks; building a move without any is a
-// programming error, so it panics.
-func NewMove(gen Generator, predicate []Check, sources []*Candidate, launches []*Replacement, results pscheduling.Results) *Move {
-	m := &Move{ID: uuid.New(), Generator: gen, Predicate: requireChecks(predicate)}
+// binds them where results placed them. A terminateFirst reason makes it a terminate-first move: it deletes its
+// sources before anything replaces them, and results' new NodeClaims are its refills.
+//
+// Its predicate is the checks its actions require (requiredChecks), with filter as the sources check's filter, and
+// own, the checks gen adds for its reason. own can't leave out or replace a check the actions require: naming one is a
+// programming error, so NewMove panics.
+func (ch Checks) NewMove(gen Generator, filter CandidateFilter, own []Check, sources []*Candidate, launches []*Replacement,
+	results pscheduling.Results, terminateFirst TerminateFirstReason) *Move {
+	m := withTerminateFirst(newMove(gen, sources, launches, results), terminateFirst, results)
+	m.Predicate = ch.predicate(m, filter, own)
+	return m
+}
+
+// NewRebootMove builds a move that gen made that reboots one node in place. Its predicate is the checks its action
+// requires and own, as NewMove's.
+func (ch Checks) NewRebootMove(gen Generator, filter CandidateFilter, own []Check, source *Candidate) *Move {
+	m := &Move{ID: uuid.New(), Generator: gen, Actions: []Action{{Kind: RebootNode, Source: source}}}
+	m.Predicate = ch.predicate(m, filter, own)
+	return m
+}
+
+// NewProvisioningMove builds a move that deletes nothing: it adds launches and binds every pod results placed. Its
+// actions require no check: with no source there is no earlier step whose writes a failure would undo, and
+// Provisioner.Create checks the NodePools' limits before it creates each NodeClaim. own are its checks; a move with
+// none must say so with NotRechecked.
+func NewProvisioningMove(gen Generator, own []Check, launches []*Replacement, results pscheduling.Results) *Move {
+	m := newMove(gen, nil, launches, results)
+	m.Actions = append(m.Actions, BindActions(results, func(*corev1.Pod) bool { return true })...)
+	m.Predicate = requireChecks(own)
+	return m
+}
+
+// newMove builds the actions of a move that gen made, with no predicate.
+func newMove(gen Generator, sources []*Candidate, launches []*Replacement, results pscheduling.Results) *Move {
+	m := &Move{ID: uuid.New(), Generator: gen}
 	evicted := sets.New[types.UID]()
 	for _, c := range sources {
 		m.Actions = append(m.Actions, Action{Kind: RemoveNode, Source: c})
@@ -225,11 +257,6 @@ func withTerminateFirst(m *Move, reason TerminateFirstReason, results pschedulin
 		m.Refills = results.NewNodeClaims
 	}
 	return m
-}
-
-// NewRebootMove builds a move that reboots one node in place.
-func NewRebootMove(gen Generator, predicate []Check, source *Candidate) *Move {
-	return &Move{ID: uuid.New(), Generator: gen, Predicate: requireChecks(predicate), Actions: []Action{{Kind: RebootNode, Source: source}}}
 }
 
 func requireChecks(predicate []Check) []Check {
@@ -403,8 +430,8 @@ func (m *Move) keepSources(keep []*Candidate) {
 // Footprint is everything the move touches that another move could also touch, from its actions: the nodes it
 // removes or reboots, the existing nodes it binds pods to (planned, or claimed by a check), the pods it binds and
 // unbinds, and, if it rechecks limits, the limits of the NodePools it adds nodes to. A move that doesn't recheck limits
-// (provisioning, drift) gains nothing from waiting for another move's launches, so it holds no limits. Disruption
-// budgets are counted, not held: see Executor.
+// (provisioning) gains nothing from waiting for another move's launches, so it holds no limits. Disruption budgets are
+// counted, not held: see Executor.
 func (m *Move) Footprint() Footprint {
 	f := NewFootprint()
 	checksLimits := lo.ContainsBy(m.Predicate, func(c Check) bool { return c.Name == CheckLimits })

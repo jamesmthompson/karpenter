@@ -71,27 +71,21 @@ func NewRepair(c consolidation) *Repair {
 	}
 }
 
-// newMove builds a repair move. It is rechecked for its source and its Unhealthy budget, which doesn't count
-// uninitialized or NotReady nodes; a move that launches a static replacement is also rechecked for the NodePool's room
-// under its node limit, which the queue reserves when it launches the replacement.
+// newMove builds a repair move. Besides the checks its actions require, it is rechecked for the NodePool's unhealthy
+// cutoff and, for a source in a static NodePool, the static replacement rule (Checks.Static).
 func (r *Repair) newMove(c *Candidate, launches []*Replacement, results pscheduling.Results, terminateFirst TerminateFirstReason) *Move {
-	checks := []Check{r.Sources(r.recheckFilter), r.Budget(), r.breaker()}
-	if lo.SomeBy(launches, func(l *Replacement) bool { return l.IsStaticNodeClaim }) {
-		checks = append(checks, r.Limits())
-	}
+	own := []Check{r.breaker()}
 	if c.OwnedByStaticNodePool() {
-		checks = append(checks, r.Static())
+		own = append(own, r.Static())
 	}
-	if len(c.ReschedulablePods()) > 0 {
-		checks = append(checks, r.Destinations(), r.Pods())
-	}
-	return withTerminateFirst(NewMove(r, checks, []*Candidate{c}, launches, results), terminateFirst, results)
+	return r.NewMove(r, r.recheckFilter, own, []*Candidate{c}, launches, results, terminateFirst)
 }
 
-// newRebootMove builds a move that hands the node to the reboot controller when it executes. It is rechecked for its
-// source, its Unhealthy budget, and that its NodeClaim isn't already rebooting or deleting.
+// newRebootMove builds a move that hands the node to the reboot controller when it executes. Besides the checks its
+// action requires, it is rechecked for the NodePool's unhealthy cutoff and that its NodeClaim isn't already rebooting
+// or deleting.
 func (r *Repair) newRebootMove(c *Candidate) *Move {
-	return NewRebootMove(r, []Check{r.Sources(r.recheckFilter), r.Budget(), r.breaker(), r.Rebootable()}, c)
+	return r.NewRebootMove(r, r.recheckFilter, []Check{r.breaker(), r.Rebootable()}, c)
 }
 
 // ShouldDisrupt is a predicate that filters candidates to nodes that have an unhealthy condition matching a

@@ -212,6 +212,7 @@ var _ = BeforeEach(func() {
 })
 
 var _ = AfterEach(func() {
+	expectNoMoveLackedChecks()
 	ExpectCleanedUp(ctx, env.Client)
 
 	// Reset the metrics collectors
@@ -2539,7 +2540,7 @@ func (t testMove) build() *disruption.Move {
 			r.NodeClaim = t.Results.NewNodeClaims[i]
 		}
 	}
-	m := disruption.NewMove(lo.Ternary[disruption.Generator](t.Method != nil, t.Method, handBuilt{}), []disruption.Check{disruption.NotRechecked("built by hand in a test")}, t.Candidates, t.Replacements, t.Results)
+	m := disruption.NewHandBuiltMove(lo.Ternary[disruption.Generator](t.Method != nil, t.Method, handBuilt{}), []disruption.Check{disruption.NotRechecked("built by hand in a test")}, t.Candidates, t.Replacements, t.Results)
 	if t.ID != uuid.Nil {
 		m.ID = t.ID
 	}

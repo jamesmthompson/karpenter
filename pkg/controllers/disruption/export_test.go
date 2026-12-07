@@ -42,6 +42,21 @@ func GetCandidates(ctx context.Context, cluster *state.Cluster, kubeClient clien
 	return NewChecks(clk, cluster, kubeClient, nil, cloudProvider, recorder, queue, nil).planningReader().Candidates(ctx, disruptionClass, shouldDisrupt)
 }
 
+// NewHandBuiltMove builds a move's actions as NewMove does, with predicate as its checks instead of the ones its
+// actions require: specs that build moves by hand choose their checks. The executor refuses such a move if it lacks
+// a check its actions require.
+func NewHandBuiltMove(gen Generator, predicate []Check, sources []*Candidate, launches []*Replacement, results pscheduling.Results) *Move {
+	m := newMove(gen, sources, launches, results)
+	m.Predicate = requireChecks(predicate)
+	return m
+}
+
+// RequiredChecks are the names of the checks a move's actions require.
+func RequiredChecks(m *Move) []string { return requiredChecks(m) }
+
+// MissingChecks are the checks m's actions require that its predicate lacks.
+func MissingChecks(m *Move) []string { return missingChecks(m) }
+
 // BuildDisruptionBudgetMapping is upstream's signature for Reader.PlanningBudgets, for the specs written against it.
 func BuildDisruptionBudgetMapping(ctx context.Context, cluster *state.Cluster, clk clock.Clock, kubeClient client.Client, cloudProvider cloudprovider.CloudProvider, recorder events.Recorder, reason v1.DisruptionReason) (map[string]int, error) {
 	return NewChecks(clk, cluster, kubeClient, nil, cloudProvider, recorder, nil, nil).planningReader().PlanningBudgets(ctx, reason)

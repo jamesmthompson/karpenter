@@ -40,10 +40,10 @@ func NewEmptiness(c consolidation, opts ...option.Function[MethodOptions]) *Empt
 	return &Emptiness{consolidation: c, delay: moveDelay(opts...)}
 }
 
-// newMove builds the move that deletes one empty node. It is rechecked for its source and budget. Its pods have no
-// eviction cost, so it is not simulated.
+// newMove builds the move that deletes one empty node. It has only the checks its actions require: it moves no pods,
+// so it is not simulated, and its sources check rechecks that the node is still empty.
 func (e *Emptiness) newMove(c *Candidate) *Move {
-	return NewMove(e, []Check{e.Sources(e.recheckFilter), e.Budget()}, []*Candidate{c}, nil, scheduling.Results{})
+	return e.NewMove(e, e.recheckFilter, nil, []*Candidate{c}, nil, scheduling.Results{}, "")
 }
 
 // ShouldDisrupt is a predicate used to filter candidates. It publishes an Unconsolidatable event for a node it rejects.

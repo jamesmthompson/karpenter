@@ -44,10 +44,9 @@ func NewSingleNodeConsolidation(c consolidation, opts ...option.Function[MethodO
 	return &SingleNodeConsolidation{consolidation: c, PreviouslyUnseenNodePools: sets.New[string](), delay: moveDelay(opts...)}
 }
 
-// newMove builds a single-node consolidation move. It is rechecked for its source, budget, limits, destinations, pods
-// and Balanced score.
+// newMove builds a single-node consolidation move. It has only the checks its actions require.
 func (s *SingleNodeConsolidation) newMove(sources []*Candidate, launches []*Replacement, results pscheduling.Results) *Move {
-	return NewMove(s, []Check{s.Sources(s.recheckFilter), s.Budget(), s.Limits(), s.Destinations(), s.Pods(), s.Balanced()}, sources, launches, results)
+	return s.NewMove(s, s.recheckFilter, nil, sources, launches, results, "")
 }
 
 // Generate returns at most one move: the first candidate, in order, that can be deleted or replaced with a cheaper node.

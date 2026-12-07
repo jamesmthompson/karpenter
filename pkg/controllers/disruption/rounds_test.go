@@ -207,7 +207,7 @@ var _ = Describe("Execution in rounds", func() {
 			}
 		}}
 		pl := planner.New(env.Clock, env.Client, cluster, prov, cloudProvider, recorder, queue, clusterCost, planner.DefaultOptions())
-		opts := append(pl.Install(ctx, methods...), disruption.WithGenerationBudget(time.Hour, clk))
+		opts := append(pl.Install(ctx, checkedMethods(methods)...), disruption.WithGenerationBudget(time.Hour, clk))
 		ExpectSingletonReconciled(ctx, disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost, opts...))
 		Expect(queue.HasAny(providerID(nodes[0]))).To(BeTrue())
 		for _, t := range []string{"single", "multi"} {

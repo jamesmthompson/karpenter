@@ -201,7 +201,7 @@ var _ = Describe("Predicate", func() {
 
 var _ = Describe("Footprint", func() {
 	launchIn := func(pool string, checks ...disruption.Check) *disruption.Move {
-		return disruption.NewMove(testGenerator{}, append(checks, disruption.NotRechecked("test")), nil,
+		return disruption.NewProvisioningMove(testGenerator{}, append(checks, disruption.NotRechecked("test")),
 			[]*disruption.Replacement{{NodeClaim: &pscheduling.NodeClaim{NodeClaimTemplate: pscheduling.NodeClaimTemplate{NodePoolName: pool}}}}, pscheduling.Results{})
 	}
 	It("holds a NodePool's limits only for a move that rechecks them", func() {
@@ -216,7 +216,7 @@ var _ = Describe("Footprint", func() {
 		Expect(planner.LaunchOnlyMove(pl, "a").Footprint().Overlaps(planner.LaunchOnlyMove(pl, "b").Footprint())).To(BeFalse())
 	})
 	It("rejects a move built with no checks", func() {
-		Expect(func() { disruption.NewMove(testGenerator{}, nil, nil, nil, pscheduling.Results{}) }).To(Panic())
+		Expect(func() { disruption.NewProvisioningMove(testGenerator{}, nil, nil, pscheduling.Results{}) }).To(Panic())
 	})
 })
 

@@ -45,7 +45,7 @@ func (t testMove) build() *Move {
 			r.NodeClaim = t.Results.NewNodeClaims[i]
 		}
 	}
-	m := NewMove(lo.Ternary[Generator](t.Method != nil, t.Method, handBuilt{}), []Check{NotRechecked("built by hand in a test")}, t.Candidates, t.Replacements, t.Results)
+	m := NewHandBuiltMove(lo.Ternary[Generator](t.Method != nil, t.Method, handBuilt{}), []Check{NotRechecked("built by hand in a test")}, t.Candidates, t.Replacements, t.Results)
 	if t.ID != uuid.Nil {
 		m.ID = t.ID
 	}

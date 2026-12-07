@@ -25,6 +25,6 @@ import (
 // is the limits check.
 func LaunchOnlyMove(p *Planner, pool string) *disruption.Move {
 	checks := disruption.NewChecks(p.clock, p.cluster, p.kubeClient, p.provisioner, p.cloudProvider, p.recorder, p.queue, p.clusterCost)
-	return disruption.NewMove(p.provisioning, []disruption.Check{checks.Limits()}, nil,
+	return disruption.NewProvisioningMove(p.provisioning, []disruption.Check{checks.Limits()},
 		[]*disruption.Replacement{{NodeClaim: &pscheduling.NodeClaim{NodeClaimTemplate: pscheduling.NodeClaimTemplate{NodePoolName: pool}}}}, pscheduling.Results{})
 }

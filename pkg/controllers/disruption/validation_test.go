@@ -110,7 +110,7 @@ func newController(c client.Client, p *provisioning.Provisioner, q *disruption.Q
 		methods = disruption.NewMethods(ctx, env.Clock, cluster, c, p, cloudProvider, recorder, q, clusterCost,
 			lo.Ternary(wait, []option.Function[disruption.MethodOptions]{}, []option.Function[disruption.MethodOptions]{disruption.WithDelay(0)})...)
 	}
-	return disruption.NewController(ctx, env.Clock, c, p, cloudProvider, recorder, cluster, q, clusterCost, pl.Install(ctx, methods...)...)
+	return disruption.NewController(ctx, env.Clock, c, p, cloudProvider, recorder, cluster, q, clusterCost, pl.Install(ctx, checkedMethods(methods)...)...)
 }
 
 // newSerialController is newController with every method's moves (no wait), and the budgeted methods generating one
@@ -120,7 +120,7 @@ func newSerialController(c client.Client, p *provisioning.Provisioner, q *disrup
 	opts.ParallelGeneration = false
 	pl := planner.New(env.Clock, c, cluster, p, cloudProvider, recorder, q, clusterCost, opts)
 	methods := disruption.NewMethods(ctx, env.Clock, cluster, c, p, cloudProvider, recorder, q, clusterCost, disruption.WithDelay(0))
-	return disruption.NewController(ctx, env.Clock, c, p, cloudProvider, recorder, cluster, q, clusterCost, pl.Install(ctx, methods...)...)
+	return disruption.NewController(ctx, env.Clock, c, p, cloudProvider, recorder, cluster, q, clusterCost, pl.Install(ctx, checkedMethods(methods)...)...)
 }
 
 // plannerMethod returns the default method of type T, whose moves don't wait.

@@ -70,12 +70,14 @@ var _ = Describe("NodePool limits across parallel moves", func() {
 		Expect(usage.Cpu().String()).To(Equal("6"))
 
 		checks := disruption.NewChecks(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, nil)
+		drift := disruption.NewDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
 		replace := func(n *corev1.Node) *disruption.Move {
 			nct := pscheduling.NewNodeClaimTemplate(nodePool)
 			nct.InstanceTypeOptions = []*cloudprovider.InstanceType{it}
-			return disruption.NewMove(handBuilt{}, []disruption.Check{checks.Limits()},
+			// Drift's empty-node replacement: its actions require the sources, budget and limits checks.
+			return checks.NewMove(drift, nil, nil,
 				[]*disruption.Candidate{{StateNode: ExpectStateNodeExists(cluster, n), NodePool: nodePool}},
-				[]*disruption.Replacement{{NodeClaim: &pscheduling.NodeClaim{NodeClaimTemplate: *nct}}}, pscheduling.Results{})
+				[]*disruption.Replacement{{NodeClaim: &pscheduling.NodeClaim{NodeClaimTemplate: *nct}}}, pscheduling.Results{}, "")
 		}
 		out := disruption.NewExecutor(checks).Execute(ctx, []*disruption.Move{replace(nodes[1]), replace(nodes[2])})
 		Expect(out.Started).To(HaveLen(1))

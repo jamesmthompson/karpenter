@@ -115,6 +115,69 @@ func NotRechecked(why string) Check {
 	return Check{Name: CheckNone + ": " + why}
 }
 
+// requiredChecks are the names of the checks a move's actions require, the same for every method:
+//   - it removes or reboots nodes: sources and budget;
+//   - it removes nodes and adds nodes: limits;
+//   - it relocates pods (unbinds its sources' pods): destinations, and pods before step 3;
+//   - it relocates pods to save cost (consolidation): balanced, which judges its sources in Balanced NodePools.
+//
+// A move that adds nodes and removes none (provisioning) requires no check: see NewProvisioningMove.
+func requiredChecks(m *Move) []string {
+	var names []string
+	if len(m.Sources()) > 0 {
+		names = append(names, CheckSources, CheckBudget)
+		if len(m.Launches()) > 0 {
+			names = append(names, CheckLimits)
+		}
+	}
+	if len(m.Of(UnbindPod)) > 0 {
+		names = append(names, CheckDestinations, CheckPods)
+		if m.Kind() == ConsolidationMove {
+			names = append(names, CheckBalanced)
+		}
+	}
+	return names
+}
+
+// missingChecks are the checks m's actions require that its predicate lacks. The executor doesn't run a move that
+// lacks one.
+func missingChecks(m *Move) []string {
+	have := sets.New(lo.Map(m.Predicate, func(c Check, _ int) string { return c.Name })...)
+	return lo.Reject(requiredChecks(m), func(name string, _ int) bool { return have.Has(name) })
+}
+
+// predicate is m's predicate: the checks its actions require and own, the checks its generator adds for its reason.
+// The sources, budget and limits checks run first, then own, then the destinations, pods and balanced checks, so the
+// cheaper checks can stop a move before its simulation runs.
+func (ch Checks) predicate(m *Move, filter CandidateFilter, own []Check) []Check {
+	required := requiredChecks(m)
+	for _, c := range own {
+		if lo.Contains(required, c.Name) {
+			panic(fmt.Sprintf("a move's actions require the %s check, so it is added for them; a generator adds only the checks of its reason", c.Name))
+		}
+	}
+	build := map[string]func() Check{
+		CheckSources:      func() Check { return ch.Sources(filter) },
+		CheckBudget:       ch.Budget,
+		CheckLimits:       ch.Limits,
+		CheckDestinations: ch.Destinations,
+		CheckPods:         ch.Pods,
+		CheckBalanced:     ch.Balanced,
+	}
+	first, last := lo.FilterReject(required, func(name string, _ int) bool {
+		return name == CheckSources || name == CheckBudget || name == CheckLimits
+	})
+	var out []Check
+	for _, name := range first {
+		out = append(out, build[name]())
+	}
+	out = append(out, own...)
+	for _, name := range last {
+		out = append(out, build[name]())
+	}
+	return requireChecks(out)
+}
+
 // runsBefore reports whether any of a predicate's checks runs before step.
 func runsBefore(predicate []Check, step Step) bool {
 	return lo.SomeBy(predicate, func(c Check) bool { return lo.Contains(c.Steps, step) })

@@ -53,8 +53,7 @@ func NewMultiNodeConsolidation(c consolidation, opts ...option.Function[MethodOp
 	return &MultiNodeConsolidation{consolidation: c, delay: moveDelay(opts...)}
 }
 
-// newMove builds a multi-node consolidation move. It is rechecked for its sources, budget, limits, destinations, pods
-// and Balanced score. A replacement of one of the sources' own instance types must cost less than that source, or
+// newMove builds a multi-node consolidation move. It has only the checks its actions require. A replacement of one of the sources' own instance types must cost less than that source, or
 // deleting only the others would disrupt less (filterOutSameInstanceType); if no instance type is left, there is no
 // move.
 func (m *MultiNodeConsolidation) newMove(sources []*Candidate, launches []*Replacement, results pscheduling.Results) *Move {
@@ -64,7 +63,7 @@ func (m *MultiNodeConsolidation) newMove(sources []*Candidate, launches []*Repla
 			return nil
 		}
 	}
-	return NewMove(m, []Check{m.Sources(m.recheckFilter), m.Budget(), m.Limits(), m.Destinations(), m.Pods(), m.Balanced()}, sources, launches, results)
+	return m.NewMove(m, m.recheckFilter, nil, sources, launches, results, "")
 }
 
 // maxMultiNodeSources is the most nodes a multi-node consolidation move deletes.

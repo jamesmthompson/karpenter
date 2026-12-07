@@ -166,7 +166,7 @@ var _ = Describe("A method that shares drift's budget under its own reason", fun
 	})
 })
 
-// newDeprecationMove builds the method's move for c.
+// newDeprecationMove builds the method's move for c. It has only the checks its actions require.
 func newDeprecationMove(d *deprecation, c *disruption.Candidate, launches []*disruption.Replacement, results pscheduling.Results) *disruption.Move {
-	return disruption.NewMove(d, []disruption.Check{d.Sources(d.ShouldDisrupt), d.Budget()}, []*disruption.Candidate{c}, launches, results)
+	return d.NewMove(d, d.ShouldDisrupt, nil, []*disruption.Candidate{c}, launches, results, "")
 }

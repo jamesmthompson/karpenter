@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"github.com/samber/lo"
-	corev1 "k8s.io/api/core/v1"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
@@ -56,12 +55,10 @@ func (c *ProvisioningCopy) PlanProvisioning(ctx context.Context, results pschedu
 // It deletes nothing, so it saves nothing and has no score. It is not rechecked: provisioning acts on its simulation
 // at once, as today.
 func (c *ProvisioningCopy) Move(results pscheduling.Results) *disruption.Move {
-	m := disruption.NewMove(c, []disruption.Check{disruption.NotRechecked("provisioning acts on its simulation at once, as today")},
-		nil, lo.Map(results.NewNodeClaims, func(nc *pscheduling.NodeClaim, _ int) *disruption.Replacement {
+	return disruption.NewProvisioningMove(c, []disruption.Check{disruption.NotRechecked("provisioning acts on its simulation at once, as today")},
+		lo.Map(results.NewNodeClaims, func(nc *pscheduling.NodeClaim, _ int) *disruption.Replacement {
 			return &disruption.Replacement{NodeClaim: nc}
 		}), results)
-	m.Actions = append(m.Actions, disruption.BindActions(results, func(*corev1.Pod) bool { return true })...)
-	return m
 }
 
 // Reason is empty: a provisioning move deletes nothing, so it is budgeted against no disruption reason.

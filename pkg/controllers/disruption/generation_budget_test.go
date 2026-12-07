@@ -55,7 +55,7 @@ func budgetedController(d time.Duration, methods ...disruption.Method) *disrupti
 	if len(methods) == 0 {
 		methods = disruption.NewMethods(ctx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost, disruption.WithDelay(0))
 	}
-	opts := append(pl.Install(ctx, methods...), disruption.WithGenerationBudget(d, &budgetTicker{now: time.Unix(0, 0)}))
+	opts := append(pl.Install(ctx, checkedMethods(methods)...), disruption.WithGenerationBudget(d, &budgetTicker{now: time.Unix(0, 0)}))
 	return disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost, opts...)
 }
 
