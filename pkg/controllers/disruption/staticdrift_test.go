@@ -690,11 +690,13 @@ var _ = Describe("StaticDrift", func() {
 				ExpectApplied(ctx, env.Client, nodeClaims[i], nodes[i])
 			}
 
-			// Create pod on drifted node to prevent deprovisioning controller from decommisioning the drifted NC
+			// Create pod on drifted node to prevent deprovisioning controller from decommisioning the drifted NC. It must
+			// fit the replacement the fake cloud provider launches (900m allocatable), since the move checks its pod's
+			// destination again before deleting the drifted node.
 			pods := test.Pods(1, test.PodOptions{
 				ResourceRequirements: corev1.ResourceRequirements{
 					Requests: map[corev1.ResourceName]resource.Quantity{
-						corev1.ResourceCPU: resource.MustParse("1"),
+						corev1.ResourceCPU: resource.MustParse("500m"),
 					},
 				},
 				ObjectMeta: metav1.ObjectMeta{},

@@ -54,7 +54,9 @@ What is automatic:
   - it removes or reboots nodes: **sources** (with `filter`, the method's candidate filter without events) and
     **budget**;
   - it removes nodes and adds nodes: **limits**;
-  - it moves pods off its sources: **destinations** before steps 1 and 2, and **pods** before step 3;
+  - it moves pods off its sources: **destinations** before steps 1 and 2, and **pods** before step 3; if it also
+    launches replacements, **destinations** before step 3 as well, so a destination relabelled or tainted while the
+    replacements start stops the move before its sources are deleted;
   - it moves pods to save cost (the priority's cost bit): **balanced**.
 - **The destinations check simulates as planning did.** It reruns the scheduling simulation for the move's sources
   and judges the move's pods against its launches, or, for a terminate-first move, its refills (the NodeClaims
@@ -232,10 +234,16 @@ NodePools, instance types, daemonsets and topology itself, as every simulation d
   a single replacement's instance types must still fit. Unlike today, it doesn't fail a move whose pods now fit with no
   new node: that a cheaper move exists is left to the next planning simulation, which still prefers existing nodes, as
   a cheaper replacement is. The simulation runs before step 1 and again before step 2; nothing from the first run is
-  kept but where it placed the pods (below).
+  kept but where it placed the pods (below). For a move that launches replacements it runs once more before step 3
+  (`destinationsBeforeDelete`): the replacements are nodes by then and the sources are marked deleting, so it
+  simulates the pods of every deleting node with the pending pods, and each of the move's pods must fit on an existing
+  node, its own replacements included. A pod that would need a new node stops the move, which launches nothing more,
+  while the pods still run on the sources; the replacements stay, and consolidation reclaims them. A move that
+  launches nothing goes from step 2 to step 3 at once, and a terminate-first move deletes its sources before anything
+  launches, so neither is rechecked there.
 - **pods** (3): before step 3 the sources are tainted and marked deleting, so only pods that don't tolerate the
   disruption taint (they bound before the taint landed) need a destination: one the move planned, or one a
-  destinations check found. Pods that tolerate the taint are evicted, as today.
+  destinations check found, including the one before step 3. Pods that tolerate the taint are evicted, as today.
 - **balanced** (1, 2): the move's savings, from its sources' and launches' current prices, with its sources' current disruption cost (a source that lost pods
   disrupts less), still pass the Balanced check against the current totals of its Balanced NodePools.
 - **backoff** (1, 2): the move's NodePool is not in drift back-off.
@@ -418,7 +426,9 @@ fails on upstream main.
 - **Drift, static drift, repair and terminate-first moves check their pods' destinations.** Before steps 1 and 2 a
   move that moves pods simulates them again, as its method planned, and stops if one of them no longer fits on
   existing nodes and the NodeClaims the move plans; before step 3 it stops for a pod that bound before the taint and
-  has no destination. Today none of these is rechecked, so a drifted static node whose pods need a label the new
+  has no destination, and a move that launched replacements simulates its pods once more and stops if one no longer
+  fits on an existing node, so a destination relabelled or tainted while the replacements started is caught before the
+  sources are deleted. Today the queue deletes the sources once the replacements are initialized. Today none of these is rechecked, so a drifted static node whose pods need a label the new
   template dropped is replaced and its pods are left pending. A static move also stops when its pods would need a
   dynamic NodePool's new node: it plans none. The destinations check claims the nodes it places pods on, so these
   moves no longer run alongside a move that uses the same free capacity.

@@ -168,10 +168,10 @@ type Move struct {
 
 	succeeded bool
 	mu        sync.Mutex
-	// claimed are existing nodes a passing destinations check before step 1 or 2 placed the move's pods on. They are part of the
+	// claimed are existing nodes a passing destinations check placed the move's pods on. They are part of the
 	// footprint from then on.
 	claimed sets.Set[string]
-	// placed are source pods the move didn't plan for that a destinations check before step 1 or 2 found a place for.
+	// placed are source pods the move didn't plan for that a destinations check found a place for.
 	// Before step 3 they are evicted with the rest.
 	placed sets.Set[types.UID]
 	// record is where the last simulation for the move placed its pods, which the next destinations check replays

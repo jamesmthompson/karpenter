@@ -105,6 +105,60 @@ var _ = Describe("Moves that relocate pods check their destinations", func() {
 		expectStoppedBy(executeMoves(moves...), disruption.CheckDestinations, node)
 		Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
 	})
+	Context("Before step 3", func() {
+		var nc *v1.NodeClaim
+		var dest *corev1.Node
+		var move *disruption.Move
+		BeforeEach(func() {
+			// A drifted node has two pods: one only the gpu node can take, and one only a new node can take (the
+			// NodePool's new nodes carry a label the gpu node doesn't).
+			nodePool := backoffNodePool()
+			nodePool.Spec.Template.Labels = map[string]string{"example.com/generation": "new"}
+			var node *corev1.Node
+			nc, node, _ = driftedNodeClaimAndNode(nodePool.Name, -time.Hour, nil)
+			var destNC *v1.NodeClaim
+			destNC, dest = test.NodeClaimAndNode(v1.NodeClaim{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+					v1.NodePoolLabelKey:            nodePool.Name,
+					deviceLabel:                    "gpu",
+					corev1.LabelInstanceTypeStable: mostExpensiveInstance.Name,
+					v1.CapacityTypeLabelKey:        mostExpensiveOffering.Requirements.Get(v1.CapacityTypeLabelKey).Any(),
+					corev1.LabelTopologyZone:       mostExpensiveOffering.Requirements.Get(corev1.LabelTopologyZone).Any(),
+				}},
+				Status: v1.NodeClaimStatus{ProviderID: test.RandomProviderID(), Allocatable: corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("1500m"), corev1.ResourcePods: resource.MustParse("10"),
+				}},
+			})
+			ExpectApplied(ctx, env.Client, nodePool, nc, node, destNC, dest)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController,
+				[]*corev1.Node{node, dest}, []*v1.NodeClaim{nc, destNC})
+			bindPodTo(node, map[string]string{deviceLabel: "gpu"})
+			bindPodTo(node, map[string]string{"example.com/generation": "new"})
+
+			ExpectSingletonReconciled(ctx, disruptionController)
+			moves := queue.GetMoves()
+			Expect(moves).To(HaveLen(1))
+			move = moves[0]
+			Expect(move.Launches()).To(HaveLen(1))
+			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, move)
+		})
+		It("deletes the source when its pods still fit the destination and the replacement", func() {
+			ExpectObjectReconciled(ctx, env.Client, queue, move.Sources()[0].NodeClaim)
+			Expect(queue.GetMoves()).To(BeEmpty())
+			ExpectNotFound(ctx, env.Client, nc)
+		})
+		It("stops the move when a destination is relabelled while the replacement starts", func() {
+			dest = ExpectExists(ctx, env.Client, dest)
+			delete(dest.Labels, deviceLabel)
+			ExpectApplied(ctx, env.Client, dest)
+			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(dest))
+
+			ExpectObjectReconciled(ctx, env.Client, queue, move.Sources()[0].NodeClaim)
+			Expect(queue.GetMoves()).To(BeEmpty())
+			nc = ExpectExists(ctx, env.Client, nc)
+			Expect(nc.DeletionTimestamp.IsZero()).To(BeTrue())
+		})
+	})
 	Context("Static drift", func() {
 		var nodePool *v1.NodePool
 		var nc *v1.NodeClaim

@@ -118,7 +118,8 @@ func NotRechecked(why string) Check {
 // requiredChecks are the names of the checks a move's actions require, the same for every method:
 //   - it removes or reboots nodes: sources and budget;
 //   - it removes nodes and adds nodes: limits;
-//   - it relocates pods (unbinds its sources' pods): destinations, and pods before step 3;
+//   - it relocates pods (unbinds its sources' pods): destinations, and pods before step 3; if it also launches
+//     replacements, destinations runs before step 3 as well;
 //   - it relocates pods to save cost (consolidation): balanced, which judges its sources in Balanced NodePools.
 //
 // A move that adds nodes and removes none (provisioning) requires no check: see NewProvisioningMove.
@@ -160,7 +161,7 @@ func (ch Checks) predicate(m *Move, filter CandidateFilter, own []Check) []Check
 		CheckSources:      func() Check { return ch.Sources(filter) },
 		CheckBudget:       ch.Budget,
 		CheckLimits:       ch.Limits,
-		CheckDestinations: ch.Destinations,
+		CheckDestinations: func() Check { return ch.Destinations(len(m.Launches()) > 0) },
 		CheckPods:         ch.Pods,
 		CheckBalanced:     ch.Balanced,
 	}
@@ -239,7 +240,7 @@ func launchesWithinLimits(ctx context.Context, s *Reader, m *Move) error {
 
 // Pods, before step 3: the sources are tainted, so the only pods that can have arrived since step 2 tolerate the
 // taint, and the queue evicts them with the rest. A pod the move didn't plan for that doesn't tolerate the taint bound
-// before the taint landed; it stops the move unless a destinations check before step 1 or 2 placed it.
+// before the taint landed; it stops the move unless a destinations check placed it.
 func (ch Checks) Pods() Check {
 	c := ch.check(CheckPods, []Step{StepDelete}, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
 		evicts := sets.New(lo.Map(m.Of(UnbindPod), func(a Action, _ int) types.UID { return a.Pod.UID })...)
