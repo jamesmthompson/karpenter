@@ -454,9 +454,24 @@ func (e *Executor) stopAwaiting(m *Move) {
 //
 // If a NodePool's budget is used up and no executing or higher-ranked awaiting move holds any of it, m runs anyway,
 // and its budget check stops it.
-func (e *Executor) admit(ctx context.Context, m *Move) error {
+//
+// The wait ends when ctx does (shutdown, loss of leadership): admit returns ctx's error. Cancellation wakes the wait
+// under the lock, so it can't be missed between the check of ctx and the wait. A move admit returns an error for is
+// not admitted and no longer awaits admission, so it holds no budget ahead of other moves.
+func (e *Executor) admit(ctx context.Context, m *Move) (err error) {
 	needsBudget := len(budgetNeed(m.Sources())) > 0
 	r := e.reader()
+	stop := context.AfterFunc(ctx, func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.cond.Broadcast()
+	})
+	defer stop()
+	defer func() {
+		if err != nil {
+			e.stopAwaiting(m)
+		}
+	}()
 	for {
 		var pools map[string]*v1.NodePool
 		if needsBudget {
@@ -478,6 +493,10 @@ func (e *Executor) admit(ctx context.Context, m *Move) error {
 			}
 			e.mu.Unlock()
 			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			e.mu.Unlock()
+			return fmt.Errorf("interrupted while awaiting admission, %w", err)
 		}
 		e.cond.Wait()
 		e.mu.Unlock()

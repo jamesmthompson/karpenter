@@ -51,6 +51,21 @@ func NewHandBuiltMove(gen Generator, predicate []Check, sources []*Candidate, la
 	return m
 }
 
+// Admit is Executor.admit, for specs of admission alone. Await marks m as awaiting admission, as ordering a round
+// does; Awaiting reports whether it still is. Release is Executor.release.
+func (e *Executor) Admit(ctx context.Context, m *Move) error { return e.admit(ctx, m) }
+func (e *Executor) Await(m *Move) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.awaiting[m] = true
+}
+func (e *Executor) Awaiting(m *Move) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.awaiting[m]
+}
+func (e *Executor) Release(m *Move) { e.release(m) }
+
 // RequiredChecks are the names of the checks a move's actions require.
 func RequiredChecks(m *Move) []string { return requiredChecks(m) }
 
