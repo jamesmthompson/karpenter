@@ -49,13 +49,13 @@ const (
 	// CloseNode: Karpenter taints the node with the disruption taint, so that kube-scheduler binds no new pods to it,
 	// before the move's add-node actions.
 	CloseNode ActionKind = "close-node"
-	// RemoveNode: Karpenter deletes the node's NodeClaim once the node is empty, for a move that drains its sources
-	// itself (drainsFirst), or once the move's new nodes are initialized, for one that leaves the drain to the
-	// termination controller. The termination controller then terminates the node.
+	// RemoveNode: Karpenter deletes the node's NodeClaim once the node is empty. The termination controller then removes
+	// its DaemonSet pods, waits for its volumes and terminates its instance.
 	RemoveNode ActionKind = "remove-node"
 	// BindPod: kube-scheduler binds a pod to a node. Karpenter only proposes the destination.
 	BindPod ActionKind = "bind-pod"
-	// UnbindPod: the termination controller evicts a pod from a node it is draining.
+	// UnbindPod: Karpenter evicts a pod from a source, through the drain the termination controller uses, before it
+	// deletes the source.
 	UnbindPod ActionKind = "unbind-pod"
 	// RebootNode: Karpenter hands the node to the reboot controller, which reboots it in place. Repair uses it.
 	RebootNode ActionKind = "reboot-node"
@@ -175,9 +175,6 @@ type Move struct {
 	// claimed are existing nodes a passing destinations check placed the move's pods on. They are part of the
 	// footprint from then on.
 	claimed sets.Set[string]
-	// placed are source pods the move didn't plan for that a destinations check found a place for.
-	// Before step 3 they are evicted with the rest.
-	placed sets.Set[types.UID]
 	// record is where the last simulation for the move placed its pods, which the next destinations check replays
 	// (placementRecord), or nil.
 	record *placementRecord
@@ -524,15 +521,6 @@ func (m *Move) Claim(nodes sets.Set[string]) {
 	m.claimed = m.claimed.Union(nodes)
 }
 
-func (m *Move) markPlaced(uids sets.Set[types.UID]) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.placed == nil {
-		m.placed = sets.New[types.UID]()
-	}
-	m.placed = m.placed.Union(uids)
-}
-
 // placementRecord returns the move's record, or nil.
 func (m *Move) placementRecord() *placementRecord {
 	m.mu.Lock()
@@ -545,12 +533,6 @@ func (m *Move) setPlacementRecord(r *placementRecord) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.record = r
-}
-
-func (m *Move) wasPlaced(uid types.UID) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.placed.Has(uid)
 }
 
 // Decision is what the move does to its sources: reboot, replace, delete, or terminate first.
@@ -724,12 +706,9 @@ const (
 	// StepLaunch is before step 1: Karpenter closes the sources (the disruption taint), creates the new NodeClaims and
 	// marks the sources as deleting.
 	StepLaunch Step = "launch"
-	// StepDelete is before step 3: the new nodes are initialized and Karpenter deletes the sources' NodeClaims.
-	StepDelete Step = "delete"
-	// StepUnbind is before step 2 of a move that drains its sources itself (drainsFirst): the new nodes are
-	// initialized, and Karpenter drains the sources.
+	// StepUnbind is before step 2: the new nodes are initialized, and Karpenter drains the sources.
 	StepUnbind Step = "unbind"
-	// StepRemove is before step 3 of such a move, for each source: it is drained, and Karpenter deletes its NodeClaim.
+	// StepRemove is before step 3, for each source: it is drained, and Karpenter deletes its NodeClaim.
 	StepRemove Step = "remove"
 )
 

@@ -56,18 +56,13 @@ import (
 // since the simulation began, which re-runs the check once (Executor.claim). So two moves never count the same free
 // capacity, at step 1 or at step 2. Destinations checks run in parallel; only the claim is serialized.
 //
-// For a move that drains its sources itself (drainsFirst), it also runs before step 2, the drain
-// (destinationsBeforeUnbind). For any other move that launches replacements, it also runs before step 3, when the replacements are
-// initialized and the sources are about to be deleted (destinationsBeforeDelete). A destination relabelled or tainted
-// while the replacements started is caught there, while the pods are still running on the sources. A move that
-// launches nothing goes from step 2 to step 3 at once, and a terminate-first move deletes its sources before anything
-// is launched, so neither has anything to recheck there.
+// It also runs before step 2, the drain (destinationsBeforeUnbind), when the replacements are initialized and the
+// sources are closed and marked deleting. A destination relabelled or tainted while the replacements started, and a
+// pod that bound to a source before kube-scheduler saw the taint, are caught there, while the pods still run on the
+// sources.
 func (ch Checks) Destinations(steps []Step) Check {
 	return ch.check(CheckDestinations, steps, func(ctx context.Context, s *Reader, m *Move, step Step) error {
-		switch step {
-		case StepDelete:
-			return ch.destinationsBeforeDelete(ctx, s, m)
-		case StepUnbind:
+		if step == StepUnbind {
 			return ch.destinationsBeforeUnbind(ctx, s, m)
 		}
 		for attempt := 0; ; attempt++ {
@@ -89,8 +84,8 @@ func (ch Checks) Destinations(steps []Step) Check {
 	})
 }
 
-// destinations runs the simulation for the move's pods, judges it, records which of the sources' pods it placed
-// (Move.wasPlaced, for the pods check), and returns the existing nodes it placed the move's pods on.
+// destinations runs the simulation for the move's pods, judges it, and returns the existing nodes it placed the move's
+// pods on.
 func (ch Checks) destinations(ctx context.Context, s *Reader, m *Move) (sets.Set[string], error) {
 	sources, err := s.Sources(ctx, m.Sources(), m.Class())
 	if err != nil {
@@ -130,16 +125,6 @@ func (ch Checks) destinations(ctx context.Context, s *Reader, m *Move) (sets.Set
 		}
 		s.setPlacementRecord(m, newPlacementRecord(results, moving).withLaunches(launchOf))
 	}
-	placed := sets.New[types.UID]()
-	for _, pods := range append(lo.Map(results.ExistingNodes, func(en *pscheduling.ExistingNode, _ int) []*corev1.Pod { return en.Pods }),
-		lo.Map(results.NewNodeClaims, func(nc *pscheduling.NodeClaim, _ int) []*corev1.Pod { return nc.Pods })...) {
-		for _, p := range pods {
-			if sourcePods.Has(p.UID) {
-				placed.Insert(p.UID)
-			}
-		}
-	}
-	s.markPlaced(m, placed)
 	for range used {
 		count("destinations/used-nodes")
 	}
@@ -149,76 +134,9 @@ func (ch Checks) destinations(ctx context.Context, s *Reader, m *Move) (sets.Set
 	return used, nil
 }
 
-// destinationsBeforeDelete is the destinations check before step 3. The move's sources are tainted and marked for
-// deletion, and its replacements are nodes now. So it simulates the pods of every deleting node, the sources' among
-// them, with the pending pods, onto the cluster as it is, and judges only the move's pods: each must fit on an
-// existing node, which includes the move's own replacements. A pod that would need a new node, dynamic or static,
-// stops the move: the move launches nothing more. It always simulates: the record from step 2 placed pods on NodeClaims that are nodes
-// now. Pods whose eviction a PDB blocks now aren't simulated, as at steps 1 and 2 outside repair.
-func (ch Checks) destinationsBeforeDelete(ctx context.Context, s *Reader, m *Move) error {
-	moving := sets.New[types.UID]()
-	for _, src := range m.Sources() {
-		sn, ok := s.node(NodeKey(src.StateNode))
-		if !ok {
-			continue
-		}
-		pods, err := s.NodePods(ctx, sn)
-		if err != nil {
-			return err
-		}
-		for _, p := range pods {
-			if podutils.IsReschedulable(p) {
-				moving.Insert(p.UID)
-			}
-		}
-	}
-	if moving.Len() == 0 {
-		return nil
-	}
-	pdbs, err := s.PDBs(ctx)
-	if err != nil {
-		return err
-	}
-	count("destinations/simulations")
-	// A static NodePool's scheduler needs its template opened, as at steps 1 and 2. A pod placed on that new static
-	// NodeClaim, like one placed on any new node, has nowhere to go now: the move launches nothing more.
-	_, sim := m.simulation()
-	results, err := s.Simulate(ctx, pdbs, nil, SimulationOptions{Static: sim.Static})
-	if err != nil {
-		return failed(err)
-	}
-	for _, nc := range results.NewNodeClaims {
-		if po, ok := lo.Find(nc.Pods, func(po *corev1.Pod) bool { return moving.Has(po.UID) }); ok {
-			return fail("pod %s no longer fits on an existing node, and the move launches no more nodes", klog.KObj(po))
-		}
-	}
-	used, err := judgeDestinations(results, moving, nil)
-	if err != nil {
-		return failed(err)
-	}
-	placed := sets.New[types.UID]()
-	for _, en := range results.ExistingNodes {
-		for _, p := range en.Pods {
-			if moving.Has(p.UID) {
-				placed.Insert(p.UID)
-			}
-		}
-	}
-	s.markPlaced(m, placed)
-	return s.claim(m, used, s.claimCount())
-}
-
-// destinationSteps are the steps the destinations check runs before: step 1, and before the drain for a move
-// that drains its sources itself, or before the deletion for another move that launches replacements.
+// destinationSteps are the steps the destinations check runs before: step 1, and step 2, the drain.
 func destinationSteps(m *Move) []Step {
-	switch {
-	case drainsFirst(m):
-		return []Step{StepLaunch, StepUnbind}
-	case len(m.Launches()) > 0:
-		return []Step{StepLaunch, StepDelete}
-	default:
-		return beforeStep1
-	}
+	return []Step{StepLaunch, StepUnbind}
 }
 
 // destinationsBeforeUnbind is the destinations check before step 2 of a move that drains its sources itself. The

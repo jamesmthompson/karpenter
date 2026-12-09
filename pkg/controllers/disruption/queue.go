@@ -217,13 +217,17 @@ func (q *Queue) reconcileMove(ctx context.Context, m *Move) (reconcile.Result, e
 				DrainsAbandonedTotal.Inc(map[string]string{metrics.ReasonLabel: strings.ToLower(string(m.Reason())), metrics.NodePoolLabel: c.NodePool.Name})
 			}
 		}
+		// A check before step 2 (or the empty check) stopped it: report it as a stop before step 1 is reported.
+		if u, ok := lo.ErrorsAs[*UnrecoverableError](err); ok && IsPredicateError(u.error) {
+			reportStopped(q.recorder, m, u.error)
+		}
 		multiErr := multierr.Combine(err, q.reopen(ctx, m, m.activeSources()...))
 		// Log the error
 		log.FromContext(ctx).Error(multiErr, "failed terminating nodes while executing a disruption command")
 	} else {
 		log.FromContext(ctx).V(1).Info("command succeeded")
-		// A move that drains first succeeds if it removed a source; it may have given back every source instead.
-		m.succeeded = !drainsFirst(m) || m.removedAny()
+		// A move succeeds if it removed a source; it may have given back every source instead.
+		m.succeeded = m.removedAny()
 	}
 	// Record the outcome against per-NodePool drift back-off. A successful drift replacement
 	// resets the pool; an unrecoverable failure (ICE, timeout) arms/escalates its back-off.
@@ -262,10 +266,10 @@ func (q *Queue) observeDriftOutcome(ctx context.Context, m *Move, succeeded bool
 	log.FromContext(ctx).V(1).Info("backing off drift disruption for nodepool", "NodePool", klog.KObj(nodePool), "level", level, "until", until)
 }
 
-// waitOrTerminate will wait until launched nodeclaims are ready.
-// Once the replacements are ready, it will terminate the candidates.
+// waitOrTerminate waits until the move's new NodeClaims are initialized, then drains its sources and removes each
+// once it is empty (drainAndRemove).
 func (q *Queue) waitOrTerminate(ctx context.Context, m *Move) (err error) {
-	launches, sources := m.Launches(), m.Sources()
+	launches := m.Launches()
 	// We use the number of commands in the queue as a proxy for cloud provider traffic.
 	// As the number of commands increase, we expect more delays and scale the retry duration accordingly.
 	retryDuration := q.GetMaxRetryDuration()
@@ -309,63 +313,8 @@ func (q *Queue) waitOrTerminate(ctx context.Context, m *Move) (err error) {
 	if err := multierr.Combine(waitErrs...); err != nil {
 		return fmt.Errorf("waiting for replacement initialization, %w", err)
 	}
-	if drainsFirst(m) {
-		return q.drainAndRemove(ctx, m)
-	}
-	// Step 3 of a move: the replacements are initialized. A failing predicate stops the move before any NodeClaim is
-	// deleted; the replacements stay and consolidation reclaims them if they end up underutilized. Step 3 runs outside
-	// the executor, so its checks read through their own Checks, with the cluster and the clock as they are.
-	if err := m.Check(ctx, nil, StepDelete); err != nil {
-		return NewUnrecoverableError(err)
-	}
-
-	// All replacements have been provisioned.
-	// All we need to do now is get a successful delete call for each node claim,
-	// then the termination controller will handle the eventual deletion of the nodes.
-	errs := make([]error, len(sources))
-	workqueue.ParallelizeUntil(ctx, len(sources), len(sources), func(i int) {
-		// A candidate may carry an explicit drain bound (repair sets one). After any required replacements are ready,
-		// stamp the absolute termination deadline immediately before requesting deletion so replacement-launch latency
-		// doesn't erode the grace window. The candidate bound may tighten an existing deadline but never extend it.
-		if tgp := sources[i].TerminationGracePeriod; tgp != nil {
-			deadline := q.clock.Now().Add(*tgp)
-			if err := retry.OnError(retry.DefaultBackoff, errors.IsConflict, func() error {
-				stored := &v1.NodeClaim{}
-				if err := q.kubeClient.Get(ctx, client.ObjectKeyFromObject(sources[i].NodeClaim), stored); err != nil {
-					return client.IgnoreNotFound(err)
-				}
-				if err := nodeclaimutils.TightenTerminationTimestampAnnotation(ctx, q.kubeClient, stored, deadline); err != nil {
-					return err
-				}
-				// The candidate's record is cluster state's, which no one edits (state.StateNode): the source
-				// becomes a copy of the candidate with a copy of its record holding the stored NodeClaim.
-				source, record := *sources[i], *sources[i].StateNode
-				record.NodeClaim = stored
-				source.StateNode = &record
-				sources[i] = &source
-				return nil
-			}); err != nil {
-				errs[i] = err
-				return
-			}
-		}
-		errs[i] = q.deleteSource(ctx, m, sources[i])
-	})
-	// If there were any deletion failures, we should requeue.
-	// In the case where we requeue, but the timeout for the command is reached, we'll mark this as a failure.
-	return multierr.Combine(errs...)
-}
-
-// deleteSource deletes a source's NodeClaim; the termination controller drains its node.
-func (q *Queue) deleteSource(ctx context.Context, m *Move, source *Candidate) error {
-	if err := retry.OnError(retry.DefaultBackoff, func(err error) bool { return client.IgnoreNotFound(err) != nil }, func() error {
-		return q.kubeClient.Delete(ctx, source.NodeClaim)
-	}); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	q.recorder.Publish(disruptionevents.Terminating(source.Node, source.NodeClaim, string(m.Reason()), m.TerminateFirstReason.Explanation())...)
-	recordCandidateDisrupted(m, source)
-	return nil
+	// Steps 2 and 3: drain each source, and remove it once it is empty.
+	return q.drainAndRemove(ctx, m)
 }
 
 // recordCandidateDisrupted records the per-NodeClaim and per-pod disruption metrics for a source the move is

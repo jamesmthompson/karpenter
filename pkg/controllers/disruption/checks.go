@@ -22,29 +22,22 @@ import (
 	"fmt"
 
 	"github.com/samber/lo"
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
-	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/state/cost"
 	"sigs.k8s.io/karpenter/pkg/state/nodepoolbackoff"
-	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
 // Names of the checks a predicate is built from. They label FailedValidationsTotal and ConsolidationRejected events.
 const (
 	CheckSources      = "sources"
-	CheckPods         = "pods"
 	CheckEmpty        = "empty"
 	CheckBudget       = "budget"
 	CheckLimits       = "limits"
@@ -121,8 +114,8 @@ func NotRechecked(why string) Check {
 // requiredChecks are the names of the checks a move's actions require, the same for every method:
 //   - it removes or reboots nodes: sources and budget;
 //   - it removes nodes and adds nodes: limits;
-//   - it relocates pods (unbinds its sources' pods): destinations, and pods before step 3; if it also launches
-//     replacements, destinations runs before step 3 as well;
+//   - it removes nodes: empty, before steps 2 and 3;
+//   - it relocates pods (unbinds its sources' pods): destinations, before steps 1 and 2;
 //   - it relocates pods to save cost (consolidation): balanced, which judges its sources in Balanced NodePools.
 //
 // A move that adds nodes and removes none (provisioning) requires no check: see NewProvisioningMove.
@@ -134,14 +127,11 @@ func requiredChecks(m *Move) []string {
 			names = append(names, CheckLimits)
 		}
 	}
-	if drainsFirst(m) && !m.IsReboot() {
+	if len(m.Of(RemoveNode)) > 0 {
 		names = append(names, CheckEmpty)
 	}
 	if len(m.Of(UnbindPod)) > 0 {
 		names = append(names, CheckDestinations)
-		if !drainsFirst(m) {
-			names = append(names, CheckPods)
-		}
 		if m.Kind() == ConsolidationMove {
 			names = append(names, CheckBalanced)
 		}
@@ -171,7 +161,6 @@ func (ch Checks) predicate(m *Move, filter CandidateFilter, own []Check) []Check
 		CheckBudget:       ch.Budget,
 		CheckLimits:       ch.Limits,
 		CheckDestinations: func() Check { return ch.Destinations(destinationSteps(m)) },
-		CheckPods:         ch.Pods,
 		CheckEmpty:        ch.Empty,
 		CheckBalanced:     ch.Balanced,
 	}
@@ -246,35 +235,6 @@ func launchesWithinLimits(ctx context.Context, s *Reader, m *Move) error {
 		}
 	}
 	return nil
-}
-
-// Pods, before step 3: the sources are tainted, so the only pods that can have arrived since step 2 tolerate the
-// taint, and the queue evicts them with the rest. A pod the move didn't plan for that doesn't tolerate the taint bound
-// before the taint landed; it stops the move unless a destinations check placed it.
-func (ch Checks) Pods() Check {
-	c := ch.check(CheckPods, []Step{StepDelete}, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
-		evicts := sets.New(lo.Map(m.Of(UnbindPod), func(a Action, _ int) types.UID { return a.Pod.UID })...)
-		for _, src := range m.Sources() {
-			sn, ok := s.node(NodeKey(src.StateNode))
-			if !ok {
-				continue
-			}
-			pods, err := s.NodePods(ctx, sn)
-			if err != nil {
-				return err
-			}
-			for _, po := range pods {
-				if !podutils.IsReschedulable(po) || evicts.Has(po.UID) || m.wasPlaced(po.UID) {
-					continue
-				}
-				if scheduling.Taints([]corev1.Taint{v1.DisruptedNoScheduleTaint}).ToleratesPod(po) != nil {
-					return fail("pod %s bound to node %s before it was tainted and has no destination in the move", klog.KObj(po), po.Spec.NodeName)
-				}
-			}
-		}
-		return nil
-	})
-	return c
 }
 
 // currentCheapestLaunchPrice is CheapestLaunchPrice of a launch with its instance types as its NodePool offers them

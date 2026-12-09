@@ -110,6 +110,10 @@ spec:
             - name: BATCH_IDLE_DURATION
               value: "{{ . }}"
           {{- end }}
+          {{- with .Values.settings.disruptionDrainTimeout }}
+            - name: DISRUPTION_DRAIN_TIMEOUT
+              value: "{{ . }}"
+          {{- end }}
           {{- with .Values.settings.preferencePolicy }}
             - name: PREFERENCE_POLICY
               value: "{{ . }}"

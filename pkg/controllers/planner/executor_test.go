@@ -44,7 +44,7 @@ import (
 
 // checkFunc is a predicate of one check, before every step, that runs a function.
 func checkFunc(f func(context.Context, disruption.Step) error) []disruption.Check {
-	return []disruption.Check{{Name: "test", Steps: []disruption.Step{disruption.StepLaunch, disruption.StepLaunch, disruption.StepDelete},
+	return []disruption.Check{{Name: "test", Steps: []disruption.Step{disruption.StepLaunch, disruption.StepUnbind, disruption.StepRemove},
 		Run: func(ctx context.Context, _ *disruption.Reader, _ *disruption.Move, step disruption.Step) error {
 			return f(ctx, step)
 		}}}

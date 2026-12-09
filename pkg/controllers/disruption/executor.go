@@ -33,6 +33,7 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
+	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
@@ -370,15 +371,17 @@ func (e *Executor) run(ctx context.Context, m *Move) error {
 
 func (e *Executor) queue() *Queue { return e.checks.queue }
 
-// reportStopped reports a consolidation move that its predicate stopped before step 3 as today's
-// validation failures are: it is counted in FailedValidationsTotal, and its sources get ConsolidationRejected events
-// naming the failing check.
-func (e *Executor) reportStopped(m *Move, err error) {
-	if m.Kind() != ConsolidationMove || predicateStep(err) == StepDelete {
+// reportStopped reports a consolidation move that its predicate stopped, before step 1 here or before step 2 in the
+// queue, as today's validation failures are: it is counted in FailedValidationsTotal, and its sources get
+// ConsolidationRejected events naming the failing check.
+func (e *Executor) reportStopped(m *Move, err error) { reportStopped(e.queue().recorder, m, err) }
+
+func reportStopped(recorder events.Recorder, m *Move, err error) {
+	if m.Kind() != ConsolidationMove {
 		return
 	}
 	FailedValidationsTotal.Inc(map[string]string{ConsolidationTypeLabel: m.ConsolidationType()})
-	m.EmitRejectedEvents(e.queue().recorder, PredicateCheck(err))
+	m.EmitRejectedEvents(recorder, PredicateCheck(err))
 }
 
 // check evaluates the move's predicate before step 1 (the queue does before step 2). Moves are checked in parallel; a destinations check claims the

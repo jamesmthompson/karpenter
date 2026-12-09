@@ -13,16 +13,16 @@ then, in full, keeping nothing from earlier runs ("How a predicate is evaluated 
 
 | Paper | Code |
 |---|---|
-| action: add-node, remove-node, bind-pod, unbind-pod | `disruption.Action`, `disruption.ActionKind`, plus `RebootNode`, which repair uses to reboot a node in place |
+| action: add-node, remove-node, bind-pod, unbind-pod | `disruption.Action`, `disruption.ActionKind`, plus `CloseNode` (the disruption taint) and `RebootNode`, which repair uses to reboot a node in place. remove-node deletes an empty node's NodeClaim; unbind-pod is an eviction Karpenter carries out itself, through the termination controller's drain, before the remove-node action |
 | move: an ordered list of actions, with its expected change in cost and disruption | `disruption.Move` (move.go), built with `Checks.NewMove(generator, filter, own checks, ...)`, `Checks.NewRebootMove` or `NewProvisioningMove`, which add the checks its actions require. The move keeps a reference to its `Generator` and asks it for its reason, budget reason, class, labels, priority and delay. Its savings come from its actions (`Savings()`, sources' price minus new nodes' price, computed once). `Kind()` is derived from its actions and its priority's cost bit. The queue executes it from its actions alone (`Move.Results` turns the add-node and bind-pod actions into what the provisioner records) |
 | moves sharing "no node, pod or budget" | `disruption.Footprint` (`Sources`, `Destinations`, `Pods`, `Limits`), from `Move.Footprint`, which reads the move's actions. Budgets are counted rather than held (see "Which moves run") |
-| predicate, evaluated before each step | `Move.Predicate`, a list of named checks (`disruption.Check`, checks.go), each run before the steps it lists (`StepTaint`, `StepLaunch`, `StepDelete`), reading the cluster through a `disruption.Reader` (reader.go) |
+| predicate, evaluated before each step | `Move.Predicate`, a list of named checks (`disruption.Check`, checks.go), each run before the steps it lists (`StepLaunch`, `StepUnbind`, `StepRemove`), reading the cluster through a `disruption.Reader` (reader.go) |
 | stage 1, candidate identification | `disruption.Reader` (`Candidates`, `Totals`, `Budgets`), read by each method as it starts generating (`Controller.generateFrom`) |
 | stage 2, move generation (black-box generators) | every `disruption.Method`'s `Generate`; `ProvisioningCopy.Move`, which wraps the provisioner's simulation |
 | stage 3, move optimization | the Balanced check in each generator and predicate; `Executor.Execute` scores the moves against the NodePools' totals and puts them in `disruption.ExecutionOrder` (order.go) |
 | stage 4, execution; parallel when footprints are disjoint | `disruption.Executor.Execute` |
-| the three steps of a move (taint; create + mark deleting; delete) | `disruption.Queue.Start` and `waitOrTerminate`, which read the move's actions and check its predicate before steps 2 and 3 |
-| cleanup when a move stops partway | the queue's existing rollback, plus the new rollback when the predicate fails before step 2 |
+| the three steps of a move (close, create and mark deleting; unbind; remove) | `disruption.Queue.Start` (step 1), and `waitOrTerminate` and `drainAndRemove` (drain.go), which read the move's actions and check its predicate before steps 2 and 3 |
+| cleanup when a move stops partway | `Queue.reopen` (drain.go): the queued evictions, the drain's record, the taint and DisruptionReason come off every source the move hasn't deleted |
 | two copies of the planner with different priorities | `ProvisioningCopy` (in `Provisioner.Reconcile`), and the disruption controller's pass |
 | plans from several copies merged at stage 4 | one `Executor` shared by both copies; a move waits for executing moves it can't run alongside |
 
@@ -54,9 +54,9 @@ What is automatic:
   - it removes or reboots nodes: **sources** (with `filter`, the method's candidate filter without events) and
     **budget**;
   - it removes nodes and adds nodes: **limits**;
-  - it moves pods off its sources: **destinations** before steps 1 and 2, and **pods** before step 3; if it also
-    launches replacements, **destinations** before step 3 as well, so a destination relabelled or tainted while the
-    replacements start stops the move before its sources are deleted;
+  - it removes nodes: **empty**, before step 2 and, for each source, before step 3;
+  - it moves pods off its sources: **destinations** before step 1 and before step 2, so a destination relabelled or
+    tainted while the replacements start stops the move before any pod is evicted;
   - it moves pods to save cost (the priority's cost bit): **balanced**.
 - **The destinations check simulates as planning did.** It reruns the scheduling simulation for the move's sources
   and judges the move's pods against its launches, or, for a terminate-first move, its refills (the NodeClaims
@@ -67,8 +67,8 @@ What is automatic:
   same count and cost. A pod constraint a method adds to pod or NodeClaim requirements, such as a selector derived
   from an annotation, is therefore rechecked for every move that moves pods, and a change to it after planning stops
   the move; the next pass plans it again.
-- **Every check runs before every step it lists**, including step 3, where the sources' pods are evicted and their
-  NodeClaims deleted.
+- **Every check runs before every step it lists**, including step 2, where the sources' pods are evicted, and step 3,
+  where each empty source's NodeClaim is deleted.
 - **Budgets, PDBs, do-not-disrupt, nomination, ranking, footprints and rollback**, as for every other method, from
   the move's actions and the method's facts.
 - **Every node a method disrupts goes through the executor.** No controller deletes NodeClaims for a disruption
@@ -164,7 +164,7 @@ stops at the first method that acts.
    drops out alone, as today's emptiness validator drops it.
 4. The executor scores each round's moves with the cost bit against the NodePools' totals, puts them in
    `disruption.ExecutionOrder` (see "Which moves run") and runs them, checking each move's predicate before each of
-   its steps. A consolidation move its predicate stops before step 3 is counted in `FailedValidationsTotal`
+   its steps. A consolidation move its predicate stops, before step 1 or step 2, is counted in `FailedValidationsTotal`
    and emits ConsolidationRejected events naming the failing check.
 
 Because the wait is now in the pass, `EvaluationDurationSeconds`, which times a method's `Generate`, no longer
@@ -227,13 +227,13 @@ as they are at the read (see "How a predicate is evaluated again"). Readers for 
 destinations check simulates against the nodes, pending pods and PDBs as they are; the scheduler it builds still reads its
 NodePools, instance types, daemonsets and topology itself, as every simulation does.
 
-- **sources** (before steps 1 and 2): each source is still a candidate (`Reader.Sources`). An
+- **sources** (before step 1): each source is still a candidate (`Reader.Sources`). An
   existing node is still a candidate of the move's class (`NewCandidate`: do-not-disrupt, PDBs, nomination, not
   already being disrupted) and the method's filter still accepts it.
-- **budget** (1, 2): the disruption budgets for the move's budget reason still cover its sources in each NodePool
+- **budget** (1): the disruption budgets for the move's budget reason still cover its sources in each NodePool
   (`Reader.Budgets`, the count planning reads too). Only initialized sources count; for repair's Unhealthy reason,
   NotReady nodes don't consume the budget either.
-- **limits** (1, 2): the NodePools the move launches in are not over their limits, the check `Provisioner.Create`
+- **limits** (1): the NodePools the move launches in are not over their limits, the check `Provisioner.Create`
   makes before it creates each NodeClaim; and a static NodePool has room under its node limit for the move's static
   NodeClaims (`RemainingNodeCount`). The queue reserves that room just before it creates them.
 - **destinations** (1, 2): `SimulateScheduling`, the simulation every method plans with, run for the move's current
@@ -249,26 +249,30 @@ NodePools, instance types, daemonsets and topology itself, as every simulation d
   key but the hostname and instance type, so a launch whose labels no longer suit its pods stops the move even when
   the count and cost still match. Unlike today, it doesn't fail a move whose pods now fit with no
   new node: that a cheaper move exists is left to the next planning simulation, which still prefers existing nodes, as
-  a cheaper replacement is. The simulation runs before step 1 and again before step 2; nothing from the first run is
-  kept but where it placed the pods (below). For a move that launches replacements it runs once more before step 3
-  (`destinationsBeforeDelete`): the replacements are nodes by then and the sources are marked deleting, so it
-  simulates the pods of every deleting node with the pending pods, and each of the move's pods must fit on an existing
-  node, its own replacements included. A pod that would need a new node stops the move, which launches nothing more,
-  while the pods still run on the sources; the replacements stay, and consolidation reclaims them. A move that
-  launches nothing goes from step 2 to step 3 at once, and a terminate-first move deletes its sources before anything
-  launches, so neither is rechecked there.
-- **pods** (3): before step 3 the sources are tainted and marked deleting, so only pods that don't tolerate the
-  disruption taint (they bound before the taint landed) need a destination: one the move planned, or one a
-  destinations check found, including the one before step 3. Pods that tolerate the taint are evicted, as today.
-- **balanced** (1, 2): the move's savings, from its sources' and launches' current prices, with its sources' current disruption cost (a source that lost pods
+  a cheaper replacement is. The simulation runs before step 1. Before step 2 (`destinationsBeforeUnbind`), the
+  replacements are nodes and the sources are closed and marked deleting: the check first replays the record of the
+  last simulation with each planned NodeClaim replaced by the node it became (`placementRecord.onNodes`, from the
+  pairing of launches the record keeps), so each pod is tried only where it was placed; if every pod fits there, the
+  move goes on. Otherwise it simulates the pods of every deleting node with the pending pods, and each of the move's
+  pods must fit on an existing node, its own replacements included, or on its refills. Only that simulation stops the
+  move; the replacements stay, and emptiness or consolidation reclaims them. The pods it judges are the ones on the
+  sources now, so a pod that bound before kube-scheduler saw the taint is judged with the others.
+- **empty** (2, 3): before step 2, a move that evicts nothing (emptiness) needs each source empty already, and a move
+  whose drain has no deadline needs every pod on its sources evictable now (no do-not-disrupt pod, and PDBs allow
+  it). Before step 3, the source about to be removed must be empty: the drain has nothing left to wait for
+  (`Terminator.WaitingPods` with `SkipDaemonSets`): every pod is terminal, a mirror pod, a DaemonSet pod, tolerates
+  the disruption taint, or is stuck terminating. Pods that tolerate the taint are not evicted: the drain skips them,
+  as upstream's does, and they stay until the instance terminates. A move that evicts nothing gives back a source
+  that isn't empty; one that evicts goes on draining it.
+- **balanced** (1): the move's savings, from its sources' and launches' current prices, with its sources' current disruption cost (a source that lost pods
   disrupts less), still pass the Balanced check against the current totals of its Balanced NodePools.
-- **backoff** (1, 2): the move's NodePool is not in drift back-off.
+- **backoff** (1): the move's NodePool is not in drift back-off.
 - **rebootable** (1): a reboot move's NodeClaim is not already rebooting or deleting.
-- **static** (1, 2): each static NodePool the move deletes from is not scaling down (it has no more nodes than its
+- **static** (1): each static NodePool the move deletes from is not scaling down (it has no more nodes than its
   replicas, deleting nodes not counted), and, for a move that terminates its source before the replacement exists,
   the NodePool is ready and not deleting, so static provisioning can still refill it. These are the rules static
   drift and repair applied when they chose to replace the node, read again from the NodePool as it is now.
-- **unhealthy-breaker** (1, 2): none of a repair move's NodePools has more than 20% of its nodes unhealthy now (a
+- **unhealthy-breaker** (1): none of a repair move's NodePools has more than 20% of its nodes unhealthy now (a
   node counts as unhealthy as soon as one of its conditions matches a repair policy, whatever the policy's
   toleration; the count rounds up). It is the cutoff repair applied when it generated the move.
 - **not-rechecked** (`NotRechecked(why)`): runs before no step. A move must have at least one check, and `NewMove`
@@ -365,7 +369,7 @@ simulation would choose it; a higher-weight NodePool or a cheaper replacement th
   (`scheduling.ExistingNode`). A record holds its pods' totals, not each pod's usage, which cluster state keeps
   apart, so a pod event builds one new record without copying anything that grows with the node's pods but its host
   ports and volumes, and a pod event that changes no total (a new condition) keeps the record.
-- Pods of other executing moves never compete: until their step 2 their nodes aren't deleting, so no simulation has
+- Pods of other executing moves never compete: until their step 1 their nodes aren't deleting, so no simulation has
   them; the executor's claim keeps two moves off the same destination.
 
 **Shadow mode** (built only with `-tags test_instrument`, instrument.go; with the tag the disruption and planner suites turn it on and fail a spec that recorded a mismatch). Every check that fails is run again with a fresh reader, writing nothing, and a fresh pass is a mismatch. A destinations failure that comes from the claim
@@ -391,10 +395,10 @@ the move executes:
 
 - **Static node count.** Static drift and repair read the NodePool's remaining node count
   (`NodePoolState.RemainingNodeCount`) to choose between replacing first and terminating first, and the **limits**
-  check rereads it before steps 1 and 2. The queue reserves the count in step 2, just before it creates the
+  check rereads it before step 1. The queue reserves the count in step 1, just before it creates the
   replacement, and `CreateNodeClaims` releases it, as for the static provisioning controller. A move that is deferred
   or stopped holds no reservation. If another controller takes the room between the check and the reservation, the
-  move fails at step 2 and its taints are removed.
+  move fails at step 1 and its taints are removed.
 - **Reboot handoff.** Repair plans a reboot as a move with a reboot-node action. The queue hands the node to the reboot
   controller when it executes the move.
 - **Drift back-off.** The queue records drift outcomes (`Fail`, `Reset`) when moves finish or fail to launch, as
@@ -441,15 +445,43 @@ fails on upstream main.
   don't count against the Unhealthy budget).
 - **Drift, static drift, repair and terminate-first moves check their pods' destinations.** Before steps 1 and 2 a
   move that moves pods simulates them again, as its method planned, and stops if one of them no longer fits on
-  existing nodes and the NodeClaims the move plans; before step 3 it stops for a pod that bound before the taint and
-  has no destination, and a move that launched replacements simulates its pods once more and stops if one no longer
-  fits on an existing node, so a destination relabelled or tainted while the replacements started is caught before the
-  sources are deleted. Today the queue deletes the sources once the replacements are initialized. The new nodes the
+  existing nodes and the NodeClaims the move plans; before step 2 it replays where it placed them onto the
+  replacement nodes, and, if the replay doesn't hold, simulates them once more and stops if one no longer fits on an
+  existing node, so a destination relabelled or tainted while the replacements started, or a pod that bound before
+  the taint, is caught before any pod is evicted. Today the queue deletes the sources once the replacements are initialized. The new nodes the
   pods need are matched to the move's launches by NodePool, template labels and requirements, where today's
   validation compares only their number and instance types. Today none of these is rechecked, so a drifted static node whose pods need a label the new
   template dropped is replaced and its pods are left pending. A static move also stops when its pods would need a
   dynamic NodePool's new node: it plans none. The destinations check claims the nodes it places pods on, so these
   moves no longer run alongside a move that uses the same free capacity.
+- **A move removes only empty nodes.** Today a move deletes its sources' NodeClaims once its replacements are
+  initialized, and the termination controller evicts their pods after the last check. Now the move evicts them
+  itself, in step 2, through the same drain and eviction queue (`Terminator.Drain`, DaemonSet pods left for the
+  termination controller), while it can still stop, and deletes each source in step 3 as soon as it is empty.
+  Today's steps 1 and 2 are one step: the checks run once, then the move closes its sources, launches and marks
+  them deleting, so a pod that bound before the taint is found before step 2, after the launch. Each step's stop:
+  - before step 2, or partway through it: the sources the move hasn't deleted are reopened. Their pods come off
+    the eviction queue (`terminator.Queue.Remove`), the termination-timestamp annotation and `Drained` come off
+    their NodeClaims, and the taint and DisruptionReason come off. Evicted pods stay where kube-scheduler bound
+    them, and the replacements stay, for emptiness to remove if they are empty;
+  - a do-not-disrupt pod that appears during a drain with no deadline stops the move, since the node would never
+    empty;
+  - a drain with no deadline gives up after `--disruption-drain-timeout` (`DISRUPTION_DRAIN_TIMEOUT`, 15 minutes by
+    default; 0 never gives up): a PDB can block a graceful drain indefinitely. The node is reopened and is not a
+    candidate for the same duration. `karpenter_voluntary_disruption_drains_abandoned_total` counts these;
+  - a source another controller deletes during the drain is left to it, with its taint and queued evictions;
+  - a source that is NotReady and whose instance is gone is deleted at once, as the termination controller does.
+  Deadlines: a graceful move's drain has none (the NodeClaim's terminationGracePeriod applies to its deletion). An
+  eventual move's drain is bounded by the NodeClaim's terminationGracePeriod, and a repair move's by its policy's
+  bound, from when the drain starts, which today is when the NodeClaim is deleted: the queue stamps the annotation
+  then. A multi-node move deletes each source as soon as it is empty. After a restart, a source whose drain had
+  started and that is still tainted is drained again as a move of its own and marked deleting before budgets are
+  counted; one whose taint is gone is reopened. The NodeClaim's deletionTimestamp is now set when the node is
+  empty, not when the drain starts; `DisruptionTerminating` events and the disruption counters move to the start of
+  the drain; the queue counts `NodesDrainedTotal` and sets `Drained` itself, so the termination controller doesn't
+  wait `MinDrainTime` a second time; and the termination controller's duration metrics no longer include the drain
+  for Karpenter's own removals (`karpenter_voluntary_disruption_drain_duration_seconds` measures it). Static
+  scale-down still deletes NodeClaims directly.
 - **Legacy repair is a disruption method.** With `--legacy-node-repair`, the node.health controller no longer
   deletes unhealthy NodeClaims itself. `LegacyRepair` builds a terminate-first move for each node past its toleration,
   which the executor admits against the NodePool's Unhealthy budgets (a budget must name the Unhealthy reason to
@@ -458,7 +490,7 @@ fails on upstream main.
   drains at once, as before. A NodeClaim without a NodePool, which the controller deleted, is left alone: it has no
   budget or limits, so it can't be a move's source.
 - **Drift and repair replacements check limits.** A move that replaces a node stops before step 1 if a NodePool it
-  launches in is over its limits, where today the launch fails at step 2 after the taint. Such moves now wait for
+  launches in is over its limits, where today the launch fails after the taint. Such moves now wait for
   other moves that launch in the same NodePool.
 - **The back-off check.** Drift and static drift moves stop if their NodePool entered drift back-off after they were
   planned, for example because an earlier static drift move in the same pool failed to launch.
@@ -475,7 +507,7 @@ fails on upstream main.
 - **Multi-node candidate events.** Multi-node consolidation narrows a replacement that repeats a source's instance
   type before it builds the move, so it emits ConsolidationCandidate events only for moves it keeps, with their
   narrowed savings.
-- **Static reservations at execution.** The node count is reserved in step 2, not while planning.
+- **Static reservations at execution.** The node count is reserved in step 1, not while planning.
 - **Reboots at execution.** The reboot is handed off when the move executes, not while repair plans it.
 - **Moves execute as they are generated.** The moves of repair, drift and emptiness start executing while
   multi-node and single-node consolidation still generate, and consolidation plans only against the budget and nodes
@@ -511,7 +543,7 @@ fails on upstream main.
   consistent view, and capacity reservations on destination nodes (so two moves can share one).
 - **Inputs without change signals.** Offerings' availability and instance types change in the cloud provider without
   notice between pricing refreshes. The checks read them as the cloud provider reports them at each check; an
-  offering that becomes unavailable after the step-2 check makes the launch fail and the move roll back, as today.
+  offering that becomes unavailable after the check before step 1 makes the launch fail and the move roll back, as today.
 - **Gangs** need a transaction (launch all N or delete the ones that launched). Nothing here handles them.
 
 ## Options

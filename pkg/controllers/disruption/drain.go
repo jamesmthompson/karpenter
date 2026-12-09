@@ -50,7 +50,7 @@ import (
 	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
 )
 
-// The steps of a move that removes nodes, once it drains them itself (drainsFirst):
+// The steps of a move that removes nodes:
 //
 //   - Step 1 closes the sources (the disruption taint), adds the replacements and marks the sources deleting.
 //   - Step 2 is the unbind-pod actions: once the replacements are initialized, or MinDrainTime after the taint for a
@@ -108,22 +108,6 @@ func (m *Move) activeSources() []*Candidate {
 // removedAny reports whether the move deleted any of its sources.
 func (m *Move) removedAny() bool {
 	return lo.SomeBy(m.Sources(), func(c *Candidate) bool { return m.sourceState(c) == sourceRemoved })
-}
-
-// drainsFirst reports whether the queue drains the move's sources before it deletes them (steps 2 and 3 above), or
-// deletes them and leaves the drain to the termination controller, as before. The methods move to the first path one
-// at a time.
-func drainsFirst(m *Move) bool {
-	switch {
-	case m.ConsolidationType() == EmptyConsolidationType.Name:
-		return true
-	case m.Kind() == ConsolidationMove && m.TerminateFirstReason == "":
-		return true
-	case m.Reason() == v1.DisruptionReasonDrifted, m.Reason() == v1.DisruptionReasonUnhealthy && !m.IsReboot():
-		return true
-	default:
-		return false
-	}
 }
 
 // errDraining says a move is still in step 2: the queue polls it again.

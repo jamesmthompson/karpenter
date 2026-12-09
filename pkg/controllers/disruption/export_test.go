@@ -105,10 +105,10 @@ func (q *Queue) MoveFor(providerID string) *Move {
 	return q.ProviderIDToMove[providerID]
 }
 
-// WaitsOnDrain reports whether the queue drains the move's sources itself and its replacements are initialized: the
-// move is waiting for its drain, or for MinDrainTime after closing its sources, not for its replacements.
+// WaitsOnDrain reports whether the move's replacements are initialized: the move is waiting for its drain, or for
+// MinDrainTime after closing its sources, not for its replacements.
 func (m *Move) WaitsOnDrain() bool {
-	return drainsFirst(m) && lo.EveryBy(m.Launches(), func(r *Replacement) bool { return r.Initialized })
+	return lo.EveryBy(m.Launches(), func(r *Replacement) bool { return r.Initialized })
 }
 
 // DrainStarted reports whether the move's step 2 has started.

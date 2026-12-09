@@ -273,17 +273,9 @@ func (s *Reader) claim(m *Move, used sets.Set[string], at uint64) error {
 	return nil
 }
 
-// markPlaced records in the move which of its sources' pods a destinations check placed (Move.wasPlaced, for the pods
-// check). A dry reader records nothing.
 // setPlacementRecord keeps a simulation's record in the move, except for a dry reader.
 func (s *Reader) setPlacementRecord(m *Move, r *placementRecord) {
 	if !s.dry {
 		m.setPlacementRecord(r)
-	}
-}
-
-func (s *Reader) markPlaced(m *Move, placed sets.Set[types.UID]) {
-	if !s.dry {
-		m.markPlaced(placed)
 	}
 }

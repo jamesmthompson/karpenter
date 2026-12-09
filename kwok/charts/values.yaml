@@ -133,6 +133,11 @@ settings:
   # faster than this time, the batching window will be extended up to the maxDuration. If they arrive slower, the pods
   # will be batched separately.
   batchIdleDuration: 1s
+  # -- How long a disruption move drains a node that has no termination deadline before it gives up, reopens the node
+  # and leaves it out of disruption for the same duration (a PodDisruptionBudget can block a graceful drain
+  # indefinitely). 0 means never give up. Drains with a deadline, and deletions, follow the NodeClaim's
+  # terminationGracePeriod instead.
+  disruptionDrainTimeout: 15m
   # -- How the Karpenter scheduler should treat preferences. Preferences include preferredDuringSchedulingIgnoreDuringExecution
   # node and pod affinities/anti-affinities and ScheduleAnyways topologySpreadConstraints. Can be one of 'Ignore' and 'Respect'
   preferencePolicy: Respect
