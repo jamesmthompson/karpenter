@@ -45,6 +45,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/dynamicresources/deviceallocation"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
@@ -91,7 +92,8 @@ var _ = BeforeSuite(func() {
 	prov = provisioning.NewProvisioner(env.Client, events.NewRecorder(&record.FakeRecorder{}), cloudProvider, cluster, env.Clock, deviceallocation.NewController(env.Client), virtualpods.NewVirtualPodCache(env.Client), predictionStore)
 	// The provisioner acts on its simulations through the planner, as the operator wires it.
 	recorder := events.NewRecorder(&record.FakeRecorder{})
-	queue := disruption.NewQueue(env.Client, recorder, cluster, env.Clock, prov, nodepoolbackoff.NewState(env.Clock))
+	queue := disruption.NewQueue(env.Client, recorder, cluster, env.Clock, prov, nodepoolbackoff.NewState(env.Clock),
+		terminator.NewTerminator(env.Clock, env.Client, terminator.NewQueue(env.Clock, env.Client, recorder), recorder), cloudProvider)
 	planner.New(env.Clock, env.Client, cluster, prov, cloudProvider, recorder, queue, cost.NewClusterCost(ctx, cloudProvider, env.Client), planner.DefaultOptions()).Install(ctx)
 	daemonsetController = informer.NewDaemonSetController(env.Client, cluster)
 	instanceTypes, _ := cloudProvider.GetInstanceTypes(ctx, nil)

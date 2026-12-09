@@ -123,7 +123,9 @@ func NewControllers(
 	p := provisioning.NewProvisioner(kubeClient, recorder, cloudProvider, cluster, clock, deviceAllocationController, virtualPodCache, predictionStore)
 	evictionQueue := terminator.NewQueue(clock, kubeClient, recorder)
 	driftBackoff := nodepoolbackoff.NewState(clock)
-	disruptionQueue := disruption.NewQueue(kubeClient, recorder, cluster, clock, p, driftBackoff)
+	// The disruption queue drains a move's sources through the eviction queue the termination controller uses.
+	disruptionQueue := disruption.NewQueue(kubeClient, recorder, cluster, clock, p, driftBackoff,
+		terminator.NewTerminator(clock, kubeClient, evictionQueue, recorder), cloudProvider)
 	npState := nodepoolhealth.NewState()
 	clusterCost := cost.NewClusterCost(ctx, cloudProvider, kubeClient)
 	// Provisioning and consolidation are two copies of one planner: the provisioner hands each batch's simulation to

@@ -49,7 +49,9 @@ import (
 	operatorlogging "sigs.k8s.io/karpenter/pkg/operator/logging"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
@@ -107,11 +109,17 @@ type Queue struct {
 	backoff          *nodepoolbackoff.State
 	// rebootHistory records the reboots the queue hands off. Repair reads it to escalate repeated reboots.
 	rebootHistory *RebootHistory
+	// terminator drains a move's sources before they are deleted, through the eviction queue the termination
+	// controller shares.
+	terminator *terminator.Terminator
+	// cloudProvider tells whether a source's instance is gone, in which case it isn't drained.
+	cloudProvider cloudprovider.CloudProvider
 }
 
 // NewQueue creates a queue that will asynchronously orchestrate disruption commands
 func NewQueue(kubeClient client.Client, recorder events.Recorder, cluster *state.Cluster, clock clock.Clock,
-	provisioner *provisioning.Provisioner, backoff *nodepoolbackoff.State,
+	provisioner *provisioning.Provisioner, backoff *nodepoolbackoff.State, terminator *terminator.Terminator,
+	cloudProvider cloudprovider.CloudProvider,
 ) *Queue {
 	queue := &Queue{
 		// nolint:staticcheck
@@ -125,6 +133,8 @@ func NewQueue(kubeClient client.Client, recorder events.Recorder, cluster *state
 		provisioner:      provisioner,
 		backoff:          backoff,
 		rebootHistory:    newRebootHistory(clock),
+		terminator:       terminator,
+		cloudProvider:    cloudProvider,
 	}
 	return queue
 }

@@ -58,6 +58,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/dynamicresources/deviceallocation"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/health"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/controllers/state/informer"
@@ -86,6 +87,10 @@ var nodeStateController *informer.NodeController
 var nodeClaimStateController *informer.NodeClaimController
 var recorder *test.EventRecorder
 var queue *disruption.Queue
+
+// evictionQueue is the eviction queue the disruption queue drains sources through (drainer).
+var evictionQueue *terminator.Queue
+var drainer *terminator.Terminator
 var nodePoolBackoff *nodepoolbackoff.State
 var allKnownDisruptionReasons []v1.DisruptionReason
 
@@ -112,6 +117,8 @@ var _ = BeforeSuite(func() {
 	draController = deviceallocation.NewController(env.Client)
 	store = prediction.NewStore(env.Client)
 	queue = &disruption.Queue{}
+	evictionQueue = terminator.NewQueue(env.Clock, env.Client, recorder)
+	drainer = terminator.NewTerminator(env.Clock, env.Client, evictionQueue, recorder)
 	nodePoolBackoff = nodepoolbackoff.NewState(env.Clock)
 	cloudProvider.Reset() // installs the fake provider's default repair policies
 	useRepairPolicies(cloudProvider.RepairPolicy)
@@ -127,7 +134,7 @@ func useRepairPolicies(policies []cloudprovider.RepairPolicy) {
 	nodeStateController = informer.NewNodeController(env.Client, cluster)
 	nodeClaimStateController = informer.NewNodeClaimController(env.Client, cloudProvider, cluster, clusterCost)
 	prov = provisioning.NewProvisioner(env.Client, recorder, cloudProvider, cluster, env.Clock, draController, virtualpods.NewVirtualPodCache(env.Client), store)
-	*queue = lo.FromPtr(disruption.NewQueue(env.Client, recorder, cluster, env.Clock, prov, nodePoolBackoff))
+	*queue = lo.FromPtr(disruption.NewQueue(env.Client, recorder, cluster, env.Clock, prov, nodePoolBackoff, drainer, cloudProvider))
 }
 
 var _ = AfterSuite(func() {
@@ -169,7 +176,8 @@ var _ = BeforeEach(func() {
 	env.Clock.SetTime(time.Now())
 	cluster.Reset()
 	nodePoolBackoff = nodepoolbackoff.NewState(env.Clock)
-	*queue = lo.FromPtr(disruption.NewQueue(env.Client, recorder, cluster, env.Clock, prov, nodePoolBackoff))
+	*evictionQueue = lo.FromPtr(terminator.NewQueue(env.Clock, env.Client, recorder))
+	*queue = lo.FromPtr(disruption.NewQueue(env.Client, recorder, cluster, env.Clock, prov, nodePoolBackoff, drainer, cloudProvider))
 	disruptionController = newController(env.Client, prov, queue, false)
 	cluster.MarkUnconsolidated()
 
@@ -516,7 +524,7 @@ var _ = Describe("Simulate Scheduling", func() {
 		defer hangCreateClient.Stop()
 
 		p := provisioning.NewProvisioner(hangCreateClient, recorder, cloudProvider, cluster, env.Clock, deviceallocation.NewController(hangCreateClient), virtualpods.NewVirtualPodCache(hangCreateClient), store)
-		q := disruption.NewQueue(hangCreateClient, recorder, cluster, env.Clock, p, nodepoolbackoff.NewState(env.Clock))
+		q := disruption.NewQueue(hangCreateClient, recorder, cluster, env.Clock, p, nodepoolbackoff.NewState(env.Clock), drainer, cloudProvider)
 		dc := newController(hangCreateClient, p, q, false)
 
 		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{

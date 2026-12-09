@@ -74,6 +74,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/dynamicresources/deviceallocation"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/health"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/controllers/state/informer"
@@ -395,7 +396,8 @@ func newWorld(b *testing.B, nodes int, largePending bool) *world {
 	w.prov = provisioning.NewProvisioner(cached, w.recorder, w.cp, w.cluster, env.Clock, deviceallocation.NewController(cached),
 		virtualpods.NewVirtualPodCache(cached), store)
 	w.backoff = nodepoolbackoff.NewState(env.Clock)
-	w.queue = disruption.NewQueue(cached, w.recorder, w.cluster, env.Clock, w.prov, w.backoff)
+	w.queue = disruption.NewQueue(cached, w.recorder, w.cluster, env.Clock, w.prov, w.backoff,
+		terminator.NewTerminator(env.Clock, cached, terminator.NewQueue(env.Clock, cached, w.recorder), w.recorder), w.cp)
 
 	start := time.Now()
 	w.build(nodes, largePending)
