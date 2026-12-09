@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/dynamicresources/deviceallocation"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/termination"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	karpenterevents "sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
@@ -972,6 +973,8 @@ var _ = Describe("Repair", func() {
 		Expect(cmds).To(HaveLen(1))
 		ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 
+		// The deadline is stamped when the drain starts, MinDrainTime after the source was closed.
+		env.Clock.Step(termination.MinDrainTime)
 		result := ExpectObjectReconciled(ctx, failingClient, failingQueue, cmds[0].Sources()[0].NodeClaim)
 		Expect(result.RequeueAfter).To(BeNumerically(">", 0))
 		Expect(failingClient.failNext).To(BeFalse())

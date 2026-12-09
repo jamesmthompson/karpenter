@@ -119,7 +119,7 @@ func drainsFirst(m *Move) bool {
 		return true
 	case m.Kind() == ConsolidationMove && m.TerminateFirstReason == "":
 		return true
-	case m.Reason() == v1.DisruptionReasonDrifted:
+	case m.Reason() == v1.DisruptionReasonDrifted, m.Reason() == v1.DisruptionReasonUnhealthy && !m.IsReboot():
 		return true
 	default:
 		return false
@@ -310,8 +310,17 @@ func (q *Queue) drainSource(ctx context.Context, m *Move, src *Candidate) (sourc
 		return sourceTakenOver, nil
 	}
 	if len(m.Of(UnbindPod)) > 0 {
-		if err := q.unbind(ctx, m, src); err != nil {
+		gone, err := q.unbind(ctx, m, src)
+		if err != nil {
 			return sourceActive, err
+		}
+		// A source whose instance is gone is removed at once, as the termination controller removes it: its pods
+		// can't be evicted.
+		if gone {
+			if err := q.removeSource(ctx, src, nc); err != nil {
+				return sourceActive, err
+			}
+			return sourceRemoved, nil
 		}
 	} else if leaving, err := q.onlyLeaving(ctx, src); err != nil || leaving {
 		// A move that evicts nothing waits for pods that are already terminating: they are leaving on their own.
@@ -340,37 +349,37 @@ func (q *Queue) drainSource(ctx context.Context, m *Move, src *Candidate) (sourc
 	return sourceRemoved, nil
 }
 
-// unbind carries out a source's unbind-pod actions: it calls the drain, which evicts the pods one priority group at a
+// unbind carries out a source's unbind-pod actions, and reports whether the source's instance is gone: it calls the drain, which evicts the pods one priority group at a
 // time through the eviction queue, until the drain has nothing left to wait for. DaemonSet pods are left for the
 // termination controller after the deletion. A source whose instance is gone isn't drained, as the termination
 // controller doesn't drain it. A move whose drain has no deadline stops when a pod with do-not-disrupt is on the
 // source, since the source would never empty; a repair move doesn't honor the annotation.
-func (q *Queue) unbind(ctx context.Context, m *Move, src *Candidate) error {
+func (q *Queue) unbind(ctx context.Context, m *Move, src *Candidate) (bool, error) {
 	node := &corev1.Node{}
 	if err := q.kubeClient.Get(ctx, types.NamespacedName{Name: src.Node.Name}, node); err != nil {
-		return client.IgnoreNotFound(err)
+		return errors.IsNotFound(err), client.IgnoreNotFound(err)
 	}
 	if gone, err := q.instanceGone(ctx, node); err != nil || gone {
-		return err
+		return gone, err
 	}
 	deadline := m.progress.deadline(src)
 	if deadline == nil && m.Class() != RepairDisruptionClass {
 		waiting, err := q.terminator.WaitingPods(ctx, node, terminator.SkipDaemonSets())
 		if err != nil {
-			return err
+			return false, err
 		}
 		if po, ok := lo.Find(waiting, func(p *corev1.Pod) bool { return !podutils.IsDisruptable(p, q.clock, discardEvents{}) }); ok {
-			return NewUnrecoverableError(fmt.Errorf("pod %s has the %q annotation, so node %s would never be empty", klog.KObj(po), v1.DoNotDisruptAnnotationKey, node.Name))
+			return false, NewUnrecoverableError(fmt.Errorf("pod %s has the %q annotation, so node %s would never be empty", klog.KObj(po), v1.DoNotDisruptAnnotationKey, node.Name))
 		}
 	}
 	if err := q.terminator.Drain(ctx, node, deadline, terminator.SkipDaemonSets()); err != nil {
 		if !terminator.IsNodeDrainError(err) {
-			return fmt.Errorf("draining node, %w", err)
+			return false, fmt.Errorf("draining node, %w", err)
 		}
 		q.recorder.Publish(terminatorevents.NodeFailedToDrain(node, err))
-		return errDraining
+		return false, errDraining
 	}
-	return nil
+	return false, nil
 }
 
 // instanceGone reports whether a node is not Ready and the cloud provider no longer has its instance: the termination

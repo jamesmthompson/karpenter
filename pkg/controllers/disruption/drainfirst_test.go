@@ -245,6 +245,17 @@ var _ = Describe("A move removes only empty nodes", func() {
 			env.Clock.Step(options.FromContext(ctx).DisruptionDrainTimeout + time.Second)
 			Expect(queue.HeldBack(sourceNC.Status.ProviderID)).To(BeFalse())
 		})
+		It("removes a source whose instance is gone without draining it", func() {
+			// The node is NotReady and the cloud provider no longer has its instance (the fake has no record of it).
+			source = ExpectExists(ctx, env.Client, source)
+			source.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+			Expect(env.Client.Status().Update(ctx, source)).To(Succeed())
+			env.Clock.Step(termination.MinDrainTime)
+			ExpectObjectReconciled(ctx, env.Client, queue, sourceNC)
+			Expect(queue.GetMoves()).To(BeEmpty())
+			Expect(evictionQueue.Has(moved)).To(BeFalse())
+			Expect(ExpectExists(ctx, env.Client, sourceNC).DeletionTimestamp.IsZero()).To(BeFalse())
+		})
 		It("leaves a source that another controller deleted mid-drain to that controller", func() {
 			env.Clock.Step(termination.MinDrainTime)
 			ExpectObjectReconciled(ctx, env.Client, queue, sourceNC)

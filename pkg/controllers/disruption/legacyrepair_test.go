@@ -101,7 +101,7 @@ var _ = Describe("Legacy repair", func() {
 		Expect(moves[0].TerminateFirstReason).To(Equal(disruption.TerminateFirstLegacyRepair))
 		// Its pod needs a node provisioning would launch, so the move plans one, and its required checks are there.
 		Expect(moves[0].Refills).To(HaveLen(1))
-		Expect(checkNames(moves[0])).To(ContainElements(disruption.CheckSources, disruption.CheckBudget, disruption.CheckDestinations, disruption.CheckPods, disruption.CheckBreaker))
+		Expect(checkNames(moves[0])).To(ContainElements(disruption.CheckSources, disruption.CheckBudget, disruption.CheckDestinations, disruption.CheckEmpty, disruption.CheckBreaker))
 
 		Expect(deleting(nc)).To(BeTrue())
 		nc = ExpectExists(ctx, env.Client, nc)
