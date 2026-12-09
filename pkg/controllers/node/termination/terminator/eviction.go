@@ -358,6 +358,18 @@ func (q *Queue) deleteByDeadline(ctx context.Context, pod *corev1.Pod, nodeTermi
 	return reconcile.Result{}, nil
 }
 
+// Remove takes pods off the queue, so that the queue neither evicts nor deletes them. It is for a drain that stops
+// before its node is deleted: the disruption queue calls it when a move stops partway through draining, and the node
+// is reopened. A pod that another drain also queued shares the item (items are keyed by pod UID), so only the caller
+// that owns the node's drain should remove its pods. A reconcile already running for a pod may still evict it.
+func (q *Queue) Remove(pods ...*corev1.Pod) {
+	q.Lock()
+	defer q.Unlock()
+	for _, pod := range pods {
+		delete(q.items, NewQueueKey(pod))
+	}
+}
+
 // complete removes the pod from the queue.
 func (q *Queue) complete(pod *corev1.Pod) {
 	q.Lock()
