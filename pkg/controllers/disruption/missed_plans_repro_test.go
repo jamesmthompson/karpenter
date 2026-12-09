@@ -200,13 +200,12 @@ var _ = Describe("Missed plans repro", func() {
 		replacementPrice := lo.Min(lo.Map(repl.InstanceTypeOptions, func(it *cloudprovider.InstanceType, _ int) float64 { return it.Offerings.Cheapest().Price }))
 		Expect(replacementPrice).To(BeNumerically("<", priceOf(large.Name)))
 
-		// Execute the command: replacement becomes ready, the queue deletes E's NodeClaim with P still bound to E.
+		// Execute the command: replacement becomes ready, the queue evicts P from E, then deletes E's NodeClaim.
 		ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmd)
 		ExpectQueueReconciled(nodeClaimE)
 		ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaimE)
 		ExpectNotFound(ctx, env.Client, nodeClaimE)
-		Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(podP), podP)).To(Succeed())
-		Expect(podP.Spec.NodeName).To(Equal(nodeE.Name), "P was running on E when E was disrupted: one eviction")
+		ExpectNotFound(ctx, env.Client, podP) // P was running on E when E was disrupted: one eviction
 		observedEvictions := 1
 
 		// Step 5: the plan "launch the cheapest instance that fits P; delete E" computed from the provider's prices.

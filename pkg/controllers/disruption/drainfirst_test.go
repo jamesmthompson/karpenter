@@ -26,11 +26,15 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
+	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
@@ -69,6 +73,19 @@ func expectReopened(nc *v1.NodeClaim, node *corev1.Node) {
 	Expect(cluster.Node(nc.Status.ProviderID).MarkedForDeletion()).To(BeFalse())
 	pods := ExpectNodePods(node.Name)
 	Expect(lo.SomeBy(pods, func(p *corev1.Pod) bool { return evictionQueue.Has(p) })).To(BeFalse())
+}
+
+// rsPod is a pod a ReplicaSet owns, created with opts.
+func rsPod(opts test.PodOptions) *corev1.Pod {
+	GinkgoHelper()
+	rs := test.ReplicaSet()
+	ExpectApplied(ctx, env.Client, rs)
+	opts.ObjectMeta.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: new(true), BlockOwnerDeletion: new(true),
+	}}
+	pod := test.Pod(opts)
+	ExpectApplied(ctx, env.Client, pod)
+	return pod
 }
 
 // ExpectNodePods are the pods bound to a node.
@@ -242,6 +259,100 @@ var _ = Describe("A move removes only empty nodes", func() {
 		})
 	})
 
+	Context("A consolidation replace", func() {
+		// The kind run's false stop (multipoolbal seed 3): the source holds a large pod with no constraints and a smaller
+		// pod that can't go to the destination. Planning put the large pod on the destination and
+		// the constrained one on the replacement. Once the replacement is a node, and sorts before the destination by
+		// name, a fresh greedy simulation places the large pod first, on the empty replacement, and leaves the
+		// constrained one nowhere to go.
+		var sourceNC, destNC *v1.NodeClaim
+		var source, dest *corev1.Node
+		var large, constrained *corev1.Pod
+		var move *disruption.Move
+		BeforeEach(func() {
+			offering := func(price float64) cloudprovider.Offering {
+				return cloudprovider.Offering{Available: true, Compatible: true, Price: price, Requirements: scheduling.NewLabelRequirements(map[string]string{
+					v1.CapacityTypeLabelKey: v1.CapacityTypeOnDemand, corev1.LabelTopologyZone: "test-zone-1"})}
+			}
+			big := fake.NewInstanceType("big", fake.WithOfferings(offering(4)), fake.WithResources(corev1.ResourceList{
+				corev1.ResourceCPU: resource.MustParse("32"), corev1.ResourceMemory: resource.MustParse("64Gi"), corev1.ResourcePods: resource.MustParse("100")}))
+			small := fake.NewInstanceType("small", fake.WithOfferings(offering(1)), fake.WithResources(corev1.ResourceList{
+				corev1.ResourceCPU: resource.MustParse("10"), corev1.ResourceMemory: resource.MustParse("20Gi"), corev1.ResourcePods: resource.MustParse("100")}))
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{big, small}
+			ExpectSingletonReconciled(ctx, pricingController)
+			node := func(name string) (*v1.NodeClaim, *corev1.Node) {
+				return test.NodeClaimAndNode(v1.NodeClaim{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+						v1.NodePoolLabelKey: nodePool.Name, corev1.LabelInstanceTypeStable: big.Name,
+						v1.CapacityTypeLabelKey: v1.CapacityTypeOnDemand, corev1.LabelTopologyZone: "test-zone-1"}},
+					Status: v1.NodeClaimStatus{ProviderID: test.RandomProviderID(), NodeName: name, Allocatable: big.Capacity},
+				})
+			}
+			sourceNC, source = node("")
+			sourceNC.Finalizers = append(sourceNC.Finalizers, "test/keep")
+			destNC, dest = node("")
+			dest.Name, destNC.Status.NodeName = "zz-destination", "zz-destination"
+			dest.Annotations = map[string]string{v1.DoNotDisruptAnnotationKey: "true"}
+			// Only the large pod may go to the destination: the constrained one doesn't tolerate its taint (in the
+			// kind run, required anti-affinity kept it off).
+			dest.Spec.Taints = []corev1.Taint{{Key: "example.com/dedicated", Effect: corev1.TaintEffectNoSchedule}}
+			sourceNC.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
+			// Past its consolidateAfter, so that consolidation places pods on it.
+			destNC.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
+			ExpectApplied(ctx, env.Client, sourceNC, source, destNC, dest)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController,
+				[]*corev1.Node{source, dest}, []*v1.NodeClaim{sourceNC, destNC})
+			cpu := func(q string) corev1.ResourceRequirements {
+				return corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(q)}}
+			}
+			tolerates := []corev1.Toleration{{Key: "example.com/dedicated", Operator: corev1.TolerationOpExists}}
+			anchorPod := rsPod(test.PodOptions{ResourceRequirements: cpu("22"), Tolerations: tolerates})
+			large = rsPod(test.PodOptions{ResourceRequirements: cpu("9500m"), Tolerations: tolerates})
+			constrained = rsPod(test.PodOptions{ResourceRequirements: cpu("8")})
+			ExpectManualBinding(ctx, env.Client, anchorPod, dest)
+			ExpectManualBinding(ctx, env.Client, large, source)
+			ExpectManualBinding(ctx, env.Client, constrained, source)
+			ExpectPodsStateUpdated(anchorPod, large, constrained)
+			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(source))
+			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(dest))
+
+			ExpectSingletonReconciled(ctx, disruptionController)
+			moves := queue.GetMoves()
+			Expect(moves).To(HaveLen(1))
+			move = moves[0]
+			Expect(move.Launches()).To(HaveLen(1))
+			Expect(newNodeBinds(move)).To(ConsistOf(constrained.Name))
+			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, move)
+			// Cluster state sees the replacement initialized, as the queue does.
+			for _, n := range ExpectNodes(ctx, env.Client) {
+				ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(n))
+			}
+			for _, nc := range ExpectNodeClaims(ctx, env.Client) {
+				ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nc))
+			}
+			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(3))
+		})
+		It("passes the destinations check before step 2 by replaying the record onto the replacement, and drains the source", func() {
+			env.Clock.Step(termination.MinDrainTime)
+			ExpectObjectReconciled(ctx, env.Client, queue, sourceNC)
+			Expect(move.DrainStarted()).To(BeTrue())
+			Expect(evictionQueue.Has(large)).To(BeTrue())
+			Expect(evictionQueue.Has(constrained)).To(BeTrue())
+			ExpectQueueReconciled(sourceNC)
+			Expect(queue.GetMoves()).To(BeEmpty())
+			Expect(ExpectExists(ctx, env.Client, sourceNC).DeletionTimestamp.IsZero()).To(BeFalse())
+		})
+		It("stops the move without the record: the fresh simulation places the large pod on the replacement first", func() {
+			move.ForgetPlacementRecord()
+			env.Clock.Step(termination.MinDrainTime)
+			ExpectObjectReconciled(ctx, env.Client, queue, sourceNC)
+			Expect(queue.GetMoves()).To(BeEmpty())
+			Expect(move.DrainStarted()).To(BeFalse())
+			expectReopened(sourceNC, source)
+			// The replacement stays; emptiness removes it once consolidateAfter passes.
+			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(3))
+		})
+	})
 	Context("A multi-node consolidation delete", func() {
 		It("deletes each source as soon as it is empty", func() {
 			nodeClaims, nodes := consolidatableNodes(nodePool, 3)

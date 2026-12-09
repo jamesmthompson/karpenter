@@ -116,7 +116,7 @@ func drainsFirst(m *Move) bool {
 	switch {
 	case m.ConsolidationType() == EmptyConsolidationType.Name:
 		return true
-	case m.Kind() == ConsolidationMove && len(m.Launches()) == 0 && m.TerminateFirstReason == "":
+	case m.Kind() == ConsolidationMove && m.TerminateFirstReason == "":
 		return true
 	default:
 		return false

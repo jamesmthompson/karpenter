@@ -116,3 +116,6 @@ func (m *Move) DrainStarted() bool { return !m.progress.drainStart.IsZero() }
 
 // ActiveSources are the sources the move still owns: it hasn't deleted them or given them back.
 func (m *Move) ActiveSources() []*Candidate { return m.activeSources() }
+
+// ForgetPlacementRecord drops the move's placement record, so that its next destinations check simulates.
+func (m *Move) ForgetPlacementRecord() { m.setPlacementRecord(nil) }
