@@ -353,6 +353,55 @@ var _ = Describe("A move removes only empty nodes", func() {
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(3))
 		})
 	})
+	Context("A drift move", func() {
+		var nc *v1.NodeClaim
+		var node *corev1.Node
+		var pod *corev1.Pod
+		var move *disruption.Move
+		start := func(tgp *time.Duration) {
+			dnp := backoffNodePool()
+			nc, node, _ = driftedNodeClaimAndNode(dnp.Name, -time.Hour, nil)
+			nc.Finalizers = append(nc.Finalizers, "test/keep")
+			if tgp != nil {
+				nc.Spec.TerminationGracePeriod = &metav1.Duration{Duration: *tgp}
+			}
+			ExpectApplied(ctx, env.Client, dnp, nc, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nc})
+			pod = bindPodTo(node, nil)
+			ExpectPodsStateUpdated(pod)
+			ExpectSingletonReconciled(ctx, disruptionController)
+			moves := queue.GetMoves()
+			Expect(moves).To(HaveLen(1))
+			move = moves[0]
+			Expect(move.Reason()).To(Equal(v1.DisruptionReasonDrifted))
+			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, move)
+		}
+		It("stamps the drain deadline from the NodeClaim's terminationGracePeriod when the drain starts", func() {
+			start(lo.ToPtr(time.Hour))
+			ExpectObjectReconciled(ctx, env.Client, queue, nc)
+			Expect(ExpectExists(ctx, env.Client, nc).Annotations).ToNot(HaveKey(v1.NodeClaimTerminationTimestampAnnotationKey))
+			env.Clock.Step(termination.MinDrainTime)
+			ExpectObjectReconciled(ctx, env.Client, queue, nc)
+			Expect(move.DrainStarted()).To(BeTrue())
+			stored := ExpectExists(ctx, env.Client, nc)
+			Expect(stored.Annotations).To(HaveKeyWithValue(v1.NodeClaimTerminationTimestampAnnotationKey, env.Clock.Now().Add(time.Hour).Format(time.RFC3339)))
+			Expect(stored.DeletionTimestamp.IsZero()).To(BeTrue())
+			ExpectQueueReconciled(nc)
+			Expect(ExpectExists(ctx, env.Client, nc).DeletionTimestamp.IsZero()).To(BeFalse())
+		})
+		It("checks that the pods can be evicted before draining when the drain has no deadline", func() {
+			start(nil)
+			pdb := test.PodDisruptionBudget(test.PDBOptions{Labels: map[string]string{"app": "drifted"}, MaxUnavailable: fromInt(0),
+				Status: &policyv1.PodDisruptionBudgetStatus{ObservedGeneration: 1, DisruptionsAllowed: 0, CurrentHealthy: 1, DesiredHealthy: 1, ExpectedPods: 1}})
+			pod.Labels = map[string]string{"app": "drifted"}
+			ExpectApplied(ctx, env.Client, pod, pdb)
+			env.Clock.Step(termination.MinDrainTime)
+			ExpectObjectReconciled(ctx, env.Client, queue, nc)
+			Expect(queue.GetMoves()).To(BeEmpty())
+			Expect(move.DrainStarted()).To(BeFalse())
+			expectReopened(nc, node)
+		})
+	})
 	Context("A multi-node consolidation delete", func() {
 		It("deletes each source as soon as it is empty", func() {
 			nodeClaims, nodes := consolidatableNodes(nodePool, 3)

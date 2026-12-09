@@ -111,16 +111,16 @@ var _ = Describe("The checks a move's actions require", func() {
 
 	It("follow from what the move does, with the method's own checks after the cheap ones", func() {
 		empty := checks.NewMove(drift, drift.ShouldDisrupt, []disruption.Check{drift.Backoff()}, []*disruption.Candidate{candidate()}, nil, pscheduling.Results{}, "")
-		Expect(names(empty)).To(Equal([]string{disruption.CheckSources, disruption.CheckBudget, disruption.CheckBackoff}))
+		Expect(names(empty)).To(Equal([]string{disruption.CheckSources, disruption.CheckBudget, disruption.CheckBackoff, disruption.CheckEmpty}))
 
 		bindPodTo(node, nil)
 		replace := checks.NewMove(drift, drift.ShouldDisrupt, []disruption.Check{drift.Backoff()}, []*disruption.Candidate{candidate()}, replacement(), pscheduling.Results{}, "")
 		Expect(names(replace)).To(Equal([]string{disruption.CheckSources, disruption.CheckBudget, disruption.CheckLimits, disruption.CheckBackoff,
-			disruption.CheckDestinations, disruption.CheckPods}))
+			disruption.CheckEmpty, disruption.CheckDestinations}))
 		Expect(disruption.MissingChecks(replace)).To(BeEmpty())
 
 		terminateFirst := checks.NewMove(drift, drift.ShouldDisrupt, nil, []*disruption.Candidate{candidate()}, nil, pscheduling.Results{}, disruption.TerminateFirstNoReservedCapacity)
-		Expect(names(terminateFirst)).To(Equal([]string{disruption.CheckSources, disruption.CheckBudget, disruption.CheckDestinations, disruption.CheckPods}))
+		Expect(names(terminateFirst)).To(Equal([]string{disruption.CheckSources, disruption.CheckBudget, disruption.CheckEmpty, disruption.CheckDestinations}))
 
 		reboot := checks.NewRebootMove(drift, drift.ShouldDisrupt, nil, candidate())
 		Expect(names(reboot)).To(Equal([]string{disruption.CheckSources, disruption.CheckBudget}))
@@ -140,7 +140,7 @@ var _ = Describe("The checks a move's actions require", func() {
 	It("keep the executor from running a move that lacks one", func() {
 		bindPodTo(node, nil)
 		m := disruption.NewHandBuiltMove(drift, []disruption.Check{checks.Sources(drift.ShouldDisrupt), checks.Budget()}, []*disruption.Candidate{candidate()}, nil, pscheduling.Results{})
-		Expect(disruption.MissingChecks(m)).To(ConsistOf(disruption.CheckDestinations, disruption.CheckPods))
+		Expect(disruption.MissingChecks(m)).To(ConsistOf(disruption.CheckDestinations, disruption.CheckEmpty))
 		out := executeMoves(m)
 		Expect(out.Started).To(BeEmpty())
 		Expect(out.Failed).To(HaveKey(m))

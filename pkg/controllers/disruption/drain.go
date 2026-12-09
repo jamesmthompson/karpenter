@@ -46,6 +46,7 @@ import (
 	operatorlogging "sigs.k8s.io/karpenter/pkg/operator/logging"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
+	nodeclaimutils "sigs.k8s.io/karpenter/pkg/utils/nodeclaim"
 	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
 )
 
@@ -118,6 +119,8 @@ func drainsFirst(m *Move) bool {
 		return true
 	case m.Kind() == ConsolidationMove && m.TerminateFirstReason == "":
 		return true
+	case m.Reason() == v1.DisruptionReasonDrifted:
+		return true
 	default:
 		return false
 	}
@@ -181,7 +184,8 @@ func (q *Queue) drainAndRemove(ctx context.Context, m *Move) error {
 	if len(draining) > 0 {
 		// A drain with no deadline can wait on a PodDisruptionBudget forever, so the move gives up after the timeout.
 		timeout := options.FromContext(ctx).DisruptionDrainTimeout
-		if timeout > 0 && q.clock.Since(m.progress.drainStart) > timeout {
+		unbounded := lo.SomeBy(m.activeSources(), func(c *Candidate) bool { return m.progress.deadline(c) == nil })
+		if timeout > 0 && unbounded && q.clock.Since(m.progress.drainStart) > timeout {
 			return NewUnrecoverableError(&drainAbandonedError{timeout: timeout})
 		}
 		return errDraining
@@ -194,6 +198,9 @@ func (q *Queue) drainAndRemove(ctx context.Context, m *Move) error {
 // controller does when it starts a drain. Then the sources are being disrupted, so their events and metrics are
 // published, and the existing nodes the move places pods on are nominated again for the time the pods take to move.
 func (q *Queue) startDrain(ctx context.Context, m *Move) error {
+	if err := q.stampDeadlines(ctx, m); err != nil {
+		return err
+	}
 	if len(m.Of(UnbindPod)) > 0 {
 		errs := make([]error, len(m.Sources()))
 		workqueue.ParallelizeUntil(ctx, len(errs), len(errs), func(i int) {
@@ -210,6 +217,61 @@ func (q *Queue) startDrain(ctx context.Context, m *Move) error {
 	}
 	pscheduling.Results{ExistingNodes: m.Results().ExistingNodes}.Record(log.IntoContext(ctx, operatorlogging.NopLogger), q.recorder, q.cluster)
 	log.FromContext(ctx).V(1).Info("draining sources")
+	return nil
+}
+
+// drainBound is how long a source's drain may take before the drain deletes the pods still on it, or nil for no
+// bound. A graceful move has none: the NodeClaim's terminationGracePeriod applies to its deletion, and the move gives
+// up after the drain timeout instead. An eventual move is bounded by the NodeClaim's terminationGracePeriod, and a
+// repair move by its candidate's bound (Candidate.TerminationGracePeriod), whichever is shorter.
+func drainBound(m *Move, src *Candidate) *time.Duration {
+	if m.Class() == GracefulDisruptionClass {
+		return nil
+	}
+	var bound *time.Duration
+	if src.NodeClaim.Spec.TerminationGracePeriod != nil {
+		bound = lo.ToPtr(src.NodeClaim.Spec.TerminationGracePeriod.Duration)
+	}
+	if b := src.TerminationGracePeriod; b != nil && (bound == nil || *b < *bound) {
+		bound = b
+	}
+	return bound
+}
+
+// stampDeadlines stamps each bounded source's drain deadline, now plus its bound, on its NodeClaim's
+// termination-timestamp annotation, unless the annotation is already earlier, and keeps it for the drain. The
+// lifecycle controller keeps the annotation when the NodeClaim is deleted, so the deletion, or a forced deletion that
+// takes over, has the same deadline. A move that stops removes it (clearDrain).
+func (q *Queue) stampDeadlines(ctx context.Context, m *Move) error {
+	for _, src := range m.activeSources() {
+		bound := drainBound(m, src)
+		if bound == nil {
+			continue
+		}
+		var deadline *time.Time
+		if err := retry.OnError(retry.DefaultBackoff, errors.IsConflict, func() error {
+			nc := &v1.NodeClaim{}
+			if err := q.kubeClient.Get(ctx, client.ObjectKeyFromObject(src.NodeClaim), nc); err != nil {
+				return client.IgnoreNotFound(err)
+			}
+			if err := nodeclaimutils.TightenTerminationTimestampAnnotation(ctx, q.kubeClient, nc, q.clock.Now().Add(*bound)); err != nil {
+				return err
+			}
+			t, err := time.Parse(time.RFC3339, nc.Annotations[v1.NodeClaimTerminationTimestampAnnotationKey])
+			if err != nil {
+				return err
+			}
+			deadline = &t
+			return nil
+		}); err != nil {
+			return err
+		}
+		if m.progress.deadlines == nil {
+			m.progress.deadlines = map[string]*time.Time{}
+		}
+		m.progress.deadlines[src.ProviderID()] = deadline
+		q.recorder.Publish(terminatorevents.NodeTerminationGracePeriodExpiring(src.Node, deadline.Format(time.RFC3339)))
+	}
 	return nil
 }
 
@@ -402,7 +464,7 @@ func (q *Queue) reopen(ctx context.Context, m *Move, sources ...*Candidate) erro
 	return multierr.Combine(errs...)
 }
 
-// evictable fails when a graceful move couldn't empty its sources now: a pod on one has do-not-disrupt, or a
+// evictable fails when a move whose drain has no deadline couldn't empty its sources now: a pod on one has do-not-disrupt, or a
 // PodDisruptionBudget allows none of its evictions (StateNode.ValidatePodsDisruptable). The drain would wait for it
 // with no deadline.
 func (ch Checks) evictable(ctx context.Context, m *Move) error {
@@ -411,6 +473,10 @@ func (ch Checks) evictable(ctx context.Context, m *Move) error {
 		return err
 	}
 	for _, src := range m.activeSources() {
+		// A drain with a deadline deletes what it can't evict by then.
+		if drainBound(m, src) != nil {
+			continue
+		}
 		sn := ch.cluster.Node(src.ProviderID())
 		if sn == nil {
 			continue
@@ -424,8 +490,8 @@ func (ch Checks) evictable(ctx context.Context, m *Move) error {
 
 // Empty: the move's sources hold nothing the drain would wait for (Terminator.WaitingPods, with DaemonSet pods left
 // out): every pod is terminal, a mirror pod, a DaemonSet pod, tolerates the disruption taint, or is stuck terminating
-// past its grace period. Before step 2, a move that evicts nothing needs every source empty already, and a graceful
-// move needs every pod on its sources evictable now (evictable). Before step 3, the
+// past its grace period. Before step 2, a move that evicts nothing needs every source empty already, and a move whose
+// drain has no deadline needs every pod on its sources evictable now (evictable). Before step 3, the
 // source the queue is about to remove must be empty; a move that evicts nothing then gives that source back, and one
 // that evicts goes on draining it. A move that evicts nothing doesn't count pods that are already terminating before
 // step 2, and waits for them to leave before step 3.
@@ -437,7 +503,7 @@ func (ch Checks) Empty() Check {
 			sources = []*Candidate{removing(ctx)}
 		case step == StepUnbind && len(m.Of(UnbindPod)) == 0:
 			sources = m.activeSources()
-		case step == StepUnbind && m.Class() == GracefulDisruptionClass:
+		case step == StepUnbind && m.Class() != RepairDisruptionClass:
 			return ch.evictable(ctx, m)
 		}
 		for _, src := range sources {

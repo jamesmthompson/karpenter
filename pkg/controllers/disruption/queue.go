@@ -191,7 +191,8 @@ func (q *Queue) reconcileMove(ctx context.Context, m *Move) (reconcile.Result, e
 	ctx = injection.WithControllerName(ctx, q.Name())
 	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues(m.LogValues()...))
 
-	if err := q.waitOrTerminate(ctx, m); err != nil {
+	err := q.waitOrTerminate(ctx, m)
+	if err != nil {
 		// If recoverable, re-queue and try again.
 		if !IsUnrecoverableError(err) {
 			return reconcile.Result{RequeueAfter: queueBaseDelay}, nil
@@ -226,7 +227,8 @@ func (q *Queue) reconcileMove(ctx context.Context, m *Move) (reconcile.Result, e
 	}
 	// Record the outcome against per-NodePool drift back-off. A successful drift replacement
 	// resets the pool; an unrecoverable failure (ICE, timeout) arms/escalates its back-off.
-	if m.Reason() == v1.DisruptionReasonDrifted {
+	// A drain given up isn't a launch failure, so it doesn't arm the back-off.
+	if _, abandoned := abandonedDrain(err); m.Reason() == v1.DisruptionReasonDrifted && !abandoned {
 		q.observeDriftOutcome(ctx, m, m.succeeded)
 	}
 	q.completeMove(m)

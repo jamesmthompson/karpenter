@@ -256,9 +256,11 @@ func (ch Checks) destinationsBeforeUnbind(ctx context.Context, s *Reader, m *Mov
 	if err != nil {
 		return err
 	}
-	_, sim := m.simulation()
+	// The replacements are nodes now and within their consolidateAfter, so the simulation doesn't leave them out as
+	// consolidation's does; a terminate-first move's reservation is credited back as at step 1.
+	sim, opts := m.simulationOptions(), m.reservationOptions()
 	if record, why := m.placementRecord().onNodes(m, s); why == "" {
-		results, err := s.Simulate(ctx, pdbs, nil, SimulationOptions{Static: sim.Static, SourceNodes: sourceNodes,
+		results, err := s.Simulate(ctx, pdbs, opts, SimulationOptions{Static: sim.Static, SourceNodes: sourceNodes,
 			Replay: &replayInput{record: record, destinationsOnly: true}})
 		if err == nil {
 			why = replayFailure(results, record)
@@ -273,7 +275,7 @@ func (ch Checks) destinationsBeforeUnbind(ctx context.Context, s *Reader, m *Mov
 		countf("destinations/fallback/%s", reasonKind(why))
 	}
 	count("destinations/simulations")
-	results, err := s.Simulate(ctx, pdbs, nil, SimulationOptions{Static: sim.Static})
+	results, err := s.Simulate(ctx, pdbs, opts, SimulationOptions{Static: sim.Static})
 	if err != nil {
 		return failed(err)
 	}
@@ -324,6 +326,13 @@ func (m *Move) simulation() ([]pscheduling.Options, SimulationOptions) {
 	if m.Kind() == ConsolidationMove {
 		opts = append(opts, pscheduling.IsConsolidationSimulation)
 	}
+	return append(opts, m.reservationOptions()...), m.simulationOptions()
+}
+
+// reservationOptions are the scheduler options of a terminate-first move whose source holds a full reservation: the
+// source's slot credited back, in strict mode.
+func (m *Move) reservationOptions() []pscheduling.Options {
+	var opts []pscheduling.Options
 	if m.TerminateFirstReason == TerminateFirstNoReservedCapacity {
 		for _, c := range m.Sources() {
 			if id := c.Labels()[cloudprovider.ReservationIDLabel]; id != "" && c.capacityType == v1.CapacityTypeReserved {
@@ -331,7 +340,12 @@ func (m *Move) simulation() ([]pscheduling.Options, SimulationOptions) {
 			}
 		}
 	}
-	return opts, SimulationOptions{
+	return opts
+}
+
+// simulationOptions are the move's SimulationOptions (Move.simulation).
+func (m *Move) simulationOptions() SimulationOptions {
+	return SimulationOptions{
 		IncludeBlockedCandidatePods: m.Class() == RepairDisruptionClass,
 		Static: lo.FilterMap(m.newNodes(), func(nc *pscheduling.NodeClaim, _ int) (*pscheduling.NodeClaimTemplate, bool) {
 			return &nc.NodeClaimTemplate, nc.IsStaticNodeClaim

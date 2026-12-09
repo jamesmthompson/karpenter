@@ -139,7 +139,7 @@ var _ = Describe("Moves that relocate pods check their destinations", func() {
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
 		})
 	})
-	Context("Before step 3", func() {
+	Context("Before step 2", func() {
 		var nc *v1.NodeClaim
 		var dest *corev1.Node
 		var move *disruption.Move
@@ -176,7 +176,7 @@ var _ = Describe("Moves that relocate pods check their destinations", func() {
 			Expect(move.Launches()).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, move)
 		})
-		It("deletes the source when its pods still fit the destination and the replacement", func() {
+		It("drains and deletes the source when its pods still fit the destination and the replacement", func() {
 			ExpectQueueReconciled(move.Sources()[0].NodeClaim)
 			Expect(queue.GetMoves()).To(BeEmpty())
 			ExpectNotFound(ctx, env.Client, nc)

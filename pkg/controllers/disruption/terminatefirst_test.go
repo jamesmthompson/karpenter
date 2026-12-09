@@ -19,6 +19,7 @@ package disruption_test
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -602,9 +603,10 @@ var _ = Describe("TerminateFirstDrift", func() {
 			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 
 			// The RFC allows a distinct reason or message, so check them together.
+			// The drain publishes its own events on the node too; this is the one saying the node is disrupted.
 			nodeEvents := lo.FilterMap(recorder.Events(), func(e events.Event, _ int) (string, bool) {
 				_, onNode := e.InvolvedObject.(*corev1.Node)
-				return e.Reason + ": " + e.Message, onNode
+				return e.Reason + ": " + e.Message, onNode && strings.HasPrefix(e.Message, "Disrupting")
 			})
 			Expect(nodeEvents).To(HaveLen(1))
 			// A replace-first drift gets this event.
