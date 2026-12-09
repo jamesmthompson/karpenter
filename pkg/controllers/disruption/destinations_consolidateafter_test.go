@@ -84,7 +84,7 @@ var _ = Describe("Destinations and consolidateAfter", func() {
 		Expect(move.Sources()).To(HaveLen(1))
 		Expect(move.Sources()[0].Name()).To(Equal(nodes[0].Name))
 		Expect(move.Launches()).To(BeEmpty())
-		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 
 		// During the wait a small pod is created, pending; the pod-events controller records the event on the
 		// destination when it binds there.
@@ -105,20 +105,20 @@ var _ = Describe("Destinations and consolidateAfter", func() {
 
 		// 15.5 vCPU are free on the destination, but it is under consolidateAfter.
 		env.Clock.Step(15 * time.Second)
-		err := move.Check(ctx, nil, disruption.StepTaint)
+		err := move.Check(ctx, nil, disruption.StepLaunch)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("the pods need 1 new nodes, the move launches 0"))
 
 		// Once consolidateAfter has passed since the pod event, the same destination takes the pod.
 		env.Clock.Step(16 * time.Second)
-		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 	})
 	It("refuses it while the small pod is still pending", func() {
 		// The kind runs' case: another pod event on the destination, and the small pod not bound yet. Pending pods are
 		// exempt from consolidateAfter, so the simulation places the small pod there and refuses the move's pod.
 		podEvent()
 		env.Clock.Step(15 * time.Second)
-		err := move.Check(ctx, nil, disruption.StepTaint)
+		err := move.Check(ctx, nil, disruption.StepLaunch)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("the pods need 1 new nodes, the move launches 0"))
 	})

@@ -284,7 +284,7 @@ func canPassThreshold(c *Candidate, totals map[string]NodePoolTotals) bool {
 // Balanced: the move's savings, computed from current prices, still pass BalancedVerdict against the NodePools'
 // current totals, with its sources' current disruption cost (a source that lost pods disrupts less).
 func (ch Checks) Balanced() Check {
-	c := ch.check(CheckBalanced, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
+	c := ch.check(CheckBalanced, beforeStep1, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
 		approved, score, err := balancedScore(ctx, s, m)
 		if err != nil {
 			return err

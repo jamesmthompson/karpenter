@@ -84,7 +84,9 @@ func isCheckFailure(err error) bool {
 	return errors.As(err, &f)
 }
 
-var beforeSteps1And2 = []Step{StepTaint, StepLaunch}
+// beforeStep1 is where the checks of a move's planning run again: once, before step 1 closes the sources, launches
+// the replacements and marks the sources deleting.
+var beforeStep1 = []Step{StepLaunch}
 
 // Checks builds the named checks generators put in their moves' predicates, and the readers they read with. It holds
 // the clients they read with.
@@ -196,7 +198,7 @@ func runsBefore(predicate []Check, step Step) bool {
 // class (no do-not-disrupt pods, PDBs allow eviction, not nominated, not already being disrupted) and filter still
 // accepts it.
 func (ch Checks) Sources(filter CandidateFilter) Check {
-	c := ch.check(CheckSources, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
+	c := ch.check(CheckSources, beforeStep1, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
 		current, err := s.Sources(ctx, m.Sources(), m.Class())
 		if err != nil {
 			return err
@@ -214,7 +216,7 @@ func (ch Checks) Sources(filter CandidateFilter) Check {
 // Limits: launchesWithinLimits, with the cluster as it is now. The queue reserves a static NodePool's room just before
 // it creates the move's static NodeClaims.
 func (ch Checks) Limits() Check {
-	return ch.check(CheckLimits, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
+	return ch.check(CheckLimits, beforeStep1, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
 		return launchesWithinLimits(ctx, s, m)
 	})
 }
@@ -287,7 +289,7 @@ func currentCheapestLaunchPrice(pools *nodePools, r *Replacement) float64 {
 
 // Rebootable, before step 1: each source can still be handed to the reboot controller (rebootableNow).
 func (ch Checks) Rebootable() Check {
-	return ch.check(CheckRebootable, []Step{StepTaint}, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
+	return ch.check(CheckRebootable, []Step{StepLaunch}, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
 		for _, src := range m.Sources() {
 			if err := rebootableNow(ctx, s, src); err != nil {
 				return err

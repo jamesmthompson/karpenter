@@ -693,10 +693,10 @@ var _ = Describe("Repair", func() {
 		commands, err := repair.Generate(ctx, map[string]int{nodePool.Name: 1}, candidates...)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(commands).To(HaveLen(1))
-		Expect(commands[0].Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		Expect(commands[0].Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 		// A second unhealthy node of three trips the cutoff the move was generated under.
 		markUnhealthy(nodes[1], "BadNode")
-		err = commands[0].Check(ctx, nil, disruption.StepTaint)
+		err = commands[0].Check(ctx, nil, disruption.StepLaunch)
 		Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckBreaker), "%v", err)
 	})
 
@@ -1171,9 +1171,9 @@ var _ = Describe("Repair", func() {
 		queue.Lock()
 		queue.ProviderIDToMove[candidates[0].ProviderID()] = commands[0]
 		queue.Unlock()
-		// The queue no longer refuses the move itself: its sources check, before step 2, finds the node already being
-		// disrupted, stops the move and removes its taint, before anything is reserved.
-		err = startCommand(queue, commands[0])
+		// The move's checks run once, before step 1: its sources check finds the node already being disrupted and stops
+		// the move before anything is tainted or reserved.
+		err = commands[0].Check(ctx, nil, disruption.StepLaunch)
 		Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckSources), "%v", err)
 		Expect(err).To(MatchError(ContainSubstring("candidate is already being disrupted")))
 		Expect(ExpectExists(ctx, env.Client, nodes[0]).Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
@@ -1209,12 +1209,12 @@ var _ = Describe("Repair", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(commands).To(HaveLen(1))
 		// The unhealthy (NotReady) node doesn't count against the Unhealthy budget, so the move passes.
-		Expect(commands[0].Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		Expect(commands[0].Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 
 		// The Unhealthy budget drops to zero after the move was planned.
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "0", Reasons: []v1.DisruptionReason{v1.DisruptionReasonUnhealthy}}}
 		ExpectApplied(ctx, env.Client, nodePool)
-		err = commands[0].Check(ctx, nil, disruption.StepTaint)
+		err = commands[0].Check(ctx, nil, disruption.StepLaunch)
 		Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckBudget), "%v", err)
 	})
 

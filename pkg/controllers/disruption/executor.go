@@ -50,7 +50,7 @@ import (
 // marked deleting, nodes nominated), so later moves' predicates see it and the executor stops counting it.
 //
 // A move's footprint lists only the destinations known when it was planned, but its destinations check may place its
-// pods on any node. So before steps 1 and 2 the nodes a passing check placed pods on are claimed into the move's footprint,
+// pods on any node. So before step 1 the nodes a passing check placed pods on are claimed into the move's footprint,
 // optimistically, under the executor's lock (claim).
 type Executor struct {
 	checks Checks
@@ -135,7 +135,7 @@ func NewExecutor(checks Checks) *Executor {
 
 // Outcome reports what happened to each move of a plan.
 type Outcome struct {
-	// Started moves passed their predicates and completed steps 1 and 2. Step 3 runs asynchronously in the queue.
+	// Started moves passed their predicates and completed step 1. Steps 2 and 3 run asynchronously in the queue.
 	Started []*Move
 	// Stopped moves failed a predicate. Their earlier writes, if any, were cleaned up.
 	Stopped map[*Move]error
@@ -350,7 +350,7 @@ func (e *Executor) waitDelay(ctx context.Context, m *Move) error {
 	return nil
 }
 
-// run executes one move's steps 1 and 2 (and hands step 3 to the queue).
+// run executes one move's step 1 (and hands steps 2 and 3 to the queue).
 func (e *Executor) run(ctx context.Context, m *Move) error {
 	// A move that is not rechecked acts on its simulation at once, as today's provisioning does: it waits for nothing.
 	if !rechecked(m) {
@@ -385,13 +385,13 @@ func (e *Executor) reportStopped(m *Move, err error) {
 // nodes it placed the move's pods on through claim, so two moves can't both count the same free capacity on a node
 // neither footprint lists.
 func (e *Executor) check(ctx context.Context, m *Move) error {
-	if !runsBefore(m.Predicate, StepTaint) {
+	if !runsBefore(m.Predicate, StepLaunch) {
 		return nil
 	}
-	return m.Check(ctx, e.reader(), StepTaint)
+	return m.Check(ctx, e.reader(), StepLaunch)
 }
 
-// claim is the optimistic claim a destinations check makes before steps 1 and 2: under the executor's lock, it refuses
+// claim is the optimistic claim a destinations check makes before step 1: under the executor's lock, it refuses
 // nodes another executing move uses (the move stops) and nodes claimed after the check's simulation began, when the
 // claim count was at (the check runs again), and otherwise claims the nodes into the move's footprint. Destinations
 // checks run in parallel; only this is serialized.
@@ -425,9 +425,9 @@ func (e *Executor) claimCount() uint64 {
 	return e.claims
 }
 
-// rechecked reports whether a move has a check before step 1 or 2.
+// rechecked reports whether a move has a check before step 1.
 func rechecked(m *Move) bool {
-	return runsBefore(m.Predicate, StepTaint) || runsBefore(m.Predicate, StepLaunch)
+	return runsBefore(m.Predicate, StepLaunch)
 }
 
 // stopAwaiting records that m no longer awaits admission: it was admitted, deferred or gave up.

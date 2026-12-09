@@ -184,7 +184,7 @@ func isDriftBackedOff(ctx context.Context, backoff *nodepoolbackoff.State, recor
 // Backoff: none of the move's NodePools is backed off from drift after repeated failed replacements. The back-off
 // state isn't cluster state; the check reads it every time.
 func (ch Checks) Backoff() Check {
-	return ch.check(CheckBackoff, beforeSteps1And2, func(ctx context.Context, _ *Reader, m *Move, _ Step) error {
+	return ch.check(CheckBackoff, beforeStep1, func(ctx context.Context, _ *Reader, m *Move, _ Step) error {
 		for _, p := range poolShares(m.Sources()) {
 			if _, _, backedOff := driftBackedOff(ctx, ch.backoff(), p.nodePool); backedOff {
 				return fail("NodePool %s is backed off from drift", p.nodePool.Name)

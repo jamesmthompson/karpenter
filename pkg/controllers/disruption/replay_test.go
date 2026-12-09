@@ -122,7 +122,7 @@ var _ = Describe("Replaying the destinations check's record", func() {
 		}
 
 		move = regenerate(nodePool)
-		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 		resetCounters()
 	})
 
@@ -184,7 +184,7 @@ var _ = Describe("Replaying the destinations check's record", func() {
 			pend(test.PodOptions{ResourceRequirements: cpu("1")})
 		}
 		move = regenerate(nodePool)
-		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 		resetCounters()
 		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 		expectKept()
@@ -228,7 +228,7 @@ var _ = Describe("Replaying the destinations check's record", func() {
 		ExpectApplied(ctx, env.Client, p)
 		ExpectPodsStateUpdated(p)
 		move = regenerate(nodePool)
-		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 		resetCounters()
 		ExpectManualBinding(ctx, env.Client, p, nodes[0])
 		ExpectPodsStateUpdated(p)
@@ -269,7 +269,7 @@ var _ = Describe("Replaying the destinations check's record", func() {
 			bind(nodes[0], test.PodOptions{ResourceRequirements: cpu("500m"), Tolerations: []corev1.Toleration{{Key: prefer.Key, Operator: corev1.TolerationOpExists}}})
 		}
 		move = regenerate(nodePool)
-		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 		resetCounters()
 		for range 2 {
 			pend(test.PodOptions{ResourceRequirements: cpu("1")})
@@ -300,7 +300,7 @@ var _ = Describe("Replaying the destinations check's record", func() {
 					HostPorts: []int32{int32(8080 + i)}})
 			}
 			move = regenerate(nodePool)
-			Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+			Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 			resetCounters()
 		})
 		It("keeps the record when nothing changed", func() {
@@ -356,7 +356,7 @@ var _ = Describe("Replaying the destinations check's record", func() {
 				bind(nodes[0], opts)
 			}
 			move = regenerate(nodePool)
-			Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+			Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 			resetCounters()
 		}
 		// matching binds a pod with labels to node i, which no move disrupts.
@@ -594,7 +594,7 @@ var _ = Describe("Replaying the record of a move that launches a NodeClaim", fun
 		Expect(moves).To(HaveLen(1))
 		move = moves[0]
 		Expect(move.Launches()).To(HaveLen(1))
-		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 		resetCounters()
 	})
 	It("keeps the record when nothing changed", func() {

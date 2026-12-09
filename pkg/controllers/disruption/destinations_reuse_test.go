@@ -78,7 +78,7 @@ var _ = Describe("Destinations before each step", func() {
 		Expect(move.Sources()).To(HaveLen(1))
 		dest = otherNode(nodes, move.Sources()[0].Name())
 		resetCounters()
-		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 		expectCounter("check-runs/destinations", 1)
 	})
 
@@ -224,7 +224,7 @@ var _ = Describe("Checks against changes to the move's nodes", func() {
 		move = moves[0]
 		Expect(move.Sources()[0].Name()).To(Equal(nodes[0].Name))
 		resetCounters()
-		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 		expectCounter("check-runs/destinations", 1)
 	}
 
@@ -249,7 +249,7 @@ var _ = Describe("Checks against changes to the move's nodes", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(moves).To(HaveLen(1))
 		move := moves[0]
-		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 		prices := lo.Map(mostExpensiveInstance.Offerings, func(o *cloudprovider.Offering, _ int) float64 { return o.Price })
 		DeferCleanup(func() {
 			for i, o := range mostExpensiveInstance.Offerings {

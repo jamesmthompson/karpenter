@@ -95,7 +95,7 @@ var _ = Describe("Emptiness", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(moves).To(HaveLen(1))
 			resetCounters()
-			Expect(moves[0].Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+			Expect(moves[0].Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 			expectCounter("check-runs/sources", 1)
 
 			// The move's own step 1: the disruption taint. The node is still a candidate of the move's class.

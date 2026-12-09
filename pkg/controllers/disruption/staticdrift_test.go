@@ -143,7 +143,7 @@ var _ = Describe("StaticDrift", func() {
 			moves := generate()
 			nodePool.Spec.Replicas = new(int64(1))
 			ExpectApplied(ctx, env.Client, nodePool)
-			err := moves[0].Check(ctx, nil, disruption.StepTaint)
+			err := moves[0].Check(ctx, nil, disruption.StepLaunch)
 			Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckStatic), "%v", err)
 		})
 		// The first move's source is marked deleting as its replacement is created, so the second isn't stopped.
@@ -153,7 +153,7 @@ var _ = Describe("StaticDrift", func() {
 			replacement := &v1.NodeClaim{}
 			Expect(env.Client.Get(ctx, types.NamespacedName{Name: moves[0].Launches()[0].Name}, replacement)).To(Succeed())
 			ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(replacement))
-			Expect(moves[1].Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+			Expect(moves[1].Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 		})
 	})
 

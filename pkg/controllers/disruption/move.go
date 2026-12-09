@@ -46,8 +46,12 @@ type ActionKind string
 const (
 	// AddNode: Karpenter creates a NodeClaim, and the NodeClaim lifecycle controller launches an instance for it.
 	AddNode ActionKind = "add-node"
-	// RemoveNode: Karpenter taints the node, marks it deleting after the move's add-node actions, and deletes its
-	// NodeClaim once the move's new nodes are initialized. The termination controller drains it.
+	// CloseNode: Karpenter taints the node with the disruption taint, so that kube-scheduler binds no new pods to it,
+	// before the move's add-node actions.
+	CloseNode ActionKind = "close-node"
+	// RemoveNode: Karpenter deletes the node's NodeClaim once the node is empty, for a move that drains its sources
+	// itself (drainsFirst), or once the move's new nodes are initialized, for one that leaves the drain to the
+	// termination controller. The termination controller then terminates the node.
 	RemoveNode ActionKind = "remove-node"
 	// BindPod: kube-scheduler binds a pod to a node. Karpenter only proposes the destination.
 	BindPod ActionKind = "bind-pod"
@@ -236,6 +240,9 @@ func NewProvisioningMove(gen Generator, own []Check, launches []*Replacement, re
 func newMove(gen Generator, sources []*Candidate, launches []*Replacement, results pscheduling.Results) *Move {
 	m := &Move{ID: uuid.New(), Generator: gen}
 	evicted := sets.New[types.UID]()
+	for _, c := range sources {
+		m.Actions = append(m.Actions, Action{Kind: CloseNode, Source: c})
+	}
 	for _, c := range sources {
 		m.Actions = append(m.Actions, Action{Kind: RemoveNode, Source: c})
 	}
@@ -469,7 +476,7 @@ func (m *Move) keepSources(keep []*Candidate) {
 		}
 	}
 	m.Actions = lo.Reject(m.Actions, func(a Action, _ int) bool {
-		return (a.Kind == RemoveNode && !kept.Has(NodeKey(a.Source.StateNode))) || ((a.Kind == UnbindPod || a.Kind == BindPod) && dropped.Has(a.Pod.UID))
+		return ((a.Kind == RemoveNode || a.Kind == CloseNode) && !kept.Has(NodeKey(a.Source.StateNode))) || ((a.Kind == UnbindPod || a.Kind == BindPod) && dropped.Has(a.Pod.UID))
 	})
 	m.mu.Lock()
 	m.savingsKnown = false
@@ -486,7 +493,7 @@ func (m *Move) Footprint() Footprint {
 	checksLimits := lo.ContainsBy(m.Predicate, func(c Check) bool { return c.Name == CheckLimits })
 	for _, a := range m.Actions {
 		switch a.Kind {
-		case RemoveNode, RebootNode:
+		case RemoveNode, RebootNode, CloseNode:
 			f.Sources.Insert(NodeKey(a.Source.StateNode))
 		case AddNode:
 			if checksLimits {
@@ -714,9 +721,8 @@ func (f Footprint) Overlaps(o Footprint) bool { return f.SharesNodesOrPods(o) ||
 type Step string
 
 const (
-	// StepTaint is before step 1: Karpenter taints the source nodes.
-	StepTaint Step = "taint"
-	// StepLaunch is before step 2: Karpenter creates the new NodeClaims and marks the sources as deleting.
+	// StepLaunch is before step 1: Karpenter closes the sources (the disruption taint), creates the new NodeClaims and
+	// marks the sources as deleting.
 	StepLaunch Step = "launch"
 	// StepDelete is before step 3: the new nodes are initialized and Karpenter deletes the sources' NodeClaims.
 	StepDelete Step = "delete"

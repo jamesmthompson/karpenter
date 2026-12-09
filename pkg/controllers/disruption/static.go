@@ -85,7 +85,7 @@ func readStaticPool(ctx context.Context, cp cloudprovider.CloudProvider, cluster
 
 // staticScalingDown reports whether a static NodePool has more nodes than its replicas: a replacement would be surplus
 // the scale-down deletes, so its nodes aren't replaced until the scale-down completes. A move's replacement doesn't
-// count as surplus once it starts: step 2 marks its source deleting as it creates the replacement, and deleting nodes
+// count as surplus once it starts: step 1 marks its source deleting as it creates the replacement, and deleting nodes
 // don't count.
 func staticScalingDown(cluster *state.Cluster, np *v1.NodePool) bool {
 	active, _, pendingDisruption := cluster.NodePoolState.GetNodeCount(np.Name)
@@ -96,7 +96,7 @@ func staticScalingDown(cluster *state.Cluster, np *v1.NodePool) bool {
 // terminate-first move, static provisioning can still refill it (staticRefillable): the rules the static replacement
 // rule applied at generation, with the NodePool as it is now.
 func (ch Checks) Static() Check {
-	return ch.check(CheckStatic, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
+	return ch.check(CheckStatic, beforeStep1, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
 		for name, p := range poolShares(m.Sources()) {
 			if p.nodePool.Spec.Replicas != nil {
 				np, err := s.NodePool(ctx, name)

@@ -302,7 +302,7 @@ func (q *Queue) commitReboot(ctx context.Context, candidate *Candidate) error {
 // breaker: none of the move's NodePools has more than repairUnhealthyThreshold of its nodes unhealthy now
 // (unhealthyPools), the cutoff repair applied at generation.
 func (r *Repair) breaker() Check {
-	return r.check(CheckBreaker, beforeSteps1And2, func(ctx context.Context, _ *Reader, m *Move, _ Step) error {
+	return r.check(CheckBreaker, beforeStep1, func(ctx context.Context, _ *Reader, m *Move, _ Step) error {
 		tripped, err := unhealthyPools(ctx, r.kubeClient, r.policyMatcher.Matches)
 		if err != nil {
 			return err

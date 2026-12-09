@@ -2643,7 +2643,7 @@ var _ = Describe("Consolidation", func() {
 				Expect(cmd.Launches()).To(BeEmpty())
 				Expect(cmd.Sources()).To(HaveLen(1))
 				Expect(cmd.Decision()).To(Equal(disruption.DeleteDecision))
-				err := cmd.Check(ctx, nil, disruption.StepTaint)
+				err := cmd.Check(ctx, nil, disruption.StepLaunch)
 				if cmd.Sources()[0].Node.Name == nodes[0].Name {
 					Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckSources), "%v", err)
 				} else {

@@ -208,16 +208,16 @@ func (ch Checks) destinationsBeforeDelete(ctx context.Context, s *Reader, m *Mov
 	return s.claim(m, used, s.claimCount())
 }
 
-// destinationSteps are the steps the destinations check runs before: steps 1 and 2, and before the drain for a move
+// destinationSteps are the steps the destinations check runs before: step 1, and before the drain for a move
 // that drains its sources itself, or before the deletion for another move that launches replacements.
 func destinationSteps(m *Move) []Step {
 	switch {
 	case drainsFirst(m):
-		return []Step{StepTaint, StepLaunch, StepUnbind}
+		return []Step{StepLaunch, StepUnbind}
 	case len(m.Launches()) > 0:
-		return []Step{StepTaint, StepLaunch, StepDelete}
+		return []Step{StepLaunch, StepDelete}
 	default:
-		return beforeSteps1And2
+		return beforeStep1
 	}
 }
 

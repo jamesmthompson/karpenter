@@ -44,7 +44,7 @@ import (
 
 // checkFunc is a predicate of one check, before every step, that runs a function.
 func checkFunc(f func(context.Context, disruption.Step) error) []disruption.Check {
-	return []disruption.Check{{Name: "test", Steps: []disruption.Step{disruption.StepTaint, disruption.StepLaunch, disruption.StepDelete},
+	return []disruption.Check{{Name: "test", Steps: []disruption.Step{disruption.StepLaunch, disruption.StepLaunch, disruption.StepDelete},
 		Run: func(ctx context.Context, _ *disruption.Reader, _ *disruption.Move, step disruption.Step) error {
 			return f(ctx, step)
 		}}}
@@ -193,7 +193,7 @@ var _ = Describe("Predicate", func() {
 
 		over := planner.LaunchOnlyMove(pl, limited.Name)
 		Expect(over.Footprint().Limits.Has(limited.Name)).To(BeTrue())
-		err := over.Check(ctx, nil, disruption.StepTaint)
+		err := over.Check(ctx, nil, disruption.StepLaunch)
 		Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckLimits), "%v", err)
 		Expect(planner.LaunchOnlyMove(pl, roomy.Name).Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 	})
@@ -298,7 +298,7 @@ var _ = Describe("Parallel emptiness", func() {
 		// A drift-ranked move on the higher-ranked move's node holds it back for a while, then its predicate stops it.
 		slow := fakeMove("slow", []string{disruption.NodeKey(higher.Sources()[0].StateNode)}, func(context.Context, disruption.Step) error {
 			time.Sleep(500 * time.Millisecond)
-			return &disruption.PredicateError{Check: "test", Step: disruption.StepTaint, Err: errors.New("stopped")}
+			return &disruption.PredicateError{Check: "test", Step: disruption.StepLaunch, Err: errors.New("stopped")}
 		})
 		slow.Generator = driftGenerator{}
 		out := pl.Execute(ctx, []*disruption.Move{lower, higher, slow})
@@ -318,7 +318,7 @@ var _ = Describe("Parallel emptiness", func() {
 		slow := fakeMove("slow", []string{disruption.NodeKey(cost.Sources()[0].StateNode)}, func(context.Context, disruption.Step) error {
 			close(holding)
 			time.Sleep(500 * time.Millisecond)
-			return &disruption.PredicateError{Check: "test", Step: disruption.StepTaint, Err: errors.New("stopped")}
+			return &disruption.PredicateError{Check: "test", Step: disruption.StepLaunch, Err: errors.New("stopped")}
 		})
 		slow.Generator = driftGenerator{}
 		var earlier disruption.Outcome
@@ -431,7 +431,7 @@ var _ = Describe("Budget admission", func() {
 		mMarked := func() bool { return ExpectStateNodeExists(cluster, m.Sources()[0].StateNode.Node).MarkedForDeletion() }
 		// a, executing, waits before step 1 until m has read the node counts; then it marks its node and releases.
 		aParked, bParked := make(chan struct{}), make(chan struct{})
-		a.Predicate = append(a.Predicate, gate(disruption.StepTaint, aParked, func() bool {
+		a.Predicate = append(a.Predicate, gate(disruption.StepLaunch, aParked, func() bool {
 			select {
 			case <-clk.paused:
 				return true

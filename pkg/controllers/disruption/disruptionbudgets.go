@@ -107,7 +107,7 @@ func budgetNeed(sources []*Candidate) map[string]int {
 // if every change to cluster state recounts the nodes it touched; the spec "matches a recount after every kind of
 // cluster state change" in state/budgets_test.go checks that, and shadow mode recounts at every read.
 func (ch Checks) Budget() Check {
-	c := ch.check(CheckBudget, beforeSteps1And2, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
+	c := ch.check(CheckBudget, beforeStep1, func(ctx context.Context, s *Reader, m *Move, _ Step) error {
 		budgets, err := s.Budgets(ctx, m.BudgetReason())
 		if err != nil {
 			return err

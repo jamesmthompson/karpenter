@@ -503,17 +503,16 @@ func (q *Queue) unmarkDisrupted(ctx context.Context, m *Move, err error) error {
 		state.ClearNodeClaimsCondition(ctx, q.kubeClient, q.clock, v1.ConditionTypeDisruptionReason, stateNodes...)), "command-id", m.ID)
 }
 
-// Start executes the first two steps of a move by reading its actions, and hands step 3 to the queue:
+// Start executes step 1 of a move by reading its actions, and hands steps 2 and 3 to the queue:
 //
 //   - a move with no remove-node actions is a provisioning move: it records its scheduling decisions and creates its
 //     NodeClaims, nominating its pods;
 //   - a reboot-node action hands the node to the reboot controller;
-//   - otherwise, step 1 taints the sources; after the move's step-2 checks, step 2 reserves static node counts,
-//     creates the NodeClaims, marks the sources deleting and nominates the destinations; then the move is queued to
-//     wait for its new nodes and delete its sources (step 3).
+//   - otherwise, step 1 closes the sources (close-node), reserves static node counts, creates the NodeClaims
+//     (add-node), marks the sources deleting and nominates the destinations; then the move is queued to wait for its
+//     new nodes, drain its sources and delete them (steps 2 and 3).
 //
-// The executor exec has already checked the step-1 predicate. The step-2 checks read the cluster through exec's
-// reader, so a destinations check claims through exec; with a nil exec (specs) they read through their own Checks.
+// The executor exec has already checked the predicate before step 1; with a nil exec (specs) nothing has.
 //
 //nolint:gocyclo
 func (q *Queue) Start(ctx context.Context, m *Move, exec *Executor) error {
@@ -546,9 +545,10 @@ func (q *Queue) Start(ctx context.Context, m *Move, exec *Executor) error {
 		return nil
 	}
 
-	// Step 1 of a move: cordon the old nodes before we launch the replacements to prevent new pods from scheduling to
-	// the old nodes.
-	markedCandidates, markDisruptedErr := q.markDisrupted(ctx, sources, m.Reason())
+	// Step 1 of a move: its close-node actions taint the sources before it launches the replacements, so that
+	// kube-scheduler binds no new pods to them; then its add-node actions create the replacements, and the sources are
+	// marked deleting. The move's checks ran once, just before (the executor's check).
+	markedCandidates, markDisruptedErr := q.markDisrupted(ctx, lo.Map(m.Of(CloseNode), func(a Action, _ int) *Candidate { return a.Source }), m.Reason())
 	// If we get a failure marking some nodes as disrupted, if we are launching replacements, we shouldn't continue
 	// with disrupting the candidates. If it's just a delete operation, we can proceed
 	if markDisruptedErr != nil && (len(m.Launches()) > 0 || len(markedCandidates) == 0) {
@@ -560,11 +560,6 @@ func (q *Queue) Start(ctx context.Context, m *Move, exec *Executor) error {
 	exec.withLock(func() { m.keepSources(markedCandidates) })
 	m.progress.closedAt = q.clock.Now()
 
-	// Step 2 of a move: the sources are tainted. A failing predicate removes the taints and DisruptionReason
-	// conditions, as the queue does when a move fails.
-	if err := m.Check(ctx, exec.reader(), StepLaunch); err != nil {
-		return q.unmarkDisrupted(ctx, m, err)
-	}
 	if err := q.reserveStaticNodes(ctx, m); err != nil {
 		return q.unmarkDisrupted(ctx, m, err)
 	}

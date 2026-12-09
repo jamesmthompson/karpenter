@@ -95,7 +95,7 @@ var _ = Describe("Destinations after pods leave the destination nodes", func() {
 		ExpectManualBinding(ctx, env.Client, late, nodes[1])
 		ExpectPodsStateUpdated(late)
 
-		Expect(moves[0].Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		Expect(moves[0].Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 	})
 })
 
@@ -141,7 +141,7 @@ var _ = Describe("Destinations claim before step 2", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(moves).To(HaveLen(1))
 		move := moves[0]
-		Expect(move.Check(ctx, nil, disruption.StepTaint)).To(Succeed())
+		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
 		claimed := move.Footprint().Destinations
 		Expect(claimed.Len()).To(Equal(1))
 

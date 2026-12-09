@@ -163,7 +163,7 @@ func (l *LegacyRepair) Generate(ctx context.Context, budgets BudgetsLeft, candid
 // breaker: none of the move's NodePools has more than repairUnhealthyThreshold of its nodes unhealthy now, the cutoff
 // legacy repair applied at generation.
 func (l *LegacyRepair) breaker() Check {
-	return l.check(CheckBreaker, beforeSteps1And2, func(ctx context.Context, _ *Reader, m *Move, _ Step) error {
+	return l.check(CheckBreaker, beforeStep1, func(ctx context.Context, _ *Reader, m *Move, _ Step) error {
 		tripped, err := unhealthyPools(ctx, l.kubeClient, l.matches)
 		if err != nil {
 			return err
