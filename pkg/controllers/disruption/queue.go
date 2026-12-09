@@ -98,6 +98,12 @@ func (q *Queue) GetMaxRetryDuration() time.Duration {
 	return lo.Clamp(retryDuration, minRetryDuration, maxRetryDuration)
 }
 
+// hold is how long a node is held back: until a time, and through a pass.
+type hold struct {
+	until       time.Time
+	throughPass uint64
+}
+
 type Queue struct {
 	sync.RWMutex
 	ProviderIDToMove map[string]*Move // providerID -> move, maps a source node to the move disrupting it
@@ -117,8 +123,11 @@ type Queue struct {
 	terminator *terminator.Terminator
 	// cloudProvider tells whether a source's instance is gone, in which case it isn't drained.
 	cloudProvider cloudprovider.CloudProvider
-	// heldBack are the nodes, by provider ID, whose drain a move gave up, and until when they are not candidates.
-	heldBack map[string]time.Time
+	// heldBack are the nodes, by provider ID, that are not candidates for a while: a move gave up their drain, or a
+	// check stopped their move.
+	heldBack map[string]hold
+	// pass counts the disruption passes.
+	pass uint64
 }
 
 // NewQueue creates a queue that will asynchronously orchestrate disruption commands
@@ -132,7 +141,7 @@ func NewQueue(kubeClient client.Client, recorder events.Recorder, cluster *state
 		source:           make(chan event.TypedGenericEvent[*v1.NodeClaim], 10000),
 		ProviderIDToMove: map[string]*Move{},
 		moveByName:       map[string]*Move{},
-		heldBack:         map[string]time.Time{},
+		heldBack:         map[string]hold{},
 		kubeClient:       kubeClient,
 		recorder:         recorder,
 		cluster:          cluster,
@@ -217,9 +226,11 @@ func (q *Queue) reconcileMove(ctx context.Context, m *Move) (reconcile.Result, e
 				DrainsAbandonedTotal.Inc(map[string]string{metrics.ReasonLabel: strings.ToLower(string(m.Reason())), metrics.NodePoolLabel: c.NodePool.Name})
 			}
 		}
-		// A check before step 2 (or the empty check) stopped it: report it as a stop before step 1 is reported.
+		// A check before step 2 (or the empty check) stopped it: report it as a stop before step 1 is reported, and
+		// its sources yield the next pass to the other candidates, as at a stop before step 1.
 		if u, ok := lo.ErrorsAs[*UnrecoverableError](err); ok && IsPredicateError(u.error) {
 			reportStopped(q.recorder, m, u.error)
+			q.yieldNextPass(m.activeSources())
 		}
 		multiErr := multierr.Combine(err, q.reopen(ctx, m, m.activeSources()...))
 		// Log the error
@@ -627,27 +638,58 @@ func (q *Queue) completeMove(m *Move) {
 	}
 }
 
-// holdBack keeps sources out of disruption for d.
+// holdBack keeps sources out of disruption for d, or longer if they are already held back for longer.
 func (q *Queue) holdBack(sources []*Candidate, d time.Duration) {
 	q.Lock()
 	defer q.Unlock()
 	for _, c := range sources {
-		q.heldBack[c.ProviderID()] = q.clock.Now().Add(d)
+		h := q.heldBack[c.ProviderID()]
+		if until := q.clock.Now().Add(d); until.After(h.until) {
+			h.until = until
+		}
+		q.heldBack[c.ProviderID()] = h
 	}
 }
 
-// HeldBack reports whether a move gave up draining the node recently, so that it is not a candidate.
+// yieldNextPass keeps the sources of a move a check stopped out of the next pass. Methods list their candidates in a
+// fixed order, so without it a source whose move a check stops on every pass (a static drift move's pod with nowhere
+// to go, say) would head its NodePool's list for good, and the budget would never reach the others. One pass is
+// enough for the others to take the budget, and a source whose move stopped because the cluster changed is planned
+// again in the pass after.
+func (q *Queue) yieldNextPass(sources []*Candidate) {
+	q.Lock()
+	defer q.Unlock()
+	for _, c := range sources {
+		h := q.heldBack[c.ProviderID()]
+		h.throughPass = q.pass + 1
+		q.heldBack[c.ProviderID()] = h
+	}
+}
+
+// startPass records that a disruption pass starts.
+func (q *Queue) startPass() {
+	q.Lock()
+	defer q.Unlock()
+	q.pass++
+}
+
+// HeldBack reports whether a move gave up draining the node recently, or a check stopped a move of the node in this
+// pass or the last, so that it is not a candidate.
 func (q *Queue) HeldBack(providerID string) bool {
 	q.RLock()
-	until, ok := q.heldBack[providerID]
+	h, ok := q.heldBack[providerID]
+	pass := q.pass
 	q.RUnlock()
-	if ok && !q.clock.Now().Before(until) {
-		q.Lock()
-		delete(q.heldBack, providerID)
-		q.Unlock()
+	if !ok {
 		return false
 	}
-	return ok
+	if q.clock.Now().Before(h.until) || pass <= h.throughPass {
+		return true
+	}
+	q.Lock()
+	delete(q.heldBack, providerID)
+	q.Unlock()
+	return false
 }
 
 func (q *Queue) IsEmpty() bool {

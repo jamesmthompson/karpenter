@@ -198,7 +198,9 @@ Both copies use one rule, in `Executor.Execute`. The executor walks a plan's mov
 order. A move that shares a node or pod with a move that started earlier in the pass is deferred to the next pass,
 which plans against the cluster that move leaves behind. A move that shares a node or pod only with moves their
 predicates stopped is still tried, so a stopped move's next-best alternative runs in its place (a stopped 2-node merge
-doesn't hold back the single-node delete that overlaps it). A move that failed with another error may have written
+doesn't hold back the single-node delete that overlaps it). The sources of a move a check stopped, before step 1 or in
+the queue, are not candidates in the next pass (`Queue.yieldNextPass`): methods list candidates in a fixed order, so a
+source whose move is stopped on every pass would otherwise take its NodePool's budget for good. A move that failed with another error may have written
 something, so it defers conflicting moves as a started move does. Since a pass is one plan, a drift move and an
 emptiness move on the same node are always decided by their bits, whatever order their methods generate in.
 

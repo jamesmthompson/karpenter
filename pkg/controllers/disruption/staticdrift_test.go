@@ -1012,5 +1012,55 @@ var _ = Describe("StaticDrift", func() {
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(0))
 		})
+		// A static drift move is built without simulating its pods, so only its destinations check finds that a pod on its
+		// source has nowhere to go. That source heads the NodePool's candidates on every pass; the others must still go.
+		Context("Stopped moves", func() {
+			It("replaces another drifted node when the first one's destinations check fails every pass", func() {
+				nodePool.Spec.Replicas = new(int64(3))
+				nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "1"}}
+				nodeClaims, nodes := test.NodeClaimsAndNodes(3, v1.NodeClaim{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+						v1.NodePoolLabelKey:            nodePool.Name,
+						corev1.LabelInstanceTypeStable: mostExpensiveInstance.Name,
+						v1.CapacityTypeLabelKey:        mostExpensiveOffering.Requirements.Get(v1.CapacityTypeLabelKey).Any(),
+						corev1.LabelTopologyZone:       mostExpensiveOffering.Requirements.Get(corev1.LabelTopologyZone).Any(),
+					}},
+					Status: v1.NodeClaimStatus{Allocatable: map[corev1.ResourceName]resource.Quantity{
+						corev1.ResourceCPU:  resource.MustParse("32"),
+						corev1.ResourcePods: resource.MustParse("100"),
+					}},
+				})
+				ExpectApplied(ctx, env.Client, nodePool)
+				for i := range nodes {
+					// The first node by provider ID has a label the template doesn't, and a pod that needs it.
+					id := "fake:///static-drift-" + strconv.Itoa(i)
+					nodeClaims[i].Status.ProviderID, nodes[i].Spec.ProviderID = id, id
+					nodeClaims[i].StatusConditions().SetTrue(v1.ConditionTypeDrifted)
+				}
+				nodeClaims[0].Labels["team"], nodes[0].Labels["team"] = "a", "a"
+				for i := range nodes {
+					ExpectApplied(ctx, env.Client, nodeClaims[i], nodes[i])
+				}
+				pod := test.Pod(test.PodOptions{
+					ObjectMeta:   metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "rs", UID: "rs-uid", Controller: lo.ToPtr(true), BlockOwnerDeletion: lo.ToPtr(true)}}},
+					NodeSelector: map[string]string{"team": "a"},
+				})
+				ExpectApplied(ctx, env.Client, pod)
+				ExpectManualBinding(ctx, env.Client, pod, nodes[0])
+				ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
+
+				var moved []string
+				for range 5 {
+					ExpectSingletonReconciled(ctx, disruptionController)
+					moved = lo.Map(queue.GetMoves(), func(m *disruption.Move, _ int) string { return m.Sources()[0].ProviderID() })
+					if len(moved) > 0 {
+						break
+					}
+					env.Clock.Step(10 * time.Second)
+				}
+				Expect(moved).To(HaveLen(1))
+				Expect(moved[0]).ToNot(Equal(nodeClaims[0].Status.ProviderID))
+			})
+		})
 	})
 })

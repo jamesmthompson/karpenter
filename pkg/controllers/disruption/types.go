@@ -167,7 +167,7 @@ func NewCandidate(ctx context.Context, kubeClient client.Client, recorder events
 		return nil, fmt.Errorf("candidate is already being disrupted")
 	}
 	if queue.HeldBack(node.ProviderID()) {
-		return nil, fmt.Errorf("a move gave up draining the node recently")
+		return nil, fmt.Errorf("a move gave up draining the node recently, or a check stopped its move in this pass or the last")
 	}
 	if disruptionClass == RepairDisruptionClass && node.NodeClaim != nil && node.Labels()[v1.NodePoolLabelKey] == "" {
 		recorder.Publish(disruptionevents.Blocked(node.Node, node.NodeClaim,

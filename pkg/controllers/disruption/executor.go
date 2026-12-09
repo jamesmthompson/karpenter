@@ -324,6 +324,8 @@ func (e *Executor) outcome(ctx context.Context, ordered []*Move, errs []error, d
 			log.FromContext(ctx).Info("planner move stopped, its predicate is false", "move", m.String(), "kind", m.Kind(),
 				"check", PredicateCheck(errs[i]), "reason", errs[i].Error())
 			e.reportStopped(m, errs[i])
+			// The move wrote nothing, but its sources yield the next pass to the other candidates.
+			e.queue().yieldNextPass(m.Sources())
 		default:
 			out.Failed[m] = errs[i]
 		}
