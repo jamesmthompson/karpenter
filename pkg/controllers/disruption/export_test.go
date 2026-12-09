@@ -97,3 +97,22 @@ func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *
 	r := NewChecks(clk, cluster, kubeClient, provisioner, provisioner.CloudProvider(), recorder, nil, nil).planningReader()
 	return r.Simulate(ctx, nil, schedulerOpts, simulationOpts, candidates...)
 }
+
+// MoveFor is the move in the queue that has the source with providerID, or nil.
+func (q *Queue) MoveFor(providerID string) *Move {
+	q.RLock()
+	defer q.RUnlock()
+	return q.ProviderIDToMove[providerID]
+}
+
+// WaitsOnDrain reports whether the queue drains the move's sources itself and its replacements are initialized: the
+// move is waiting for its drain, or for MinDrainTime after closing its sources, not for its replacements.
+func (m *Move) WaitsOnDrain() bool {
+	return drainsFirst(m) && lo.EveryBy(m.Launches(), func(r *Replacement) bool { return r.Initialized })
+}
+
+// DrainStarted reports whether the move's step 2 has started.
+func (m *Move) DrainStarted() bool { return !m.progress.drainStart.IsZero() }
+
+// ActiveSources are the sources the move still owns: it hasn't deleted them or given them back.
+func (m *Move) ActiveSources() []*Candidate { return m.activeSources() }

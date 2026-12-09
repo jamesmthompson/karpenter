@@ -136,7 +136,7 @@ var _ = Describe("A method that shares drift's budget under its own reason", fun
 		ExpectMetricCounterValue(disruption.DecisionsPerformedTotal, 1, map[string]string{
 			"decision": "replace", metrics.ReasonLabel: "deprecated", "consolidation_type": "",
 		})
-		ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+		ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 		Expect(recorder.DetectedEvent("Launching NodeClaim: Deprecated")).To(BeTrue())
 
 		// The replacement fails to launch: the queue's failure doesn't arm drift's back-off.
@@ -144,7 +144,7 @@ var _ = Describe("A method that shares drift's budget under its own reason", fun
 		Expect(env.Client.Get(ctx, types.NamespacedName{Name: cmds[0].Launches()[0].Name}, replacement)).To(Succeed())
 		ExpectDeleted(ctx, env.Client, replacement)
 		cluster.DeleteNodeClaim(replacement.Name)
-		ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+		ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 		Expect(queue.GetMoves()).To(BeEmpty())
 		Expect(nodePoolBackoff.IsBackedOff(nodePool)).To(BeFalse())
 		Expect(recorder.Calls(events.DisruptionBackoff)).To(Equal(0))
@@ -158,7 +158,7 @@ var _ = Describe("A method that shares drift's budget under its own reason", fun
 		Expect(cmds[0].Launches()).To(HaveLen(1))
 
 		ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-		ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+		ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 		Expect(queue.GetMoves()).To(BeEmpty())
 		level, _, backedOff := nodePoolBackoff.GetBackoff(nodePool)
 		Expect(backedOff).To(BeTrue())

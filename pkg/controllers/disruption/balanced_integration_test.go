@@ -104,7 +104,7 @@ var _ = Describe("Balanced Consolidation", func() {
 
 			// Replace should create a cheaper node
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+			ExpectQueueReconciled(nodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 
 			nodeClaims := ExpectNodeClaims(ctx, env.Client)
@@ -239,7 +239,7 @@ var _ = Describe("Balanced Consolidation", func() {
 			Expect(len(cmds[0].Sources())).To(BeNumerically(">=", 2))
 
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims...)
 
 			remaining := ExpectNodeClaims(ctx, env.Client)
@@ -865,7 +865,7 @@ var _ = Describe("Balanced Consolidation", func() {
 
 			for _, cmd := range cmds {
 				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmd)
-				ExpectObjectReconciled(ctx, env.Client, queue, cmd.Sources()[0].NodeClaim)
+				ExpectQueueReconciled(cmd.Sources()[0].NodeClaim)
 			}
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, balancedNodeClaim, defaultNodeClaim)
 

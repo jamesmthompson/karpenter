@@ -71,7 +71,7 @@ var _ = Describe("Legacy repair", func() {
 		ExpectSingletonReconciled(ctx, controller)
 		moves := queue.GetMoves()
 		for _, m := range moves {
-			ExpectObjectReconciled(ctx, env.Client, queue, m.Sources()[0].NodeClaim)
+			ExpectQueueReconciled(m.Sources()[0].NodeClaim)
 		}
 		return moves
 	}

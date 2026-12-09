@@ -238,7 +238,7 @@ var _ = Describe("Drift back-off", func() {
 			ExpectDeleted(ctx, env.Client, replacementNC)
 			cluster.DeleteNodeClaim(replacementName)
 
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 			Expect(nodePoolBackoff.IsBackedOff(stuck)).To(BeTrue())
 			ExpectExists(ctx, env.Client, stuckNC)
 

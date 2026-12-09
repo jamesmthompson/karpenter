@@ -202,7 +202,7 @@ var _ = Describe("Missed plans repro", func() {
 
 		// Execute the command: replacement becomes ready, the queue deletes E's NodeClaim with P still bound to E.
 		ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmd)
-		ExpectObjectReconciled(ctx, env.Client, queue, nodeClaimE)
+		ExpectQueueReconciled(nodeClaimE)
 		ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaimE)
 		ExpectNotFound(ctx, env.Client, nodeClaimE)
 		Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(podP), podP)).To(Succeed())

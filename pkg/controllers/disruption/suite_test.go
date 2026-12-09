@@ -58,6 +58,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/dynamicresources/deviceallocation"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/health"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/termination"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
@@ -69,6 +70,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 	disruptionutils "sigs.k8s.io/karpenter/pkg/utils/disruption"
+	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
 	. "sigs.k8s.io/karpenter/pkg/utils/testing"
 )
@@ -502,7 +504,7 @@ var _ = Describe("Simulate Scheduling", func() {
 		ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, queue.GetMoves()[0])
 
 		// Process the item so that the nodes can be deleted.
-		ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+		ExpectQueueReconciled(nodeClaim)
 		// Cascade any deletion of the nodeClaim to the node
 		ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 
@@ -733,7 +735,7 @@ var _ = Describe("Disruption Taints", func() {
 		ExpectNotFound(ctx, env.Client, createdNodeClaim[0])
 		cluster.DeleteNodeClaim(createdNodeClaim[0].Name)
 
-		ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+		ExpectQueueReconciled(nodeClaim)
 
 		node = ExpectNodeExists(ctx, env.Client, node.Name)
 		Expect(node.Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
@@ -2525,12 +2527,57 @@ func (h *hangCreateClient) Create(_ context.Context, _ client.Object, _ ...clien
 	return nil
 }
 
+// ExpectQueueReconciled reconciles the queue for a NodeClaim of a move, as the queue's requeues would, until the move
+// leaves the queue or waits for something other than its drain. While the move waits to drain its sources, it steps
+// the clock by MinDrainTime; while it drains them, it completes the evictions as the eviction queue and kubelet would
+// (ExpectEvictionsCompleted).
+func ExpectQueueReconciled(nodeClaim *v1.NodeClaim) {
+	GinkgoHelper()
+	for range 20 {
+		// Reconciled directly: the move may have deleted the NodeClaim it is reconciled under.
+		_, err := queue.Reconcile(ctx, nodeClaim)
+		Expect(err).ToNot(HaveOccurred())
+		m := queue.MoveFor(nodeClaim.Status.ProviderID)
+		if m == nil || !m.WaitsOnDrain() {
+			return
+		}
+		if !m.DrainStarted() {
+			env.Clock.Step(termination.MinDrainTime)
+			continue
+		}
+		ExpectEvictionsCompleted(m)
+	}
+	Fail("the move is still draining its sources")
+}
+
+// ExpectEvictionsCompleted runs the eviction queue for each pod it holds from the move's sources, and deletes each pod
+// it evicted, as kubelet would once the pod's containers stop.
+func ExpectEvictionsCompleted(m *disruption.Move) {
+	GinkgoHelper()
+	for _, src := range m.ActiveSources() {
+		pods, err := nodeutils.GetPods(ctx, env.Client, src.Node.Name)
+		Expect(err).ToNot(HaveOccurred())
+		for _, p := range pods {
+			if !evictionQueue.Has(p) {
+				continue
+			}
+			ExpectObjectReconciled(ctx, env.Client, evictionQueue, p)
+			stored := &corev1.Pod{}
+			if err := env.Client.Get(ctx, client.ObjectKeyFromObject(p), stored); err == nil && stored.DeletionTimestamp.IsZero() {
+				continue
+			}
+			ExpectDeleted(ctx, env.Client, p)
+			ExpectPodsStateUpdated(p)
+		}
+	}
+}
+
 // expectEachMoveReconciled expects n moves in the queue and reconciles each, as the queue does for its first source.
 func expectEachMoveReconciled(n int) {
 	moves := queue.GetMoves()
 	Expect(moves).To(HaveLen(n))
 	for _, m := range moves {
-		ExpectObjectReconciled(ctx, env.Client, queue, m.Sources()[0].NodeClaim)
+		ExpectQueueReconciled(m.Sources()[0].NodeClaim)
 	}
 }
 

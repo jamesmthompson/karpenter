@@ -177,6 +177,8 @@ type Move struct {
 	// record is where the last simulation for the move placed its pods, which the next destinations check replays
 	// (placementRecord), or nil.
 	record *placementRecord
+	// progress is how far the queue has got with the move's steps 2 and 3 (drain.go).
+	progress progress
 }
 
 // Reason is the reason the move is reported under, and that behavior of its own keys on (its generator's).
@@ -718,6 +720,11 @@ const (
 	StepLaunch Step = "launch"
 	// StepDelete is before step 3: the new nodes are initialized and Karpenter deletes the sources' NodeClaims.
 	StepDelete Step = "delete"
+	// StepUnbind is before step 2 of a move that drains its sources itself (drainsFirst): the new nodes are
+	// initialized, and Karpenter drains the sources.
+	StepUnbind Step = "unbind"
+	// StepRemove is before step 3 of such a move, for each source: it is drained, and Karpenter deletes its NodeClaim.
+	StepRemove Step = "remove"
 )
 
 // PredicateError says which check of a move's predicate failed, at which step.

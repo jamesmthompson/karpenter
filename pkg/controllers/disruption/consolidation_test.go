@@ -476,7 +476,7 @@ var _ = Describe("Consolidation", func() {
 			// Execute command, thus deleting 3 nodes
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(7))
 		})
 		It("should only allow 3 nodes to be deleted in single node consolidation delete", func() {
@@ -521,7 +521,7 @@ var _ = Describe("Consolidation", func() {
 			// Execute all commands in the queue, only deleting 3 nodes
 			cmds := queue.GetMoves()
 			for _, cmd := range cmds {
-				ExpectObjectReconciled(ctx, env.Client, queue, cmd.Sources()[0].NodeClaim)
+				ExpectQueueReconciled(cmd.Sources()[0].NodeClaim)
 			}
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(7))
 		})
@@ -1041,7 +1041,7 @@ var _ = Describe("Consolidation", func() {
 				cmds := queue.GetMoves()
 				Expect(cmds).To(HaveLen(1))
 				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-				ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+				ExpectQueueReconciled(nodeClaim)
 				// Cascade any deletion of the nodeclaim to the node
 				ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 
@@ -1230,7 +1230,7 @@ var _ = Describe("Consolidation", func() {
 
 			// consolidation won't delete the old nodeclaim until the new nodeclaim is ready
 			ExpectSingletonReconciled(ctx, disruptionController)
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+			ExpectQueueReconciled(nodeClaim)
 
 			// shouldn't delete the node
 			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(1))
@@ -1433,7 +1433,7 @@ var _ = Describe("Consolidation", func() {
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, spotNodeClaim)
+			ExpectQueueReconciled(spotNodeClaim)
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, spotNodeClaim)
 
@@ -1551,7 +1551,7 @@ var _ = Describe("Consolidation", func() {
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, spotNodeClaim)
+			ExpectQueueReconciled(spotNodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, spotNodeClaim)
@@ -1669,7 +1669,7 @@ var _ = Describe("Consolidation", func() {
 			// Process the item so that the nodes can be deleted.
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims...)
 
 			// Eventually expect consolidation to evaluate that it can delete one of the first two nodes
@@ -1764,7 +1764,7 @@ var _ = Describe("Consolidation", func() {
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, spotNodeClaim)
+			ExpectQueueReconciled(spotNodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, spotNodeClaim)
@@ -1925,7 +1925,7 @@ var _ = Describe("Consolidation", func() {
 				cmds := queue.GetMoves()
 				Expect(cmds).To(HaveLen(1))
 				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-				ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+				ExpectQueueReconciled(nodeClaim)
 
 				// Cascade any deletion of the nodeclaim to the node
 				ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
@@ -2069,7 +2069,7 @@ var _ = Describe("Consolidation", func() {
 				cmds := queue.GetMoves()
 				Expect(cmds).To(HaveLen(1))
 				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-				ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+				ExpectQueueReconciled(nodeClaim)
 
 				// Cascade any deletion of the nodeclaim to the node
 				ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
@@ -2138,7 +2138,7 @@ var _ = Describe("Consolidation", func() {
 				cmds := queue.GetMoves()
 				Expect(cmds).To(HaveLen(1))
 				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-				ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+				ExpectQueueReconciled(nodeClaim)
 
 				// Cascade any deletion of the nodeclaim to the node
 				ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
@@ -2229,7 +2229,7 @@ var _ = Describe("Consolidation", func() {
 				cmds := queue.GetMoves()
 				Expect(cmds).To(HaveLen(1))
 				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-				ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+				ExpectQueueReconciled(nodeClaim)
 				// Cascade any deletion of the nodeClaim to the node
 				ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 
@@ -2317,7 +2317,7 @@ var _ = Describe("Consolidation", func() {
 				cmds := queue.GetMoves()
 				Expect(cmds).To(HaveLen(1))
 				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-				ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+				ExpectQueueReconciled(nodeClaim)
 
 				// Cascade any deletion of the nodeclaim to the node
 				ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
@@ -2568,7 +2568,7 @@ var _ = Describe("Consolidation", func() {
 			// Process the item so that the nodes can be deleted.
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
@@ -2608,7 +2608,7 @@ var _ = Describe("Consolidation", func() {
 			Expect(cmds[0].Decision()).To(Equal(disruption.DeleteDecision))
 			Expect(cmds[0].Sources()).To(HaveLen(1))
 			Expect(cmds[0].Sources()[0].NodeClaim.Name).To(Equal(nodeClaims[1].Name))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
 
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
@@ -2685,7 +2685,7 @@ var _ = Describe("Consolidation", func() {
 			// Process the item so that the nodes can be deleted.
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
@@ -2733,7 +2733,7 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaims[0])
+			ExpectQueueReconciled(nodeClaims[0])
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0])
@@ -2789,7 +2789,7 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaims[0])
+			ExpectQueueReconciled(nodeClaims[0])
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0])
@@ -2834,7 +2834,7 @@ var _ = Describe("Consolidation", func() {
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{nodes[0], nodes[1]}, []*v1.NodeClaim{nodeClaims[0], nodeClaims[1]})
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaims[0])
+			ExpectQueueReconciled(nodeClaims[0])
 			// Cascade any deletion of the nodeClaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0])
 
@@ -2876,7 +2876,7 @@ var _ = Describe("Consolidation", func() {
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{nodes[0], nodes[1]}, []*v1.NodeClaim{nodeClaims[0], nodeClaims[1]})
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaims[0])
+			ExpectQueueReconciled(nodeClaims[0])
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0])
@@ -3016,7 +3016,7 @@ var _ = Describe("Consolidation", func() {
 			// Only nodes[0] (no annotated pods) can be consolidated
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0])
 
 			// nodes[0] deleted, nodes[1] still protected
@@ -3106,7 +3106,7 @@ var _ = Describe("Consolidation", func() {
 			// Invalid annotation format should not block consolidation
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
 
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
@@ -3149,7 +3149,7 @@ var _ = Describe("Consolidation", func() {
 			// Process the item so that the nodes can be deleted.
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
@@ -3270,7 +3270,7 @@ var _ = Describe("Consolidation", func() {
 			// Now consolidation should proceed — consolidateAfter window has expired
 			cmds = queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
 
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
@@ -3341,7 +3341,7 @@ var _ = Describe("Consolidation", func() {
 			// Consolidation should succeed — destination node accepts pods regardless of time
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0])
 
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
@@ -3390,7 +3390,7 @@ var _ = Describe("Consolidation", func() {
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+			ExpectQueueReconciled(nodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 
 			// Should have replaced with a cheaper node
@@ -3531,7 +3531,7 @@ var _ = Describe("Consolidation", func() {
 			// Process the item so that the nodes can be deleted.
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, consolidatableNodeClaim)
 			// Expect no events that state that the pods would schedule against a uninitialized node
@@ -3583,7 +3583,7 @@ var _ = Describe("Consolidation", func() {
 			// Process the item so that the nodes can be deleted.
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
@@ -3688,7 +3688,7 @@ var _ = Describe("Consolidation", func() {
 			// Process the item so that the nodes can be deleted.
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
@@ -3803,7 +3803,7 @@ var _ = Describe("Consolidation", func() {
 			// Process the item so that the nodes can be deleted.
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
@@ -4184,7 +4184,7 @@ var _ = Describe("Consolidation", func() {
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0], nodeClaims[1], nodeClaims[2])
@@ -4281,7 +4281,7 @@ var _ = Describe("Consolidation", func() {
 			Expect(cmds[0].Launches()[0].Requirements.Get(v1.CapacityTypeLabelKey).Has(v1.CapacityTypeSpot)).To(BeFalse())
 
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0], nodeClaims[1], nodeClaims[2])
 
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
@@ -4345,7 +4345,7 @@ var _ = Describe("Consolidation", func() {
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0], nodeClaims[1], nodeClaims[2])
@@ -4413,7 +4413,7 @@ var _ = Describe("Consolidation", func() {
 				// Process the item so that the nodes can be deleted.
 				cmds := queue.GetMoves()
 				Expect(cmds).To(HaveLen(1))
-				ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+				ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 
 				// Cascade any deletion of the nodeclaim to the node
 				ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0])
@@ -4495,7 +4495,7 @@ var _ = Describe("Consolidation", func() {
 				Expect(cmds).To(HaveLen(1))
 				Expect(cmds[0].ConsolidationType()).To(Equal(disruption.MultiNodeConsolidationType.Name))
 				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-				ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+				ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 
 				// Cascade any deletion of the nodeclaim to the node
 				ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0], nodeClaims[1])
@@ -4654,7 +4654,7 @@ var _ = Describe("Consolidation", func() {
 				Expect(cmds).To(HaveLen(1))
 				Expect(cmds[0].ConsolidationType()).To(Equal("single"))
 				deleted := cmds[0].Sources()[0].NodeClaim
-				ExpectObjectReconciled(ctx, env.Client, queue, deleted)
+				ExpectQueueReconciled(deleted)
 
 				// Cascade any deletion of the nodeclaim to the node
 				ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0], nodeClaims[1], nodeClaims[2])
@@ -4803,7 +4803,7 @@ var _ = Describe("Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaims[1])
+			ExpectQueueReconciled(nodeClaims[1])
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
@@ -4911,7 +4911,7 @@ var _ = Describe("Consolidation", func() {
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
@@ -5207,7 +5207,7 @@ var _ = Describe("Consolidation", func() {
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, reservedNodeClaim)
+			ExpectQueueReconciled(reservedNodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, reservedNodeClaim)
@@ -5267,7 +5267,7 @@ var _ = Describe("Consolidation", func() {
 				cmds := queue.GetMoves()
 				Expect(cmds).To(HaveLen(1))
 				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-				ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+				ExpectQueueReconciled(nodeClaim)
 
 				// Cascade any deletion of the nodeclaim to the node
 				ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
@@ -5347,7 +5347,7 @@ var _ = Describe("Consolidation", func() {
 			// Process the item so that the nodes can be deleted.
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Sources()[0].NodeClaim)
+			ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[1])
@@ -5385,7 +5385,7 @@ var _ = Describe("Consolidation", func() {
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+			ExpectQueueReconciled(nodeClaim)
 
 			// Cascade any deletion of the nodeclaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
@@ -5603,7 +5603,7 @@ var _ = Describe("Consolidation", func() {
 			// Second pass: buffer deleted → counts cleared
 			cluster.UpdateBufferPodCounts(map[string]int{})
 			ExpectSingletonReconciled(ctx, disruptionController)
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+			ExpectQueueReconciled(nodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(0))

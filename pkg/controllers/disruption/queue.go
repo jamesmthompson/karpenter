@@ -101,13 +101,15 @@ func (q *Queue) GetMaxRetryDuration() time.Duration {
 type Queue struct {
 	sync.RWMutex
 	ProviderIDToMove map[string]*Move // providerID -> move, maps a source node to the move disrupting it
-	source           chan event.TypedGenericEvent[*v1.NodeClaim]
-	kubeClient       client.Client
-	recorder         events.Recorder
-	cluster          *state.Cluster
-	clock            clock.Clock
-	provisioner      *provisioning.Provisioner
-	backoff          *nodepoolbackoff.State
+	// moveByName maps the name of each move's first source's NodeClaim, which the move is reconciled under, to the move.
+	moveByName  map[string]*Move
+	source      chan event.TypedGenericEvent[*v1.NodeClaim]
+	kubeClient  client.Client
+	recorder    events.Recorder
+	cluster     *state.Cluster
+	clock       clock.Clock
+	provisioner *provisioning.Provisioner
+	backoff     *nodepoolbackoff.State
 	// rebootHistory records the reboots the queue hands off. Repair reads it to escalate repeated reboots.
 	rebootHistory *RebootHistory
 	// terminator drains a move's sources before they are deleted, through the eviction queue the termination
@@ -127,6 +129,7 @@ func NewQueue(kubeClient client.Client, recorder events.Recorder, cluster *state
 		// We need to implement a deprecated interface since Move currently doesn't implement "comparable"
 		source:           make(chan event.TypedGenericEvent[*v1.NodeClaim], 10000),
 		ProviderIDToMove: map[string]*Move{},
+		moveByName:       map[string]*Move{},
 		kubeClient:       kubeClient,
 		recorder:         recorder,
 		cluster:          cluster,
@@ -155,11 +158,22 @@ func (q *Queue) Register(ctx context.Context, m manager.Manager) error {
 			),
 			MaxConcurrentReconciles: utilscontroller.LinearScaleReconciles(utilscontroller.CPUCount(ctx), 100, 1000),
 		}).
-		Complete(reconcile.AsReconciler(m.GetClient(), q))
+		Complete(reconcile.Func(func(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+			// The move is reconciled under its first source's NodeClaim, by name: the move may have deleted that
+			// NodeClaim while it drains its other sources.
+			q.RLock()
+			m, exists := q.moveByName[req.Name]
+			q.RUnlock()
+			if !exists {
+				log.FromContext(ctx).Error(fmt.Errorf("no command found"), "")
+				return reconcile.Result{}, nil
+			}
+			return q.reconcileMove(ctx, m)
+		}))
 }
 
+// Reconcile reconciles the move that has nodeClaim as a source.
 func (q *Queue) Reconcile(ctx context.Context, nodeClaim *v1.NodeClaim) (reconcile.Result, error) {
-	ctx = injection.WithControllerName(ctx, q.Name())
 	q.RLock()
 	m, exists := q.ProviderIDToMove[nodeClaim.Status.ProviderID]
 	q.RUnlock()
@@ -167,6 +181,11 @@ func (q *Queue) Reconcile(ctx context.Context, nodeClaim *v1.NodeClaim) (reconci
 		log.FromContext(ctx).Error(fmt.Errorf("no command found"), "")
 		return reconcile.Result{}, nil
 	}
+	return q.reconcileMove(ctx, m)
+}
+
+func (q *Queue) reconcileMove(ctx context.Context, m *Move) (reconcile.Result, error) {
+	ctx = injection.WithControllerName(ctx, q.Name())
 	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues(m.LogValues()...))
 
 	if err := q.waitOrTerminate(ctx, m); err != nil {
@@ -186,14 +205,14 @@ func (q *Queue) Reconcile(ctx context.Context, nodeClaim *v1.NodeClaim) (reconci
 			metrics.ReasonLabel:    strings.ToLower(string(m.Reason())),
 			ConsolidationTypeLabel: m.ConsolidationType(),
 		})
-		stateNodes := lo.Map(m.Sources(), func(c *Candidate, _ int) *state.StateNode { return c.StateNode })
-		multiErr := multierr.Combine(err, state.RequireNoScheduleTaint(ctx, q.kubeClient, false, stateNodes...))
-		multiErr = multierr.Combine(multiErr, state.ClearNodeClaimsCondition(ctx, q.kubeClient, q.clock, v1.ConditionTypeDisruptionReason, stateNodes...))
+		// The sources the move hasn't deleted are reopened.
+		multiErr := multierr.Combine(err, q.reopen(ctx, m, m.activeSources()...))
 		// Log the error
 		log.FromContext(ctx).Error(multiErr, "failed terminating nodes while executing a disruption command")
 	} else {
 		log.FromContext(ctx).V(1).Info("command succeeded")
-		m.succeeded = true
+		// A move that drains first succeeds if it removed a source; it may have given back every source instead.
+		m.succeeded = !drainsFirst(m) || m.removedAny()
 	}
 	// Record the outcome against per-NodePool drift back-off. A successful drift replacement
 	// resets the pool; an unrecoverable failure (ICE, timeout) arms/escalates its back-off.
@@ -240,7 +259,8 @@ func (q *Queue) waitOrTerminate(ctx context.Context, m *Move) (err error) {
 	retryDuration := q.GetMaxRetryDuration()
 	// Wrap an error in an unrecoverable error if it timed out
 	defer func() {
-		if q.clock.Since(m.CreatedAt) > retryDuration {
+		// The retry duration bounds the wait for the replacements, not the drain.
+		if m.progress.drainStart.IsZero() && q.clock.Since(m.CreatedAt) > retryDuration {
 			err = NewUnrecoverableError(serrors.Wrap(fmt.Errorf("command reached timeout, %w", err), "duration", q.clock.Since(m.CreatedAt)))
 		}
 	}()
@@ -276,6 +296,9 @@ func (q *Queue) waitOrTerminate(ctx context.Context, m *Move) (err error) {
 	// If we have any errors, don't continue
 	if err := multierr.Combine(waitErrs...); err != nil {
 		return fmt.Errorf("waiting for replacement initialization, %w", err)
+	}
+	if drainsFirst(m) {
+		return q.drainAndRemove(ctx, m)
 	}
 	// Step 3 of a move: the replacements are initialized. A failing predicate stops the move before any NodeClaim is
 	// deleted; the replacements stay and consolidation reclaims them if they end up underutilized. Step 3 runs outside
@@ -525,6 +548,7 @@ func (q *Queue) Start(ctx context.Context, m *Move, exec *Executor) error {
 	// The move is executing: other moves' goroutines read its footprint under the executor's lock, so its actions
 	// change under that lock.
 	exec.withLock(func() { m.keepSources(markedCandidates) })
+	m.progress.closedAt = q.clock.Now()
 
 	// Step 2 of a move: the sources are tainted. A failing predicate removes the taints and DisruptionReason
 	// conditions, as the queue does when a move fails.
@@ -574,6 +598,7 @@ func (q *Queue) Start(ctx context.Context, m *Move, exec *Executor) error {
 	// IMPORTANT
 	// We are adding the first nodeclaim in the list of sources into the reconciliation queue
 	// This invariant SHOULD NOT be relied on anywhere else besides within this file.
+	q.moveByName[deleting[0].NodeClaim.Name] = m
 	q.source <- event.TypedGenericEvent[*v1.NodeClaim]{Object: deleting[0].NodeClaim}
 	q.Unlock()
 	return nil
@@ -632,13 +657,17 @@ func (q *Queue) GetMoves() []*Move {
 func (q *Queue) completeMove(m *Move) {
 	sources := m.Sources()
 	if !m.succeeded {
-		q.cluster.UnmarkForDeletion(lo.Map(sources, func(c *Candidate, _ int) string { return c.ProviderID() })...)
+		// The sources the move deleted, or another controller is deleting, stay marked.
+		q.cluster.UnmarkForDeletion(lo.Map(m.activeSources(), func(c *Candidate, _ int) string { return c.ProviderID() })...)
 	}
 	// Remove all candidates linked to the move
 	q.Lock()
 	defer q.Unlock()
 	for _, c := range sources {
 		delete(q.ProviderIDToMove, c.ProviderID())
+		if q.moveByName[c.NodeClaim.Name] == m {
+			delete(q.moveByName, c.NodeClaim.Name)
+		}
 	}
 }
 

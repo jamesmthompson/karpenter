@@ -45,6 +45,7 @@ import (
 const (
 	CheckSources      = "sources"
 	CheckPods         = "pods"
+	CheckEmpty        = "empty"
 	CheckBudget       = "budget"
 	CheckLimits       = "limits"
 	CheckDestinations = "destinations"
@@ -131,8 +132,14 @@ func requiredChecks(m *Move) []string {
 			names = append(names, CheckLimits)
 		}
 	}
+	if drainsFirst(m) && !m.IsReboot() {
+		names = append(names, CheckEmpty)
+	}
 	if len(m.Of(UnbindPod)) > 0 {
-		names = append(names, CheckDestinations, CheckPods)
+		names = append(names, CheckDestinations)
+		if !drainsFirst(m) {
+			names = append(names, CheckPods)
+		}
 		if m.Kind() == ConsolidationMove {
 			names = append(names, CheckBalanced)
 		}
@@ -163,6 +170,7 @@ func (ch Checks) predicate(m *Move, filter CandidateFilter, own []Check) []Check
 		CheckLimits:       ch.Limits,
 		CheckDestinations: func() Check { return ch.Destinations(len(m.Launches()) > 0) },
 		CheckPods:         ch.Pods,
+		CheckEmpty:        ch.Empty,
 		CheckBalanced:     ch.Balanced,
 	}
 	first, last := lo.FilterReject(required, func(name string, _ int) bool {

@@ -177,7 +177,7 @@ var _ = Describe("Moves that relocate pods check their destinations", func() {
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, move)
 		})
 		It("deletes the source when its pods still fit the destination and the replacement", func() {
-			ExpectObjectReconciled(ctx, env.Client, queue, move.Sources()[0].NodeClaim)
+			ExpectQueueReconciled(move.Sources()[0].NodeClaim)
 			Expect(queue.GetMoves()).To(BeEmpty())
 			ExpectNotFound(ctx, env.Client, nc)
 		})
@@ -187,7 +187,7 @@ var _ = Describe("Moves that relocate pods check their destinations", func() {
 			ExpectApplied(ctx, env.Client, dest)
 			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(dest))
 
-			ExpectObjectReconciled(ctx, env.Client, queue, move.Sources()[0].NodeClaim)
+			ExpectQueueReconciled(move.Sources()[0].NodeClaim)
 			Expect(queue.GetMoves()).To(BeEmpty())
 			nc = ExpectExists(ctx, env.Client, nc)
 			Expect(nc.DeletionTimestamp.IsZero()).To(BeTrue())
