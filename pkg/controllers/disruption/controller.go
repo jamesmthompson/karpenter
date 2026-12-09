@@ -217,6 +217,9 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 	outdatedNodes := lo.Reject(c.cluster.ListNodes(), func(s *state.StateNode, _ int) bool {
 		return c.queue.HasAny(s.ProviderID()) || s.MarkedForDeletion() || s.RebootInProgress()
 	})
+	// A drain a restart interrupted goes on if the node is still closed (draining); it is reopened otherwise.
+	resumed, outdatedNodes := lo.FilterReject(outdatedNodes, func(s *state.StateNode, _ int) bool { return draining(s) })
+	c.queue.resume(ctx, resumed...)
 	if err := state.RequireNoScheduleTaint(ctx, c.kubeClient, false, outdatedNodes...); err != nil {
 		if errors.IsConflict(err) {
 			return reconciler.Result{Requeue: true}, nil
