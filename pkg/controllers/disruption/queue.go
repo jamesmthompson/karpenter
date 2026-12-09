@@ -29,6 +29,7 @@ import (
 	"github.com/samber/lo"
 	"go.uber.org/multierr"
 	"golang.org/x/time/rate"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
@@ -645,4 +646,44 @@ func (q *Queue) IsEmpty() bool {
 	q.RLock()
 	defer q.RUnlock()
 	return len(q.ProviderIDToMove) == 0
+}
+
+// clearDrain removes what draining a source writes on its NodeClaim, the termination-timestamp annotation and the
+// Drained condition, from the NodeClaims of nodes that are reopened. A NodeClaim that is being deleted keeps both: its
+// deletion owns the drain, and the termination controller reads them. Nodes whose NodeClaim, as cluster state has it,
+// carries neither are skipped without a read.
+func clearDrain(ctx context.Context, kubeClient client.Client, clk clock.Clock, nodes ...*state.StateNode) error {
+	nodes = lo.Filter(nodes, func(n *state.StateNode, _ int) bool {
+		if n.NodeClaim == nil || !n.NodeClaim.DeletionTimestamp.IsZero() {
+			return false
+		}
+		_, annotated := n.NodeClaim.Annotations[v1.NodeClaimTerminationTimestampAnnotationKey]
+		return annotated || lo.ContainsBy(n.NodeClaim.Status.Conditions, func(c status.Condition) bool { return c.Type == v1.ConditionTypeDrained })
+	})
+	errs := make([]error, len(nodes))
+	workqueue.ParallelizeUntil(ctx, len(nodes), len(nodes), func(i int) {
+		errs[i] = retry.OnError(retry.DefaultBackoff, errors.IsConflict, func() error {
+			nc := &v1.NodeClaim{}
+			if err := kubeClient.Get(ctx, client.ObjectKeyFromObject(nodes[i].NodeClaim), nc); err != nil {
+				return client.IgnoreNotFound(err)
+			}
+			if !nc.DeletionTimestamp.IsZero() {
+				return nil
+			}
+			if _, ok := nc.Annotations[v1.NodeClaimTerminationTimestampAnnotationKey]; ok {
+				stored := nc.DeepCopy()
+				delete(nc.Annotations, v1.NodeClaimTerminationTimestampAnnotationKey)
+				if err := kubeClient.Patch(ctx, nc, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil {
+					return client.IgnoreNotFound(err)
+				}
+			}
+			stored := nc.DeepCopy()
+			_ = nc.StatusConditions(status.WithClock(clk)).Clear(v1.ConditionTypeDrained)
+			if !equality.Semantic.DeepEqual(stored, nc) {
+				return client.IgnoreNotFound(kubeClient.Status().Patch(ctx, nc, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})))
+			}
+			return nil
+		})
+	})
+	return multierr.Combine(errs...)
 }

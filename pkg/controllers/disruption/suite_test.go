@@ -650,6 +650,23 @@ var _ = Describe("Disruption Taints", func() {
 		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
 		ExpectApplied(ctx, env.Client, nodeClaim, nodePool)
 	})
+	It("should clear the drain's termination timestamp and Drained condition from NodeClaims it reopens", func() {
+		nodePool.Spec.Disruption.ConsolidateAfter = v1.MustParseNillableDuration("Never")
+		node.Spec.Taints = append(node.Spec.Taints, v1.DisruptedNoScheduleTaint)
+		nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{
+			v1.NodeClaimTerminationTimestampAnnotationKey: env.Clock.Now().Add(-time.Minute).Format(time.RFC3339),
+		})
+		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDisruptionReason)
+		nodeClaim.StatusConditions().SetUnknown(v1.ConditionTypeDrained)
+		ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+		ExpectSingletonReconciled(ctx, disruptionController)
+		Expect(ExpectNodeExists(ctx, env.Client, node.Name).Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
+		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
+		Expect(nodeClaim.Annotations).ToNot(HaveKey(v1.NodeClaimTerminationTimestampAnnotationKey))
+		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrained)).To(BeNil())
+		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDisruptionReason)).To(BeNil())
+	})
 	It("should remove taints from NodeClaims that were left tainted from a previous disruption action", func() {
 		pod := test.Pod(test.PodOptions{
 			ResourceRequirements: corev1.ResourceRequirements{

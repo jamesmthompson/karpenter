@@ -229,6 +229,15 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 		}
 		return reconciler.Result{}, serrors.Wrap(fmt.Errorf("removing condition from nodeclaims, %w", err), "condition", v1.ConditionTypeDisruptionReason)
 	}
+	// A move that stopped while Karpenter restarted may also have left its drain's record: the termination-timestamp
+	// annotation and the Drained condition. Without clearing them, a later deletion of the node would read a deadline
+	// already past.
+	if err := clearDrain(ctx, c.kubeClient, c.clock, outdatedNodes...); err != nil {
+		if errors.IsConflict(err) {
+			return reconciler.Result{Requeue: true}, nil
+		}
+		return reconciler.Result{}, serrors.Wrap(fmt.Errorf("clearing drain records from nodeclaims, %w", err), "annotation", v1.NodeClaimTerminationTimestampAnnotationKey)
+	}
 	if options.FromContext(ctx).FeatureGates.PredictionEnabled && !c.provisioner.PredictionStoreHydrated(ctx) {
 		return reconciler.Result{RequeueAfter: time.Second}, nil
 	}
