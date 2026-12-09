@@ -49,6 +49,10 @@ type placementRecord struct {
 	// nodes are the existing nodes it placed any pod on, and claims the new NodeClaims (by hostname placeholder) it
 	// placed a move's pod on.
 	nodes, claims sets.Set[string]
+	// launchOf is the move's launch (an index into Move.Launches) each new NodeClaim in claims stands for, where it is
+	// known: the planning simulation's NodeClaims are the launches, and a check's simulation pairs its NodeClaims with
+	// them (matchLaunches).
+	launchOf map[string]int
 }
 
 // newPlacementRecord is the record of a simulation for a move whose pods are moving, or nil if it recorded nothing.
@@ -162,6 +166,54 @@ func recordPlanning(m *Move, results scheduling.Results) *Move {
 			moving.Insert(p.UID)
 		}
 	}
-	m.setPlacementRecord(newPlacementRecord(results, moving))
+	// The planning simulation's new NodeClaims are the move's launches, in order.
+	launchOf := map[string]int{}
+	if len(results.NewNodeClaims) == len(m.Launches()) {
+		for i, nc := range results.NewNodeClaims {
+			launchOf[nc.Hostname()] = i
+		}
+	}
+	m.setPlacementRecord(newPlacementRecord(results, moving).withLaunches(launchOf))
 	return m
+}
+
+// withLaunches is the record with launchOf as its pairing of new NodeClaims with the move's launches.
+func (r *placementRecord) withLaunches(launchOf map[string]int) *placementRecord {
+	if r != nil {
+		r.launchOf = launchOf
+	}
+	return r
+}
+
+// onNodes is the record with each placement on a NodeClaim the move launched moved to the node that NodeClaim became,
+// for the destinations check before step 2, when the launches are nodes. It says why it can't be, or is "": there is
+// no record, it can't be replayed, or a placement is on a new NodeClaim that isn't one of the move's launches, or whose
+// launch has no node yet.
+func (r *placementRecord) onNodes(m *Move, s *Reader) (*placementRecord, string) {
+	switch {
+	case r == nil:
+		return nil, "no record"
+	case r.Unreplayable != "":
+		return nil, "unreplayable: " + r.Unreplayable
+	}
+	launches := m.Launches()
+	out := &placementRecord{Record: &scheduling.Record{}, pods: r.pods, nodes: sets.New[string](), claims: sets.New[string]()}
+	for _, p := range r.Placements {
+		if p.Node == "" && r.claims.Has(p.NodeClaim) {
+			i, ok := r.launchOf[p.NodeClaim]
+			if !ok || i >= len(launches) {
+				return nil, fmt.Sprintf("unpaired: pod %s is on a new NodeClaim the move doesn't launch", klog.KObj(p.Pod))
+			}
+			n := s.ch.cluster.NodeByNodeClaim(launches[i].Name)
+			if n == nil || n.Node == nil {
+				return nil, fmt.Sprintf("no node: replacement %s has no node", launches[i].Name)
+			}
+			p.Node, p.NodeClaim, p.NodePool = n.Name(), "", ""
+		}
+		if p.Node != "" {
+			out.nodes.Insert(p.Node)
+		}
+		out.Placements = append(out.Placements, p)
+	}
+	return out, ""
 }

@@ -59,6 +59,9 @@ type SimulationOptions struct {
 	// Static are the templates of static NodeClaims to open before scheduling (scheduling.OpenStaticNodeClaims): a
 	// static NodePool isn't reactively scheduled, so a simulation places pods on its NodeClaims only through these.
 	Static []*scheduling.NodeClaimTemplate
+	// SourceNodes are the names of a move's sources that are already deleting (before its step 2): a replay judges the
+	// pods on them as the sources' pods, as it does a candidate's.
+	SourceNodes sets.Set[string]
 }
 
 // Simulate simulates rescheduling the candidates' pods, with the pending pods, onto the cluster as it is now without
@@ -171,7 +174,10 @@ func simulateScheduling(ctx context.Context, kubeClient client.Client, provision
 		opts = append(opts, scheduling.OpenStaticNodeClaims(simulationOpts.Static...))
 	}
 	if simulationOpts.Replay != nil {
-		replayed, replay, why := simulationOpts.Replay.prepare(pods, candidatePods)
+		sourcePods := append(candidatePods[:len(candidatePods):len(candidatePods)], lo.Filter(deletingNodePods, func(p *corev1.Pod, _ int) bool {
+			return simulationOpts.SourceNodes.Has(p.Spec.NodeName)
+		})...)
+		replayed, replay, why := simulationOpts.Replay.prepare(pods, sourcePods)
 		if why != "" {
 			return scheduling.Results{PodErrors: map[*corev1.Pod]error{}, Undecided: why}, nil
 		}

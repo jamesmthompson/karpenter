@@ -279,6 +279,29 @@ var (
 		[]opmetrics.Label{RepairCondition, metrics.NodePool, metrics.CapacityType, ImageID, metrics.TerminationMode},
 		opmetrics.Alpha,
 	)
+	DrainDurationSeconds = opmetrics.NewPrometheusHistogram(
+		crmetrics.Registry,
+		prometheus.HistogramOpts{
+			Namespace: metrics.Namespace,
+			Subsystem: voluntaryDisruptionSubsystem,
+			Name:      "drain_duration_seconds",
+			Help:      "Duration of a move's drain of its sources, from its start until the last source was removed, in seconds. Labeled by reason.",
+			Buckets:   metrics.DurationBuckets(),
+		},
+		[]opmetrics.Label{metrics.DisruptionReason},
+		opmetrics.Alpha,
+	)
+	DrainsAbandonedTotal = opmetrics.NewPrometheusCounter(
+		crmetrics.Registry,
+		prometheus.CounterOpts{
+			Namespace: metrics.Namespace,
+			Subsystem: voluntaryDisruptionSubsystem,
+			Name:      "drains_abandoned_total",
+			Help:      "The number of nodes whose drain a move gave up after the drain timeout, reopening them. Labeled by reason and NodePool.",
+		},
+		[]opmetrics.Label{metrics.DisruptionReason, metrics.NodePool},
+		opmetrics.Alpha,
+	)
 	DriftBackoffsTotal = opmetrics.NewPrometheusCounter(
 		crmetrics.Registry,
 		prometheus.CounterOpts{

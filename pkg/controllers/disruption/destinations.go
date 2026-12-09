@@ -56,19 +56,19 @@ import (
 // since the simulation began, which re-runs the check once (Executor.claim). So two moves never count the same free
 // capacity, at step 1 or at step 2. Destinations checks run in parallel; only the claim is serialized.
 //
-// For a move that launches replacements (beforeDelete), it also runs before step 3, when the replacements are
+// For a move that drains its sources itself (drainsFirst), it also runs before step 2, the drain
+// (destinationsBeforeUnbind). For any other move that launches replacements, it also runs before step 3, when the replacements are
 // initialized and the sources are about to be deleted (destinationsBeforeDelete). A destination relabelled or tainted
 // while the replacements started is caught there, while the pods are still running on the sources. A move that
 // launches nothing goes from step 2 to step 3 at once, and a terminate-first move deletes its sources before anything
 // is launched, so neither has anything to recheck there.
-func (ch Checks) Destinations(beforeDelete bool) Check {
-	steps := beforeSteps1And2
-	if beforeDelete {
-		steps = []Step{StepTaint, StepLaunch, StepDelete}
-	}
+func (ch Checks) Destinations(steps []Step) Check {
 	return ch.check(CheckDestinations, steps, func(ctx context.Context, s *Reader, m *Move, step Step) error {
-		if step == StepDelete {
+		switch step {
+		case StepDelete:
 			return ch.destinationsBeforeDelete(ctx, s, m)
+		case StepUnbind:
+			return ch.destinationsBeforeUnbind(ctx, s, m)
 		}
 		for attempt := 0; ; attempt++ {
 			at := s.claimCount()
@@ -124,10 +124,11 @@ func (ch Checks) destinations(ctx context.Context, s *Reader, m *Move) (sets.Set
 		if err != nil {
 			return nil, failed(err)
 		}
-		if used, err = judgeDestinations(results, moving, planned); err != nil {
+		var launchOf map[string]int
+		if used, launchOf, err = judgeAndPairDestinations(results, moving, planned); err != nil {
 			return nil, failed(err)
 		}
-		s.setPlacementRecord(m, newPlacementRecord(results, moving))
+		s.setPlacementRecord(m, newPlacementRecord(results, moving).withLaunches(launchOf))
 	}
 	placed := sets.New[types.UID]()
 	for _, pods := range append(lo.Map(results.ExistingNodes, func(en *pscheduling.ExistingNode, _ int) []*corev1.Pod { return en.Pods }),
@@ -207,6 +208,82 @@ func (ch Checks) destinationsBeforeDelete(ctx context.Context, s *Reader, m *Mov
 	return s.claim(m, used, s.claimCount())
 }
 
+// destinationSteps are the steps the destinations check runs before: steps 1 and 2, and before the drain for a move
+// that drains its sources itself, or before the deletion for another move that launches replacements.
+func destinationSteps(m *Move) []Step {
+	switch {
+	case drainsFirst(m):
+		return []Step{StepTaint, StepLaunch, StepUnbind}
+	case len(m.Launches()) > 0:
+		return []Step{StepTaint, StepLaunch, StepDelete}
+	default:
+		return beforeSteps1And2
+	}
+}
+
+// destinationsBeforeUnbind is the destinations check before step 2 of a move that drains its sources itself. The
+// sources are closed and marked deleting, and the replacements are nodes now. The pods on the sources now, the pods
+// that bound before the taint among them, are the move's pods.
+//
+// It first replays the move's record with each NodeClaim the move launched replaced by the node it became
+// (placementRecord.onNodes): every recorded pod is tried again only where it was placed. If every pod still fits
+// there, the check passes. Otherwise, or if the record can't be replayed, it simulates the pods of every deleting node
+// with the pending pods onto the cluster as it is, and judges only the move's pods: each must fit on an existing node,
+// which includes the move's own replacements, or on the move's refills. Only the simulation stops the move.
+func (ch Checks) destinationsBeforeUnbind(ctx context.Context, s *Reader, m *Move) error {
+	moving := sets.New[types.UID]()
+	sourceNodes := sets.New[string]()
+	for _, src := range m.activeSources() {
+		sn, ok := s.node(NodeKey(src.StateNode))
+		if !ok {
+			continue
+		}
+		sourceNodes.Insert(sn.Name())
+		pods, err := s.NodePods(ctx, sn)
+		if err != nil {
+			return err
+		}
+		for _, p := range pods {
+			if podutils.IsReschedulable(p) {
+				moving.Insert(p.UID)
+			}
+		}
+	}
+	if moving.Len() == 0 {
+		return nil
+	}
+	pdbs, err := s.PDBs(ctx)
+	if err != nil {
+		return err
+	}
+	_, sim := m.simulation()
+	if record, why := m.placementRecord().onNodes(m, s); why == "" {
+		results, err := s.Simulate(ctx, pdbs, nil, SimulationOptions{Static: sim.Static, SourceNodes: sourceNodes,
+			Replay: &replayInput{record: record, destinationsOnly: true}})
+		if err == nil {
+			why = replayFailure(results, record)
+		}
+		if err == nil && why == "" {
+			if used, err := judgeDestinations(results, moving, m.Refills); err == nil {
+				count("destinations/kept")
+				return s.claim(m, used, s.claimCount())
+			}
+		}
+	} else {
+		countf("destinations/fallback/%s", reasonKind(why))
+	}
+	count("destinations/simulations")
+	results, err := s.Simulate(ctx, pdbs, nil, SimulationOptions{Static: sim.Static})
+	if err != nil {
+		return failed(err)
+	}
+	used, err := judgeDestinations(results, moving, m.Refills)
+	if err != nil {
+		return failed(err)
+	}
+	return s.claim(m, used, s.claimCount())
+}
+
 // replay replays the move's record (placementRecord) and judges it as a simulation is judged. It returns the replay's
 // results and the existing nodes they place the move's pods on, or why the record doesn't keep, and the check must
 // simulate.
@@ -279,9 +356,16 @@ func (e *claimRefusedError) Unwrap() error { return e.err }
 // judgeDestinations applies the destinations rules to a simulation and returns the existing nodes it placed the
 // move's pods on.
 func judgeDestinations(results pscheduling.Results, moving sets.Set[types.UID], planned []*pscheduling.NodeClaim) (sets.Set[string], error) {
+	used, _, err := judgeAndPairDestinations(results, moving, planned)
+	return used, err
+}
+
+// judgeAndPairDestinations is judgeDestinations that also returns which of the planned NodeClaims each new NodeClaim of
+// the simulation holding the move's pods was paired with (matchLaunches), by the new NodeClaim's hostname placeholder.
+func judgeAndPairDestinations(results pscheduling.Results, moving sets.Set[types.UID], planned []*pscheduling.NodeClaim) (sets.Set[string], map[string]int, error) {
 	for po, err := range results.PodErrors {
 		if moving.Has(po.UID) {
-			return nil, fmt.Errorf("pod %s no longer fits, %w", klog.KObj(po), err)
+			return nil, nil, fmt.Errorf("pod %s no longer fits, %w", klog.KObj(po), err)
 		}
 	}
 	holdsMovePod := func(pods []*corev1.Pod) bool {
@@ -297,47 +381,55 @@ func judgeDestinations(results pscheduling.Results, moving sets.Set[types.UID], 
 	// The simulation's static NodeClaims are the move's own, opened from their templates (Move.simulation), so only
 	// the other new nodes are compared with what the move plans.
 	got = lo.Reject(got, func(nc *pscheduling.NodeClaim, _ int) bool { return nc.IsStaticNodeClaim })
+	index := lo.SliceToMap(lo.Range(len(planned)), func(i int) (*pscheduling.NodeClaim, int) { return planned[i], i })
 	planned = lo.Reject(planned, func(nc *pscheduling.NodeClaim, _ int) bool { return nc.IsStaticNodeClaim })
 	switch {
 	case len(got) > len(planned):
-		return nil, fmt.Errorf("the pods need %d new nodes, the move launches %d", len(got), len(planned))
+		return nil, nil, fmt.Errorf("the pods need %d new nodes, the move launches %d", len(got), len(planned))
 	case len(got) == 1 && len(planned) == 1:
 		// As today's validation: the instance types the move launches must still be among those that fit.
 		names := sets.New(lo.Map(got[0].InstanceTypeOptions, func(it *cloudprovider.InstanceType, _ int) string { return it.Name })...)
 		if !lo.EveryBy(planned[0].InstanceTypeOptions, func(it *cloudprovider.InstanceType) bool { return names.Has(it.Name) }) {
-			return nil, fmt.Errorf("the move's instance types no longer fit its pods")
+			return nil, nil, fmt.Errorf("the move's instance types no longer fit its pods")
 		}
 	case len(got) > 0 && CheapestLaunchCost(got) > CheapestLaunchCost(planned)+1e-9:
-		return nil, fmt.Errorf("the pods need new nodes costing %.4f/h, the move launches %.4f/h", CheapestLaunchCost(got), CheapestLaunchCost(planned))
+		return nil, nil, fmt.Errorf("the pods need new nodes costing %.4f/h, the move launches %.4f/h", CheapestLaunchCost(got), CheapestLaunchCost(planned))
 	}
-	if err := matchLaunches(got, planned); err != nil {
-		return nil, err
+	pairs, err := matchLaunches(got, planned)
+	if err != nil {
+		return nil, nil, err
 	}
-	return used, nil
+	launchOf := map[string]int{}
+	for i, nc := range got {
+		launchOf[nc.Hostname()] = index[planned[pairs[i]]]
+	}
+	return used, launchOf, nil
 }
 
 // matchLaunches pairs each new NodeClaim the simulation needs for the move's pods with a different one the move plans,
-// that launchFits. Count and cost alone don't say the planned NodeClaims can take the pods: a pod whose constraints
+// that launchFits, and returns the index in planned of each one's pair. Count and cost alone don't say the planned NodeClaims can take the pods: a pod whose constraints
 // changed after planning (a selector a method derives from an annotation, for example) needs a node with other labels
 // than the one the move would launch. It pairs greedily, so it can refuse a move a better pairing would allow; that
 // only stops the move, which is safe.
-func matchLaunches(got, planned []*pscheduling.NodeClaim) error {
-	free := append([]*pscheduling.NodeClaim(nil), planned...)
-	for _, nc := range got {
+func matchLaunches(got, planned []*pscheduling.NodeClaim) ([]int, error) {
+	free := lo.Range(len(planned))
+	pairs := make([]int, len(got))
+	for g, nc := range got {
 		var why error
-		i := lo.IndexOf(lo.Map(free, func(p *pscheduling.NodeClaim, _ int) bool {
-			err := launchFits(p, nc)
+		i := lo.IndexOf(lo.Map(free, func(p int, _ int) bool {
+			err := launchFits(planned[p], nc)
 			if err != nil && why == nil {
 				why = err
 			}
 			return err == nil
 		}), true)
 		if i < 0 {
-			return fmt.Errorf("no NodeClaim the move launches fits the new node its pods need: %w", why)
+			return nil, fmt.Errorf("no NodeClaim the move launches fits the new node its pods need: %w", why)
 		}
+		pairs[g] = free[i]
 		free = append(free[:i], free[i+1:]...)
 	}
-	return nil
+	return pairs, nil
 }
 
 // launchFits returns why planned, a NodeClaim the move launches, can't stand in for needed, a NodeClaim the

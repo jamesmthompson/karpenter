@@ -129,7 +129,8 @@ var _ = Describe("The checks a move's actions require", func() {
 		bindPodTo(node, nil)
 		consolidation := disruption.NewSingleNodeConsolidation(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
 		m := checks.NewMove(consolidation, nil, nil, []*disruption.Candidate{candidate()}, nil, pscheduling.Results{}, "")
-		Expect(names(m)).To(Equal([]string{disruption.CheckSources, disruption.CheckBudget, disruption.CheckDestinations, disruption.CheckPods, disruption.CheckBalanced}))
+		// It deletes without a replacement, so it drains its source itself: the empty check replaces the pods check.
+		Expect(names(m)).To(Equal([]string{disruption.CheckSources, disruption.CheckBudget, disruption.CheckEmpty, disruption.CheckDestinations, disruption.CheckBalanced}))
 	})
 	It("can't be declared again, or left out, by the method", func() {
 		Expect(func() {

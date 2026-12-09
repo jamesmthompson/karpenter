@@ -232,7 +232,7 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 	// A move that stopped while Karpenter restarted may also have left its drain's record: the termination-timestamp
 	// annotation and the Drained condition. Without clearing them, a later deletion of the node would read a deadline
 	// already past.
-	if err := clearDrain(ctx, c.kubeClient, c.clock, outdatedNodes...); err != nil {
+	if err := clearDrain(ctx, c.kubeClient, c.clock, lo.Filter(outdatedNodes, func(n *state.StateNode, _ int) bool { return drainRecorded(n) })...); err != nil {
 		if errors.IsConflict(err) {
 			return reconciler.Result{Requeue: true}, nil
 		}

@@ -117,6 +117,8 @@ type Queue struct {
 	terminator *terminator.Terminator
 	// cloudProvider tells whether a source's instance is gone, in which case it isn't drained.
 	cloudProvider cloudprovider.CloudProvider
+	// heldBack are the nodes, by provider ID, whose drain a move gave up, and until when they are not candidates.
+	heldBack map[string]time.Time
 }
 
 // NewQueue creates a queue that will asynchronously orchestrate disruption commands
@@ -130,6 +132,7 @@ func NewQueue(kubeClient client.Client, recorder events.Recorder, cluster *state
 		source:           make(chan event.TypedGenericEvent[*v1.NodeClaim], 10000),
 		ProviderIDToMove: map[string]*Move{},
 		moveByName:       map[string]*Move{},
+		heldBack:         map[string]time.Time{},
 		kubeClient:       kubeClient,
 		recorder:         recorder,
 		cluster:          cluster,
@@ -205,7 +208,14 @@ func (q *Queue) reconcileMove(ctx context.Context, m *Move) (reconcile.Result, e
 			metrics.ReasonLabel:    strings.ToLower(string(m.Reason())),
 			ConsolidationTypeLabel: m.ConsolidationType(),
 		})
-		// The sources the move hasn't deleted are reopened.
+		// The sources the move hasn't deleted are reopened. A source whose drain was given up stays out of disruption
+		// for as long as the drain ran, or the next pass could plan it, evict a few more pods and give up again.
+		if abandoned, ok := abandonedDrain(err); ok {
+			q.holdBack(m.activeSources(), abandoned.timeout)
+			for _, c := range m.activeSources() {
+				DrainsAbandonedTotal.Inc(map[string]string{metrics.ReasonLabel: strings.ToLower(string(m.Reason())), metrics.NodePoolLabel: c.NodePool.Name})
+			}
+		}
 		multiErr := multierr.Combine(err, q.reopen(ctx, m, m.activeSources()...))
 		// Log the error
 		log.FromContext(ctx).Error(multiErr, "failed terminating nodes while executing a disruption command")
@@ -671,6 +681,29 @@ func (q *Queue) completeMove(m *Move) {
 	}
 }
 
+// holdBack keeps sources out of disruption for d.
+func (q *Queue) holdBack(sources []*Candidate, d time.Duration) {
+	q.Lock()
+	defer q.Unlock()
+	for _, c := range sources {
+		q.heldBack[c.ProviderID()] = q.clock.Now().Add(d)
+	}
+}
+
+// HeldBack reports whether a move gave up draining the node recently, so that it is not a candidate.
+func (q *Queue) HeldBack(providerID string) bool {
+	q.RLock()
+	until, ok := q.heldBack[providerID]
+	q.RUnlock()
+	if ok && !q.clock.Now().Before(until) {
+		q.Lock()
+		delete(q.heldBack, providerID)
+		q.Unlock()
+		return false
+	}
+	return ok
+}
+
 func (q *Queue) IsEmpty() bool {
 	q.RLock()
 	defer q.RUnlock()
@@ -679,16 +712,9 @@ func (q *Queue) IsEmpty() bool {
 
 // clearDrain removes what draining a source writes on its NodeClaim, the termination-timestamp annotation and the
 // Drained condition, from the NodeClaims of nodes that are reopened. A NodeClaim that is being deleted keeps both: its
-// deletion owns the drain, and the termination controller reads them. Nodes whose NodeClaim, as cluster state has it,
-// carries neither are skipped without a read.
+// deletion owns the drain, and the termination controller reads them.
 func clearDrain(ctx context.Context, kubeClient client.Client, clk clock.Clock, nodes ...*state.StateNode) error {
-	nodes = lo.Filter(nodes, func(n *state.StateNode, _ int) bool {
-		if n.NodeClaim == nil || !n.NodeClaim.DeletionTimestamp.IsZero() {
-			return false
-		}
-		_, annotated := n.NodeClaim.Annotations[v1.NodeClaimTerminationTimestampAnnotationKey]
-		return annotated || lo.ContainsBy(n.NodeClaim.Status.Conditions, func(c status.Condition) bool { return c.Type == v1.ConditionTypeDrained })
-	})
+	nodes = lo.Filter(nodes, func(n *state.StateNode, _ int) bool { return n.NodeClaim != nil })
 	errs := make([]error, len(nodes))
 	workqueue.ParallelizeUntil(ctx, len(nodes), len(nodes), func(i int) {
 		errs[i] = retry.OnError(retry.DefaultBackoff, errors.IsConflict, func() error {
@@ -715,4 +741,14 @@ func clearDrain(ctx context.Context, kubeClient client.Client, clk clock.Clock, 
 		})
 	})
 	return multierr.Combine(errs...)
+}
+
+// drainRecorded reports whether cluster state's NodeClaim of a node that isn't being deleted carries a drain's record,
+// which clearDrain removes.
+func drainRecorded(n *state.StateNode) bool {
+	if n.NodeClaim == nil || !n.NodeClaim.DeletionTimestamp.IsZero() {
+		return false
+	}
+	_, annotated := n.NodeClaim.Annotations[v1.NodeClaimTerminationTimestampAnnotationKey]
+	return annotated || lo.ContainsBy(n.NodeClaim.Status.Conditions, func(c status.Condition) bool { return c.Type == v1.ConditionTypeDrained })
 }

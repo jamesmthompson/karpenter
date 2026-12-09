@@ -168,7 +168,7 @@ func (ch Checks) predicate(m *Move, filter CandidateFilter, own []Check) []Check
 		CheckSources:      func() Check { return ch.Sources(filter) },
 		CheckBudget:       ch.Budget,
 		CheckLimits:       ch.Limits,
-		CheckDestinations: func() Check { return ch.Destinations(len(m.Launches()) > 0) },
+		CheckDestinations: func() Check { return ch.Destinations(destinationSteps(m)) },
 		CheckPods:         ch.Pods,
 		CheckEmpty:        ch.Empty,
 		CheckBalanced:     ch.Balanced,
