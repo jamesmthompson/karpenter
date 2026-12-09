@@ -40,6 +40,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
+	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
 // consolidatableNodes are n NodeClaims and nodes of the cheapest instance type in nodePool, each with room for 32 CPUs.
@@ -308,6 +309,18 @@ var _ = Describe("A move removes only empty nodes", func() {
 			Expect(queue.GetMoves()).To(BeEmpty())
 			expectReopened(sourceNC, source)
 			Expect(ExpectExists(ctx, env.Client, moved).Spec.NodeName).To(Equal(source.Name))
+		})
+		It("keeps counting a draining source against its NodePool's limits, so reopening it can't take the NodePool over them", func() {
+			nodePool.Spec.Limits = v1.Limits{resources.Node: resource.MustParse("2")}
+			ExpectApplied(ctx, env.Client, nodePool)
+			env.Clock.Step(termination.MinDrainTime)
+			ExpectObjectReconciled(ctx, env.Client, queue, sourceNC)
+			Expect(move.DrainStarted()).To(BeTrue())
+
+			// A pod that fits on neither node goes pending while the source drains.
+			other := test.UnschedulablePod(test.PodOptions{NodeSelector: map[string]string{corev1.LabelInstanceTypeStable: mostExpensiveInstance.Name}})
+			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, other)
+			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(2))
 		})
 		It("removes a source whose instance is gone without draining it", func() {
 			// The node is NotReady and the cloud provider no longer has its instance (the fake has no record of it).

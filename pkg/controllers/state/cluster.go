@@ -915,16 +915,20 @@ func (c *Cluster) matchRepairPolicies(ctx context.Context, node *corev1.Node, ol
 	return matches
 }
 
+// updateNodePoolResources moves a node's capacity in its NodePool's usage from oldNode to newNode. A node counts
+// against its NodePool's limits until it is deleted (StateNode.Deleted), not just while it isn't marked for deletion:
+// a disruption move marks its sources from step 1 through their drain, and a move that stops reopens them, so room a
+// marked node freed could be taken by provisioning and then be over the limit once the node came back.
 func (c *Cluster) updateNodePoolResources(oldNode, newNode *StateNode) {
 	var oldNodePoolName, newNodePoolName string
 	var oldResources, newResources corev1.ResourceList
 	if oldNode != nil && (oldNode.Node != nil || oldNode.NodeClaim != nil) {
 		oldNodePoolName = oldNode.Labels()[v1.NodePoolLabelKey]
-		oldResources = lo.Ternary(oldNode.MarkedForDeletion(), corev1.ResourceList{}, oldNode.Capacity())
+		oldResources = lo.Ternary(oldNode.Deleted(), corev1.ResourceList{}, oldNode.Capacity())
 	}
 	if newNode != nil && (newNode.Node != nil || newNode.NodeClaim != nil) {
 		newNodePoolName = newNode.Labels()[v1.NodePoolLabelKey]
-		newResources = lo.Ternary(newNode.MarkedForDeletion(), corev1.ResourceList{}, newNode.Capacity())
+		newResources = lo.Ternary(newNode.Deleted(), corev1.ResourceList{}, newNode.Capacity())
 	}
 	if len(oldResources) != 0 {
 		oldResources[resources.Node] = resource.MustParse("1")

@@ -237,7 +237,10 @@ NodePools, instance types, daemonsets and topology itself, as every simulation d
   NotReady nodes don't consume the budget either.
 - **limits** (1): the NodePools the move launches in are not over their limits, the check `Provisioner.Create`
   makes before it creates each NodeClaim; and a static NodePool has room under its node limit for the move's static
-  NodeClaims (`RemainingNodeCount`). The queue reserves that room just before it creates them.
+  NodeClaims (`RemainingNodeCount`). The queue reserves that room just before it creates them. A node counts against
+  its NodePool's limits until it is deleted, not only until it is marked for deletion (`Cluster.NodePoolResourcesFor`):
+  a move's sources stay marked through their drain and are reopened if the move stops, so the room they would free
+  is not given to provisioning or to other moves until their NodeClaims are deleted.
 - **destinations** (1, 2): `SimulateScheduling`, the simulation every method plans with, run for the move's current
   sources with the options the move's method planned it with (`Move.simulation`). DRA, PDBs and pending pods are
   handled there, in one place. But only the move's own pods are judged. They must all be placed, on initialized nodes

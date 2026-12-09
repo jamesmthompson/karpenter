@@ -155,7 +155,7 @@ func shadowBudgetRead(s *Reader) {
 }
 
 // shadowPoolUsage recounts, at a replay's read of a NodePool's usage (Reader.onDestinations), the capacity of the
-// NodePool's nodes not marked for deletion, and records a mismatch with the total cluster state keeps (usage, read just
+// NodePool's nodes not deleted, and records a mismatch with the total cluster state keeps (usage, read just
 // before).
 func shadowPoolUsage(s *Reader, pool string, usage corev1.ResourceList) {
 	if !shadowOn.Load() {
@@ -164,7 +164,7 @@ func shadowPoolUsage(s *Reader, pool string, usage corev1.ResourceList) {
 	shadowCompared.Add(1)
 	var recount corev1.ResourceList
 	for _, n := range s.ch.cluster.ListNodes() {
-		if !n.MarkedForDeletion() && n.Labels()[v1.NodePoolLabelKey] == pool {
+		if !n.Deleted() && n.Labels()[v1.NodePoolLabelKey] == pool {
 			recount = resources.MergeInto(recount, n.Capacity())
 		}
 	}

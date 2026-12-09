@@ -652,6 +652,8 @@ var _ = Describe("StaticDrift", func() {
 					// Cascade any deletion of the nodeClaims to the nodes
 					ExpectNodeClaimsCascadeDeletion(ctx, env.Client, cmd.Sources()[0].NodeClaim)
 					ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(cmd.Sources()[0].NodeClaim))
+					// Cluster state sees the node go, as the node informer would: until then it counts against the limit.
+					ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(cmd.Sources()[0].Node))
 				}
 
 				// Verify StateNodePool Has been updated
