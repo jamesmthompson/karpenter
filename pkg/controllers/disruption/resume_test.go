@@ -81,6 +81,17 @@ var _ = Describe("A drain interrupted by a restart", func() {
 		ExpectNotFound(ctx, env.Client, pod)
 		Expect(ExpectExists(ctx, env.Client, nc).DeletionTimestamp.IsZero()).To(BeFalse())
 	})
+	It("checks the drain's destinations again before it evicts more, and reopens the node when a pod has nowhere to go", func() {
+		stuck := bindPodTo(node, map[string]string{deviceLabel: "nowhere"})
+		ExpectPodsStateUpdated(stuck)
+		ExpectSingletonReconciled(ctx, disruptionController)
+		ExpectObjectReconciled(ctx, env.Client, queue, nc)
+		Expect(queue.GetMoves()).To(BeEmpty())
+		expectReopened(nc, node)
+		for _, p := range []*corev1.Pod{pod, stuck} {
+			Expect(ExpectExists(ctx, env.Client, p).DeletionTimestamp.IsZero()).To(BeTrue())
+		}
+	})
 	It("reopens the node and clears the drain's record when its taint is gone", func() {
 		node = ExpectExists(ctx, env.Client, node)
 		node.Spec.Taints = lo.Reject(node.Spec.Taints, func(t corev1.Taint, _ int) bool { return t.MatchTaint(&v1.DisruptedNoScheduleTaint) })

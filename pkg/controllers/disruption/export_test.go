@@ -119,3 +119,6 @@ func (m *Move) ActiveSources() []*Candidate { return m.activeSources() }
 
 // ForgetPlacementRecord drops the move's placement record, so that its next destinations check simulates.
 func (m *Move) ForgetPlacementRecord() { m.setPlacementRecord(nil) }
+
+// SetKubeClient replaces the client the queue writes with, so that a spec can make its writes fail.
+func (q *Queue) SetKubeClient(c client.Client) { q.kubeClient = c }

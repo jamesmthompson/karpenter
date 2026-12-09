@@ -58,7 +58,8 @@ func draining(n *state.StateNode) bool {
 // resume queues a move for each node whose drain a restart interrupted (draining), at step 2: it is marked deleting
 // again, before the pass counts budgets, and the queue goes on draining it and removes it once it is empty. The drain
 // keeps its start (the Drained condition's transition), so the drain timeout counts from it, and its deadline (the
-// annotation). The checks before step 2 passed before the restart, so only the empty check before step 3 runs.
+// annotation). The checks before step 2 (empty and destinations) run again before it evicts more, since the cluster may
+// have changed while no move owned the drain; if one fails, the node is reopened as at any other stop.
 func (q *Queue) resume(ctx context.Context, nodes ...*state.StateNode) {
 	for _, n := range nodes {
 		np := &v1.NodePool{}
@@ -80,7 +81,9 @@ func (q *Queue) resume(ctx context.Context, nodes ...*state.StateNode) {
 		for _, p := range lo.Filter(pods, func(p *corev1.Pod, _ int) bool { return podutils.IsReschedulable(p) }) {
 			m.Actions = append(m.Actions, Action{Kind: UnbindPod, Pod: p, Node: NodeKey(n)})
 		}
-		m.Predicate = []Check{Checks{clock: q.clock, cluster: q.cluster, kubeClient: q.kubeClient, cloudProvider: q.cloudProvider, recorder: q.recorder, queue: q}.Empty()}
+		// The checks the move's actions require; those before step 2 run again before the drain evicts more.
+		m.Predicate = NewChecks(q.clock, q.cluster, q.kubeClient, q.provisioner, q.cloudProvider, q.recorder, q, nil).predicate(m, nil, nil)
+		m.progress.resumed = true
 		cond, _ := lo.Find(n.NodeClaim.Status.Conditions, func(c status.Condition) bool { return c.Type == v1.ConditionTypeDrained })
 		m.progress.drainStart = cond.LastTransitionTime.Time
 		if t, err := time.Parse(time.RFC3339, n.NodeClaim.Annotations[v1.NodeClaimTerminationTimestampAnnotationKey]); err == nil {

@@ -84,6 +84,10 @@ type progress struct {
 	// deadlines are the drain deadlines the queue stamped on the sources' NodeClaims when step 2 started, by provider
 	// ID; a source without one has no deadline.
 	deadlines map[string]*time.Time
+	// resumed: the move resumes a drain a restart interrupted, and its checks before step 2 haven't run again yet.
+	resumed bool
+	// stopped: the move stopped, and the queue is giving its sources back (Queue.finishStop).
+	stopped bool
 }
 
 // deadline is the drain deadline of a source, or nil.
@@ -132,7 +136,9 @@ func abandonedDrain(err error) (*drainAbandonedError, bool) {
 // drainAndRemove runs steps 2 and 3 of a move whose replacements are initialized. It returns nil once no source is
 // left to drain or remove, an unrecoverable error to stop the move, or another error to poll again.
 func (q *Queue) drainAndRemove(ctx context.Context, m *Move) error {
-	if m.progress.drainStart.IsZero() {
+	// A resumed drain runs the checks before step 2 again before it evicts more: the cluster may have changed since
+	// they passed.
+	if m.progress.drainStart.IsZero() || m.progress.resumed {
 		// Pods kube-scheduler bound before it saw the taint are on the node by now, as the termination controller
 		// assumes after its own taint.
 		if wait := termination.MinDrainTime - q.clock.Since(m.progress.closedAt); wait > 0 {
@@ -141,6 +147,9 @@ func (q *Queue) drainAndRemove(ctx context.Context, m *Move) error {
 		if err := m.Check(ctx, nil, StepUnbind); err != nil {
 			return NewUnrecoverableError(err)
 		}
+		m.progress.resumed = false
+	}
+	if m.progress.drainStart.IsZero() {
 		if err := q.startDrain(ctx, m); err != nil {
 			return err
 		}

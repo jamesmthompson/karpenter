@@ -200,6 +200,11 @@ func (q *Queue) reconcileMove(ctx context.Context, m *Move) (reconcile.Result, e
 	ctx = injection.WithControllerName(ctx, q.Name())
 	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues(m.LogValues()...))
 
+	// A move that stopped and couldn't give its sources back retries that, and nothing else: its sources stay in the
+	// queue, so the pass cleanup doesn't take them for a drain a restart interrupted and resume it.
+	if m.progress.stopped {
+		return q.finishStop(ctx, m)
+	}
 	err := q.waitOrTerminate(ctx, m)
 	if err != nil {
 		// If recoverable, re-queue and try again.
@@ -232,9 +237,7 @@ func (q *Queue) reconcileMove(ctx context.Context, m *Move) (reconcile.Result, e
 			reportStopped(q.recorder, m, u.error)
 			q.yieldNextPass(m.activeSources())
 		}
-		multiErr := multierr.Combine(err, q.reopen(ctx, m, m.activeSources()...))
-		// Log the error
-		log.FromContext(ctx).Error(multiErr, "failed terminating nodes while executing a disruption command")
+		log.FromContext(ctx).Error(err, "failed terminating nodes while executing a disruption command")
 	} else {
 		log.FromContext(ctx).V(1).Info("command succeeded")
 		// A move succeeds if it removed a source; it may have given back every source instead.
@@ -245,6 +248,21 @@ func (q *Queue) reconcileMove(ctx context.Context, m *Move) (reconcile.Result, e
 	// A drain given up isn't a launch failure, so it doesn't arm the back-off.
 	if _, abandoned := abandonedDrain(err); m.Reason() == v1.DisruptionReasonDrifted && !abandoned {
 		q.observeDriftOutcome(ctx, m, m.succeeded)
+	}
+	if err != nil {
+		m.progress.stopped = true
+		return q.finishStop(ctx, m)
+	}
+	q.completeMove(m)
+	return reconcile.Result{}, nil
+}
+
+// finishStop gives back the sources of a move that stopped (reopen), and then completes the move. If reopening fails,
+// the move stays in the queue and the queue tries again.
+func (q *Queue) finishStop(ctx context.Context, m *Move) (reconcile.Result, error) {
+	if err := q.reopen(ctx, m, m.activeSources()...); err != nil {
+		log.FromContext(ctx).Error(err, "reopening the sources of a stopped move, retrying")
+		return reconcile.Result{RequeueAfter: queueBaseDelay}, nil
 	}
 	q.completeMove(m)
 	return reconcile.Result{}, nil

@@ -478,7 +478,9 @@ fails on upstream main.
   bound, from when the drain starts, which today is when the NodeClaim is deleted: the queue stamps the annotation
   then. A multi-node move deletes each source as soon as it is empty. After a restart, a source whose drain had
   started and that is still tainted is drained again as a move of its own and marked deleting before budgets are
-  counted; one whose taint is gone is reopened. The NodeClaim's deletionTimestamp is now set when the node is
+  counted, and its checks before step 2 (empty, destinations) run again before it evicts more; one whose taint is gone
+  is reopened. A stopped move that can't reopen its sources (API errors) stays in the queue and retries the reopen, so
+  the next pass doesn't take them for a drain a restart interrupted. The NodeClaim's deletionTimestamp is now set when the node is
   empty, not when the drain starts; `DisruptionTerminating` events and the disruption counters move to the start of
   the drain; the queue counts `NodesDrainedTotal` and sets `Drained` itself, so the termination controller doesn't
   wait `MinDrainTime` a second time; and the termination controller's duration metrics no longer include the drain

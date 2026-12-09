@@ -17,6 +17,9 @@ limitations under the License.
 package disruption_test
 
 import (
+	"context"
+	"fmt"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -94,6 +97,37 @@ func ExpectNodePods(name string) []*corev1.Pod {
 	list := &corev1.PodList{}
 	Expect(env.Client.List(ctx, list)).To(Succeed())
 	return lo.FilterMap(list.Items, func(p corev1.Pod, _ int) (*corev1.Pod, bool) { return &p, p.Spec.NodeName == name })
+}
+
+// writeErrorClient fails every patch, and every status patch, while fail is set: an API brownout for one writer.
+type writeErrorClient struct {
+	client.Client
+	fail *atomic.Bool
+}
+
+var errBrownout = fmt.Errorf("the API server is unavailable")
+
+func (c *writeErrorClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	if c.fail.Load() {
+		return errBrownout
+	}
+	return c.Client.Patch(ctx, obj, patch, opts...)
+}
+
+func (c *writeErrorClient) Status() client.SubResourceWriter {
+	return &writeErrorStatus{SubResourceWriter: c.Client.Status(), fail: c.fail}
+}
+
+type writeErrorStatus struct {
+	client.SubResourceWriter
+	fail *atomic.Bool
+}
+
+func (w *writeErrorStatus) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+	if w.fail.Load() {
+		return errBrownout
+	}
+	return w.SubResourceWriter.Patch(ctx, obj, patch, opts...)
 }
 
 var _ = Describe("A move removes only empty nodes", func() {
@@ -244,6 +278,36 @@ var _ = Describe("A move removes only empty nodes", func() {
 			Expect(lo.Map(candidates, func(c *disruption.Candidate, _ int) string { return c.Name() })).ToNot(ContainElement(source.Name))
 			env.Clock.Step(options.FromContext(ctx).DisruptionDrainTimeout + time.Second)
 			Expect(queue.HeldBack(sourceNC.Status.ProviderID)).To(BeFalse())
+		})
+		It("finishes reopening a source whose drain it gave up when the cleanup failed, and doesn't drain it again", func() {
+			pdb := test.PodDisruptionBudget(test.PDBOptions{Labels: map[string]string{"app": "moved"}, MaxUnavailable: fromInt(1)})
+			env.Clock.Step(termination.MinDrainTime)
+			ExpectObjectReconciled(ctx, env.Client, queue, sourceNC)
+			Expect(move.DrainStarted()).To(BeTrue())
+			ExpectApplied(ctx, env.Client, pdb)
+			pdb.Status = policyv1.PodDisruptionBudgetStatus{ObservedGeneration: pdb.Generation, DisruptionsAllowed: 0, CurrentHealthy: 0, DesiredHealthy: 1, ExpectedPods: 1}
+			Expect(env.Client.Status().Update(ctx, pdb)).To(Succeed())
+			ExpectEvictionsCompleted(move)
+			ExpectObjectReconciled(ctx, env.Client, queue, sourceNC)
+			Expect(queue.GetMoves()).To(HaveLen(1))
+
+			// The drain is given up during an API brownout: the queue can't reopen the source.
+			brownout := &atomic.Bool{}
+			brownout.Store(true)
+			queue.SetKubeClient(&writeErrorClient{Client: env.Client, fail: brownout})
+			DeferCleanup(func() { queue.SetKubeClient(env.Client) })
+			env.Clock.Step(options.FromContext(ctx).DisruptionDrainTimeout + time.Second)
+			ExpectObjectReconciled(ctx, env.Client, queue, sourceNC)
+
+			// The API recovers and the PDB allows the eviction again. The next pass and the queue finish the stop.
+			brownout.Store(false)
+			pdb.Status.DisruptionsAllowed, pdb.Status.CurrentHealthy = 1, 1
+			Expect(env.Client.Status().Update(ctx, pdb)).To(Succeed())
+			ExpectSingletonReconciled(ctx, disruptionController)
+			ExpectObjectReconciled(ctx, env.Client, queue, sourceNC)
+			Expect(queue.GetMoves()).To(BeEmpty())
+			expectReopened(sourceNC, source)
+			Expect(ExpectExists(ctx, env.Client, moved).Spec.NodeName).To(Equal(source.Name))
 		})
 		It("removes a source whose instance is gone without draining it", func() {
 			// The node is NotReady and the cloud provider no longer has its instance (the fake has no record of it).
