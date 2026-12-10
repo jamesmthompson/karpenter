@@ -31,13 +31,14 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
 
 // The destinations check runs its simulation before step 1 and again before step 2, against the cluster as it is.
 var _ = Describe("Destinations before each step", func() {
-	var move *disruption.Move
+	var move *planner.Move
 	var dest *corev1.Node
 
 	BeforeEach(func() {
@@ -68,23 +69,20 @@ var _ = Describe("Destinations before each step", func() {
 		ExpectManualBinding(ctx, env.Client, pods[2], nodes[1])
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
 
-		single := disruption.NewSingleNodeConsolidation(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
-		candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, single.ShouldDisrupt, single.Class(), queue)
-		Expect(err).ToNot(HaveOccurred())
-		moves, err := single.Generate(ctx, map[string]int{nodePool.Name: 10}, candidates...)
+		moves, err := generate(disruption.NewSingleNodeConsolidation(disruption.WithDelay(0)))
 		Expect(err).ToNot(HaveOccurred())
 		Expect(moves).ToNot(BeEmpty())
 		move = moves[0]
 		Expect(move.Sources()).To(HaveLen(1))
 		dest = otherNode(nodes, move.Sources()[0].Name())
 		resetCounters()
-		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		Expect(checkBefore(move, planner.Step1)).To(Succeed())
 		expectCounter("check-runs/destinations", 1)
 	})
 
 	It("replays the planning simulation's record before step 1 and before step 2, simulating neither time", func() {
 		expectCounter("destinations/kept", 1)
-		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		Expect(checkBefore(move, planner.Step1)).To(Succeed())
 		expectCounter("destinations/simulations", 0)
 		expectCounter("destinations/kept", 2)
 	})
@@ -92,14 +90,14 @@ var _ = Describe("Destinations before each step", func() {
 		pod := test.UnschedulablePod(test.PodOptions{NodeSelector: map[string]string{corev1.LabelTopologyZone: "no-such-zone"}})
 		ExpectApplied(ctx, env.Client, pod)
 		ExpectPodsStateUpdated(pod)
-		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		Expect(checkBefore(move, planner.Step1)).To(Succeed())
 		expectCounter("check-runs/destinations", 2)
 	})
 	It("passes again when a pending pod that could compete for the destination appears", func() {
 		pod := test.UnschedulablePod()
 		ExpectApplied(ctx, env.Client, pod)
 		ExpectPodsStateUpdated(pod)
-		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		Expect(checkBefore(move, planner.Step1)).To(Succeed())
 		expectCounter("check-runs/destinations", 2)
 	})
 	It("passes again when a pod binds to the destination and leaves the room the move needs", func() {
@@ -107,7 +105,7 @@ var _ = Describe("Destinations before each step", func() {
 		ExpectApplied(ctx, env.Client, pod)
 		ExpectManualBinding(ctx, env.Client, pod, dest)
 		ExpectPodsStateUpdated(pod)
-		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		Expect(checkBefore(move, planner.Step1)).To(Succeed())
 		expectCounter("check-runs/destinations", 2)
 	})
 	It("agrees with a check on a fresh snapshot, through random changes to the destination and pending pods", func() {
@@ -150,7 +148,7 @@ var _ = Describe("Destinations before each step", func() {
 				ExpectApplied(ctx, env.Client, dest)
 				ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(dest))
 			}
-			_ = move.Check(ctx, nil, disruption.StepLaunch)
+			_ = checkBefore(move, planner.Step1)
 		}
 		expectCounter("check-runs/destinations", 31)
 	})
@@ -159,8 +157,8 @@ var _ = Describe("Destinations before each step", func() {
 		dest.Spec.Taints = append(dest.Spec.Taints, corev1.Taint{Key: "example.com/dedicated", Value: "x", Effect: corev1.TaintEffectNoSchedule})
 		ExpectApplied(ctx, env.Client, dest)
 		ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(dest))
-		err := move.Check(ctx, nil, disruption.StepLaunch)
-		Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckDestinations), "%v", err)
+		err := checkBefore(move, planner.Step1)
+		Expect(planner.StoppedBy(err)).To(Equal(planner.CheckDestinations), "%v", err)
 	})
 })
 
@@ -179,7 +177,7 @@ var _ = Describe("Checks against changes to the move's nodes", func() {
 	var nodePool *v1.NodePool
 	var nodes []*corev1.Node
 	var sourcePods []*corev1.Pod
-	var move *disruption.Move
+	var move *planner.Move
 
 	// setup builds a source node with three pods of 1 CPU and a destination with 5 CPUs holding one do-not-disrupt pod
 	// of 1 CPU, and plans the single-node move that deletes the source.
@@ -214,17 +212,14 @@ var _ = Describe("Checks against changes to the move's nodes", func() {
 		ExpectManualBinding(ctx, env.Client, blocker, nodes[1])
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
 
-		single := disruption.NewSingleNodeConsolidation(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
-		candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, single.ShouldDisrupt, single.Class(), queue)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(candidates).To(HaveLen(1))
-		moves, err := single.Generate(ctx, map[string]int{nodePool.Name: 10}, candidates...)
+		Expect(candidatesOf(disruption.NewSingleNodeConsolidation(disruption.WithDelay(0)))).To(HaveLen(1))
+		moves, err := generate(disruption.NewSingleNodeConsolidation(disruption.WithDelay(0)))
 		Expect(err).ToNot(HaveOccurred())
 		Expect(moves).To(HaveLen(1))
 		move = moves[0]
 		Expect(move.Sources()[0].Name()).To(Equal(nodes[0].Name))
 		resetCounters()
-		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		Expect(checkBefore(move, planner.Step1)).To(Succeed())
 		expectCounter("check-runs/destinations", 1)
 	}
 
@@ -234,7 +229,7 @@ var _ = Describe("Checks against changes to the move's nodes", func() {
 			ExpectDeleted(ctx, env.Client, p)
 			ExpectPodsStateUpdated(p)
 		}
-		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		Expect(checkBefore(move, planner.Step1)).To(Succeed())
 		expectCounter("check-runs/destinations", 2)
 		expectCounter("check-runs/sources", 2)
 		expectCounter("check-runs/balanced", 2)
@@ -242,14 +237,11 @@ var _ = Describe("Checks against changes to the move's nodes", func() {
 	It("scores the move with current prices: a source that became nearly free fails the balanced check", Label("P4.10"), func() {
 		setup(v1.ConsolidationPolicyBalanced, test.PodOptions{})
 		// The move as the controller builds it, whose NodePool totals come from the cluster's cost tracking.
-		single := plannerMethod[*disruption.SingleNodeConsolidation]()
-		candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, single.ShouldDisrupt, single.Class(), queue)
-		Expect(err).ToNot(HaveOccurred())
-		moves, err := single.Generate(ctx, map[string]int{nodePool.Name: 10}, candidates...)
+		moves, err := generate(plannerMethod[*disruption.SingleNodeConsolidation]())
 		Expect(err).ToNot(HaveOccurred())
 		Expect(moves).To(HaveLen(1))
 		move := moves[0]
-		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		Expect(checkBefore(move, planner.Step1)).To(Succeed())
 		prices := lo.Map(mostExpensiveInstance.Offerings, func(o *cloudprovider.Offering, _ int) float64 { return o.Price })
 		DeferCleanup(func() {
 			for i, o := range mostExpensiveInstance.Offerings {
@@ -259,8 +251,8 @@ var _ = Describe("Checks against changes to the move's nodes", func() {
 		for _, o := range mostExpensiveInstance.Offerings {
 			o.Price = 0.000001
 		}
-		err = move.Check(ctx, nil, disruption.StepLaunch)
-		Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckBalanced), "%v", err)
+		err = checkBefore(move, planner.Step1)
+		Expect(planner.StoppedBy(err)).To(Equal(planner.CheckBalanced), "%v", err)
 	})
 	It("stops the move when a destination loses capacity below what the move needs", func() {
 		setup(v1.ConsolidationPolicyWhenEmptyOrUnderutilized, test.PodOptions{})
@@ -268,8 +260,8 @@ var _ = Describe("Checks against changes to the move's nodes", func() {
 		ExpectApplied(ctx, env.Client, big)
 		ExpectManualBinding(ctx, env.Client, big, nodes[1])
 		ExpectPodsStateUpdated(big)
-		err := move.Check(ctx, nil, disruption.StepLaunch)
-		Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckDestinations), "%v", err)
+		err := checkBefore(move, planner.Step1)
+		Expect(planner.StoppedBy(err)).To(Equal(planner.CheckDestinations), "%v", err)
 		expectCounter("check-runs/destinations", 2)
 	})
 	It("passes again when a pod changes in the namespace of the move's topology-spread pods", func() {
@@ -281,7 +273,7 @@ var _ = Describe("Checks against changes to the move's nodes", func() {
 		ExpectApplied(ctx, env.Client, other)
 		ExpectManualBinding(ctx, env.Client, other, nodes[1])
 		ExpectPodsStateUpdated(other)
-		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		Expect(checkBefore(move, planner.Step1)).To(Succeed())
 		expectCounter("check-runs/destinations", 2)
 	})
 })

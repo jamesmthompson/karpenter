@@ -34,6 +34,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
@@ -112,7 +113,7 @@ var _ = Describe("Prediction", func() {
 		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
 	})
 
-	DescribeTable("should consolidate based on predicted workload requests only when the PredictionEnabled feature gate is enabled",
+	DescribeTable("should consolidate based on predicted workload requests only when the PredictionEnabled feature gate is enabled", Label("P1.32"),
 		func(predictionEnabled bool, expectConsolidation bool) {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{PredictionEnabled: new(predictionEnabled)}}))
 			rs := test.ReplicaSet()
@@ -144,18 +145,20 @@ var _ = Describe("Prediction", func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, pod)
 			ExpectManualBinding(ctx, env.Client, pod, node)
 
-			dc := newController()
+			disruptionController = newController()
+
+			dc := disruptionController
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 			ExpectSingletonReconciled(ctx, dc)
 
 			if !expectConsolidation {
-				Expect(queue.GetCommands()).To(BeEmpty())
+				Expect(steps().Moves()).To(BeEmpty())
 				return
 			}
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Replacements).To(HaveLen(1))
-			Expect(cmds[0].Replacements[0].InstanceTypeOptions).To(ContainElement(HaveField("Name", "cheap")))
+			Expect(cmds[0].Launches()).To(HaveLen(1))
+			Expect(cmds[0].Launches()[0].InstanceTypeOptions).To(ContainElement(HaveField("Name", "cheap")))
 		},
 		Entry("gate enabled: predicted 3 CPU doesn't fit on the cheap node", true, false),
 		Entry("gate disabled: prediction ignored, current 1 CPU fits on the cheap node", false, true),
@@ -224,14 +227,15 @@ var _ = Describe("Prediction", func() {
 		ExpectManualBinding(ctx, env.Client, dsPod, node)
 		ExpectManualBinding(ctx, env.Client, workloadPod, node)
 
-		dc := newController()
+		disruptionController = newController()
+		dc := disruptionController
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 		ExpectSingletonReconciled(ctx, dc)
 
-		cmds := queue.GetCommands()
+		cmds := steps().Moves()
 		Expect(cmds).To(HaveLen(1))
-		Expect(cmds[0].Replacements).To(HaveLen(1))
-		Expect(cmds[0].Replacements[0].InstanceTypeOptions).To(ContainElement(HaveField("Name", "cheap")))
+		Expect(cmds[0].Launches()).To(HaveLen(1))
+		Expect(cmds[0].Launches()[0].InstanceTypeOptions).To(ContainElement(HaveField("Name", "cheap")))
 	})
 
 	It("should consolidate more aggressively when VPA predicts lower requests than current", func() {
@@ -267,14 +271,15 @@ var _ = Describe("Prediction", func() {
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, pod)
 		ExpectManualBinding(ctx, env.Client, pod, node)
 
-		dc := newController()
+		disruptionController = newController()
+		dc := disruptionController
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 		ExpectSingletonReconciled(ctx, dc)
 
-		cmds := queue.GetCommands()
+		cmds := steps().Moves()
 		Expect(cmds).To(HaveLen(1))
-		Expect(cmds[0].Replacements).To(HaveLen(1))
-		Expect(cmds[0].Replacements[0].InstanceTypeOptions).To(ContainElement(HaveField("Name", "cheap")))
+		Expect(cmds[0].Launches()).To(HaveLen(1))
+		Expect(cmds[0].Launches()[0].InstanceTypeOptions).To(ContainElement(HaveField("Name", "cheap")))
 	})
 
 	It("should use current requests for pods without predictions and predicted requests for those with", func() {
@@ -329,11 +334,12 @@ var _ = Describe("Prediction", func() {
 		ExpectManualBinding(ctx, env.Client, podA, node)
 		ExpectManualBinding(ctx, env.Client, podB, node)
 
-		dc := newController()
+		disruptionController = newController()
+		dc := disruptionController
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 		ExpectSingletonReconciled(ctx, dc)
 
-		Expect(queue.GetCommands()).To(BeEmpty())
+		Expect(steps().Moves()).To(BeEmpty())
 	})
 
 	It("should replace a drifted node using predicted requests for replacement node sizing", func() {
@@ -371,18 +377,20 @@ var _ = Describe("Prediction", func() {
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, pod)
 		ExpectManualBinding(ctx, env.Client, pod, node)
 
-		dc := newController()
+		disruptionController = newController()
+		dc := disruptionController
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 		ExpectSingletonReconciled(ctx, dc)
 
-		// Drift should produce a replacement command using the expensive instance
+		// Drift should produce a replacement command using the expensive instance. Drift runs on upstream's path
+		// until it is ported to the planner.
 		cmds := queue.GetCommands()
 		Expect(cmds).To(HaveLen(1))
 		Expect(cmds[0].Replacements).To(HaveLen(1))
 		Expect(cmds[0].Replacements[0].InstanceTypeOptions).To(ContainElement(HaveField("Name", "expensive")))
 	})
 
-	It("should wait for the prediction store to hydrate before disrupting when the PredictionEnabled feature gate is enabled", func() {
+	It("should wait for the prediction store to hydrate before disrupting when the PredictionEnabled feature gate is enabled", Label("P2.18"), func() {
 		hydrationStore := prediction.NewStore(env.Client)
 		hydrationProv := provisioning.NewProvisioner(env.Client, recorder, cloudProvider, cluster, env.Clock, draController, virtualpods.NewVirtualPodCache(env.Client), hydrationStore)
 
@@ -403,7 +411,11 @@ var _ = Describe("Prediction", func() {
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, pod)
 		ExpectManualBinding(ctx, env.Client, pod, node)
 
-		dc := disruption.NewController(ctx, env.Clock, env.Client, hydrationProv, cloudProvider, recorder, cluster, queue, clusterCost, disruption.WithMethods(NewMethodsWithNopValidator()...), noWait())
+		// The controller's own executor plans through hydrationProv.
+
+		disruptionController = disruption.NewController(ctx, env.Clock, env.Client, hydrationProv, cloudProvider, recorder, cluster, queue, clusterCost, disruption.WithMethods(NewMethodsWithNopValidator()...), noWait())
+
+		dc := disruptionController
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 
 		wg := sync.WaitGroup{}
@@ -413,12 +425,12 @@ var _ = Describe("Prediction", func() {
 			defer wg.Done()
 			ExpectSingletonReconciled(ctx, dc)
 		}()
-		Consistently(func() []*disruption.Command { return queue.GetCommands() }, 200*time.Millisecond).Should(BeEmpty())
+		Consistently(func() []*planner.Move { return steps().Moves() }, 200*time.Millisecond).Should(BeEmpty())
 
 		hydrationStore.MarkHydrated()
 		wg.Wait()
 
-		Expect(queue.GetCommands()).To(HaveLen(1))
+		Expect(steps().Moves()).To(HaveLen(1))
 	})
 
 	It("should remove taints left by a previous disruption action while waiting for the prediction store to hydrate", func() {
@@ -428,7 +440,9 @@ var _ = Describe("Prediction", func() {
 		node.Spec.Taints = append(node.Spec.Taints, v1.DisruptedNoScheduleTaint)
 		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDisruptionReason)
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
-		dc := disruption.NewController(ctx, env.Clock, env.Client, hydrationProv, cloudProvider, recorder, cluster, queue, clusterCost, disruption.WithMethods(NewMethodsWithNopValidator()...), noWait())
+		// The controller's own executor plans through hydrationProv.
+		disruptionController = disruption.NewController(ctx, env.Clock, env.Client, hydrationProv, cloudProvider, recorder, cluster, queue, clusterCost, disruption.WithMethods(NewMethodsWithNopValidator()...), noWait())
+		dc := disruptionController
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 
 		reconcileCtx, cancel := context.WithCancel(ctx)
@@ -450,6 +464,6 @@ var _ = Describe("Prediction", func() {
 
 		cancel()
 		wg.Wait()
-		Expect(queue.GetCommands()).To(BeEmpty())
+		Expect(steps().Moves()).To(BeEmpty())
 	})
 })

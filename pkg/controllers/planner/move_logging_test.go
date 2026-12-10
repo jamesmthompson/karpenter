@@ -14,11 +14,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package disruption
+package planner
 
 import (
-	. "github.com/onsi/ginkgo/v2"
+	"github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -38,8 +39,8 @@ const (
 	floatComparisonDelta = 0.001
 )
 
-var _ = Describe("Command.EstimatedSavings", func() {
-	It("sums the cost of multiple replacement NodeClaims", func() {
+var _ = ginkgo.Describe("Move.Savings", func() {
+	ginkgo.It("sums the cost of multiple replacement NodeClaims", func() {
 		// This test verifies that EstimatedSavings correctly sums costs from multiple
 		// replacement NodeClaims. While current consolidation is 1->1, this future-proofs
 		// for potential N->M consolidation scenarios.
@@ -95,7 +96,7 @@ var _ = Describe("Command.EstimatedSavings", func() {
 		Expect(savings).To(BeNumerically("~", expectedSavings, floatComparisonDelta), "verifying multi-NodeClaim cost summing")
 	})
 
-	It("only considers offerings valid for an on-demand-only NodePool", func() {
+	ginkgo.It("only considers offerings valid for an on-demand-only NodePool", func() {
 		// This test verifies that EstimatedSavings only considers offerings that are valid for the NodePool under
 		// consideration (e.g. on-demand-only NodePool)
 		candidate := mockCandidate("node-1")
@@ -162,7 +163,7 @@ var _ = Describe("Command.EstimatedSavings", func() {
 		Expect(savings).To(BeNumerically("~", expectedSavings, floatComparisonDelta))
 	})
 
-	It("applies non-capacity-type requirements such as zone", func() {
+	ginkgo.It("applies non-capacity-type requirements such as zone", func() {
 		// Verifies EstimatedSavings filters AZ requirements properly
 		candidate := mockCandidate("node-1")
 		candidate.instanceType = fake.NewInstanceType("source-type",
@@ -228,7 +229,7 @@ var _ = Describe("Command.EstimatedSavings", func() {
 		Expect(savings).To(BeNumerically("~", expectedSavings, floatComparisonDelta), "compatible filter must apply to non-capacity-type requirements")
 	})
 
-	It("keeps every legal offering when capacity type is unrestricted", func() {
+	ginkgo.It("keeps every legal offering when capacity type is unrestricted", func() {
 		// Negative control such that we consider all offerings for NodePool with no capacity-type restriction
 		candidate := mockCandidate("node-1")
 		candidate.instanceType = fake.NewInstanceType("source-type",
@@ -293,7 +294,7 @@ var _ = Describe("Command.EstimatedSavings", func() {
 		Expect(savings).To(BeNumerically("~", expectedSavings, floatComparisonDelta), "fix must not exclude legal offerings")
 	})
 
-	It("handles edge cases", func() {
+	ginkgo.It("handles edge cases", func() {
 		tests := []struct {
 			name            string
 			cmd             *Move
@@ -353,15 +354,15 @@ var _ = Describe("Command.EstimatedSavings", func() {
 		}
 
 		for _, tt := range tests {
-			By(tt.name)
+			ginkgo.By(tt.name)
 			savings := tt.cmd.Savings()
 			Expect(savings).To(BeNumerically("~", tt.expectedSavings, floatComparisonDelta), tt.name)
 		}
 	})
 })
 
-var _ = Describe("Command.String", func() {
-	It("formats commands", func() {
+var _ = ginkgo.Describe("Move.String", func() {
+	ginkgo.It("formats commands", func() {
 		tests := []struct {
 			name     string
 			cmd      *Move
@@ -410,12 +411,41 @@ var _ = Describe("Command.String", func() {
 		}
 
 		for _, tt := range tests {
-			By(tt.name)
+			ginkgo.By(tt.name)
 			result := tt.cmd.String()
 			Expect(result).To(Equal(tt.expected), tt.name)
 		}
 	})
 })
+
+// testMove is a move a test builds by hand: it removes Candidates, and each replacement launches its NodeClaim, or
+// the simulation's NodeClaim at the same index.
+type testMove struct {
+	Results      scheduling.Results
+	Candidates   []*Candidate
+	Replacements []*Replacement
+}
+
+// Replacement is a NodeClaim a testMove launches.
+type Replacement struct{ NodeClaim *scheduling.NodeClaim }
+
+func (t testMove) build() *Move {
+	m := &Move{}
+	for _, c := range t.Candidates {
+		m.Actions = append(m.Actions, Action{Kind: CloseNode, Source: c})
+	}
+	for i, r := range t.Replacements {
+		nc := r.NodeClaim
+		if nc == nil && i < len(t.Results.NewNodeClaims) {
+			nc = t.Results.NewNodeClaims[i]
+		}
+		m.Actions = append(m.Actions, Action{Kind: AddNode, Launch: &Launch{NodeClaim: lo.Ternary(nc == nil, &scheduling.NodeClaim{}, nc)}})
+	}
+	for _, c := range t.Candidates {
+		m.Actions = append(m.Actions, Action{Kind: RemoveNode, Source: c})
+	}
+	return m
+}
 
 func mockCandidate(name string) *Candidate {
 	return &Candidate{
@@ -429,8 +459,8 @@ func mockCandidate(name string) *Candidate {
 	}
 }
 
-var _ = Describe("Command.LogValues", func() {
-	It("sums pod-count across candidates", func() {
+var _ = ginkgo.Describe("Move.LogValues", func() {
+	ginkgo.It("sums pod-count across candidates", func() {
 		// Create candidates with different numbers of reschedulable pods
 		c1 := mockCandidate("node-1")
 		c1.NodeClaim = &v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: "nc-1"}}
@@ -467,8 +497,8 @@ var _ = Describe("Command.LogValues", func() {
 	})
 })
 
-var _ = Describe("ConsolidationCandidate event", func() {
-	It("publishes one event for the Node and one for the NodeClaim", Label("P0.7"), func() {
+var _ = ginkgo.Describe("ConsolidationCandidate event", func() {
+	ginkgo.It("publishes one event for the Node and one for the NodeClaim", ginkgo.Label("P0.7"), func() {
 		recorder := test.NewEventRecorder()
 
 		// Create a mock candidate with Node and NodeClaim
@@ -508,24 +538,24 @@ var _ = Describe("ConsolidationCandidate event", func() {
 	})
 })
 
-var _ = Describe("launchCapacityType", func() {
+var _ = ginkgo.Describe("launchCapacityType", func() {
 	const onDemandAlt = "on-demand-alt"
-	BeforeEach(func() {
+	ginkgo.BeforeEach(func() {
 		Expect(cloudprovider.SetCapacityTypeClassResolver(cloudprovider.DefaultCapacityTypeClasses.With(cloudprovider.CapacityTypeClasses{
 			onDemandAlt: cloudprovider.CapacityTypeClassOnDemand,
 		}))).To(Succeed())
-		DeferCleanup(test.ResetCapacityTypeClasses)
+		ginkgo.DeferCleanup(test.ResetCapacityTypeClasses)
 	})
-	DescribeTable("picks the launch capacity type",
+	ginkgo.DescribeTable("picks the launch capacity type",
 		func(allowed []string, expected string) {
 			requirement := pkgscheduling.NewRequirement(v1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, allowed...)
 			Expect(launchCapacityType(requirement)).To(Equal(expected))
 		},
-		Entry("reserved first", []string{v1.CapacityTypeReserved, v1.CapacityTypeSpot, v1.CapacityTypeOnDemand}, v1.CapacityTypeReserved),
-		Entry("spot before on-demand", []string{v1.CapacityTypeSpot, v1.CapacityTypeOnDemand}, v1.CapacityTypeSpot),
-		Entry("on-demand only", []string{v1.CapacityTypeOnDemand}, v1.CapacityTypeOnDemand),
-		Entry("an additional on-demand class capacity type", []string{onDemandAlt}, onDemandAlt),
-		Entry("more than one on-demand class capacity type", []string{v1.CapacityTypeOnDemand, onDemandAlt}, string(cloudprovider.CapacityTypeClassOnDemand)),
-		Entry("spot before an additional on-demand class capacity type", []string{v1.CapacityTypeSpot, onDemandAlt}, v1.CapacityTypeSpot),
+		ginkgo.Entry("reserved first", []string{v1.CapacityTypeReserved, v1.CapacityTypeSpot, v1.CapacityTypeOnDemand}, v1.CapacityTypeReserved),
+		ginkgo.Entry("spot before on-demand", []string{v1.CapacityTypeSpot, v1.CapacityTypeOnDemand}, v1.CapacityTypeSpot),
+		ginkgo.Entry("on-demand only", []string{v1.CapacityTypeOnDemand}, v1.CapacityTypeOnDemand),
+		ginkgo.Entry("an additional on-demand class capacity type", []string{onDemandAlt}, onDemandAlt),
+		ginkgo.Entry("more than one on-demand class capacity type", []string{v1.CapacityTypeOnDemand, onDemandAlt}, string(cloudprovider.CapacityTypeClassOnDemand)),
+		ginkgo.Entry("spot before an additional on-demand class capacity type", []string{v1.CapacityTypeSpot, onDemandAlt}, v1.CapacityTypeSpot),
 	)
 })

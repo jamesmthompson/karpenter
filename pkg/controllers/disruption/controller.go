@@ -145,6 +145,13 @@ func NewRounds(cluster *state.Cluster, methodOpts ...option.Function[MethodOptio
 	return planner.Rounds{First: []planner.Method{
 		// Delete empty nodes across all consolidation policies (WhenEmpty, WhenEmptyOrUnderutilized, Balanced).
 		NewEmptiness(cluster, methodOpts...),
+	}, Second: []planner.Method{
+		// Consolidate several nodes at once, to reduce pod churn,
+		NewMultiNodeConsolidation(methodOpts...),
+		// then one at a time,
+		NewSingleNodeConsolidation(methodOpts...),
+		// and pairs that multi-node's prefixes miss.
+		NewPairConsolidation(methodOpts...),
 	}}
 }
 
@@ -163,10 +170,6 @@ func NewMethods(ctx context.Context, clk clock.Clock, cluster *state.Cluster, ku
 		NewStaticDrift(cluster, provisioner, cp, recorder, queue.backoff),
 		// Terminate any NodeClaims that have drifted from provisioning specifications, allowing the pods to reschedule.
 		NewDrift(kubeClient, cluster, provisioner, recorder, clk, queue.backoff),
-		// Attempt to identify multiple NodeClaims that we can consolidate simultaneously to reduce pod churn
-		NewMultiNodeConsolidation(c),
-		// And finally fall back our single NodeClaim consolidation to further reduce cluster cost.
-		NewSingleNodeConsolidation(c),
 	}...)
 }
 

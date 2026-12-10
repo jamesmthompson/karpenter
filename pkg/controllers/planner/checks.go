@@ -300,9 +300,9 @@ func StoppedBy(err error) string {
 	return ""
 }
 
-// runChecks runs the move's checks before step s, reading through r, and returns a *StopError for the first that
+// RunChecks runs the move's checks before step s, reading through r, and returns a *StopError for the first that
 // fails, or the error of one that couldn't read the cluster.
-func runChecks(ctx context.Context, r *Reader, m *Move, s Step) error {
+func RunChecks(ctx context.Context, r *Reader, m *Move, s Step) error {
 	for _, c := range m.Checks() {
 		if !c.RunsBefore(s) {
 			continue

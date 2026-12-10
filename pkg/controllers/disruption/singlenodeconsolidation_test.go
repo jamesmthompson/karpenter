@@ -28,17 +28,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
-	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
+	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
-	"sigs.k8s.io/karpenter/pkg/utils/pdb"
 )
 
 var nodePool1, nodePool2, nodePool3 *v1.NodePool
 var consolidation *disruption.SingleNodeConsolidation
-var nodePoolMap map[string]*v1.NodePool
-var nodePoolInstanceTypeMap map[string]map[string]*cloudprovider.InstanceType
 
 var _ = Describe("SingleNodeConsolidation", func() {
 	BeforeEach(func() {
@@ -77,31 +75,17 @@ var _ = Describe("SingleNodeConsolidation", func() {
 		})
 		ExpectApplied(ctx, env.Client, nodePool1, nodePool2, nodePool3)
 
-		// Set up NodePool maps for candidate creation
-		nodePoolMap = map[string]*v1.NodePool{
-			nodePool1.Name: nodePool1,
-			nodePool2.Name: nodePool2,
-			nodePool3.Name: nodePool3,
-		}
-		nodePoolInstanceTypeMap = map[string]map[string]*cloudprovider.InstanceType{
-			nodePool1.Name: {leastExpensiveInstance.Name: leastExpensiveInstance},
-			nodePool2.Name: {leastExpensiveInstance.Name: leastExpensiveInstance},
-			nodePool3.Name: {leastExpensiveInstance.Name: leastExpensiveInstance},
-		}
-
-		// Create a single node consolidation controller
-		c := disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
-		consolidation = disruption.NewSingleNodeConsolidation(c)
+		// Create a single node consolidation method
+		consolidation = disruption.NewSingleNodeConsolidation(disruption.WithDelay(0))
 	})
 
 	AfterEach(func() {
-		disruption.SingleNodeConsolidationTimeoutDuration = 3 * time.Minute
 		env.Clock.SetTime(time.Now())
 		ExpectCleanedUp(ctx, env.Client)
 	})
 
 	Context("Candidate Shuffling", func() {
-		It("should sort candidates by savings ratio descending", func() {
+		It("should sort candidates by savings ratio descending", Label("P4.6"), func() {
 			candidates, err := createCandidates(1.0, 3)
 			Expect(err).To(BeNil())
 
@@ -116,18 +100,29 @@ var _ = Describe("SingleNodeConsolidation", func() {
 			}
 		})
 
-		It("should prioritize nodepools that timed out in previous runs", func() {
-			candidates, err := createCandidates(1.0, 3)
-			Expect(err).To(BeNil())
+		It("should prioritize nodepools that timed out in previous runs", Label("P4.6"), func() {
+			// The planner resumes a search where the time budget stopped it (planner.Each), rather than keeping the
+			// NodePools it didn't reach: the next pass starts at the candidate, and so the NodePool, it stopped at.
+			createBlockedCandidates(2)
+			memory := planner.NewMemory()
+			ps := budgetedPass(8*time.Second, memory)
+			_, err := ps.Generate(ctx, consolidation, nil)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(ps.StoppedIn()).To(Equal([]string{"single"}))
+			first := triedInOrder()
+			Expect(first).ToNot(BeEmpty())
+			Expect(len(first)).To(BeNumerically("<", 6), "the time budget stops the search partway")
 
-			consolidation.PreviouslyUnseenNodePools.Insert(nodePool2.Name)
-			sortedCandidates := consolidation.SortCandidates(ctx, candidates)
-
-			Expect(sortedCandidates).To(HaveLen(9))
-			Expect(sortedCandidates[0].NodePool.Name).To(Equal(nodePool2.Name))
+			recorder.Reset()
+			_, err = planner.NewPass(disruptionController.Executor().Reader(), recorder, memory).Generate(ctx, consolidation, nil)
+			Expect(err).ToNot(HaveOccurred())
+			order := consolidation.SortCandidates(ctx, candidatesOf(consolidation))
+			next := triedInOrder()
+			Expect(next).ToNot(BeEmpty())
+			Expect(next[0]).To(Equal(order[len(first)].Name()), "the next pass starts where the budget stopped")
 		})
 
-		It("should sort candidates by savings ratio with different disruption costs", func() {
+		It("should sort candidates by savings ratio with different disruption costs", Label("P4.6"), func() {
 			// Create candidates and assign different RescheduleDisruptionCost values
 			// to verify savings ratio ordering (price/RescheduleDisruptionCost descending)
 			candidates1, err := createCandidates(1.0, 1)
@@ -170,51 +165,78 @@ var _ = Describe("SingleNodeConsolidation", func() {
 		})
 
 		It("should reset timed out nodepools when all nodepools are evaluated", func() {
-			// Create candidates from different nodepools
-			candidates, err := createCandidates(1.0, 1)
-			Expect(err).To(BeNil())
-
-			// Mark nodePool2 as timed out
-			consolidation.PreviouslyUnseenNodePools.Insert(nodePool2.Name)
-			// Create a budget mapping that allows all disruptions
-			budgetMapping := map[string]int{
-				nodePool1.Name: 1,
-				nodePool2.Name: 1,
-				nodePool3.Name: 1,
+			// A search that reaches the end has no resume point: the next pass starts at the first candidate again.
+			createBlockedCandidates(1)
+			memory := planner.NewMemory()
+			for range 2 {
+				recorder.Reset()
+				_, err := planner.NewPass(disruptionController.Executor().Reader(), recorder, memory).Generate(ctx, consolidation, nil)
+				Expect(err).ToNot(HaveOccurred())
+				order := consolidation.SortCandidates(ctx, candidatesOf(consolidation))
+				Expect(triedInOrder()).To(Equal(lo.Map(order, func(c *planner.Candidate, _ int) string { return c.Name() })))
+				// The candidates change, so the method doesn't skip the next pass as having found nothing.
+				cluster.MarkUnconsolidated()
 			}
-
-			// Call ComputeCommand which should process all nodepools
-			_, _ = consolidation.ComputeCommands(ctx, budgetMapping, candidates...)
-
-			// Verify nodePool2 is no longer marked as timed out
-			Expect(consolidation.PreviouslyUnseenNodePools.Has(nodePool2.Name)).To(BeFalse())
 		})
 
-		It("should mark nodepools as timed out when timeout occurs", func() {
-			disruption.SingleNodeConsolidationTimeoutDuration = -5 * time.Second
+		It("should mark nodepools as unseen when the generation budget runs out", func() {
 			// Create many candidates to trigger timeout
-			candidates, err := createCandidates(1.0, 10)
+			_, err := createCandidates(1.0, 10)
 			Expect(err).To(BeNil())
 
-			// Create a budget mapping that allows all disruptions
-			budgetMapping := map[string]int{
-				nodePool1.Name: 30,
-				nodePool2.Name: 30,
-				nodePool3.Name: 30,
-			}
-
-			_, _ = consolidation.ComputeCommands(ctx, budgetMapping, candidates...)
-
-			// Verify all nodepools are marked as timed out
-			// since we timed out before processing any candidates
-			Expect(consolidation.PreviouslyUnseenNodePools.Has(nodePool1.Name)).To(BeTrue())
-			Expect(consolidation.PreviouslyUnseenNodePools.Has(nodePool2.Name)).To(BeTrue())
-			Expect(consolidation.PreviouslyUnseenNodePools.Has(nodePool3.Name)).To(BeTrue())
+			// The budget is spent before the method starts: it doesn't generate, and the pass records it as not reached,
+			// so a later pass tries every candidate.
+			ps := budgetedPass(0, planner.NewMemory())
+			w := &generations{Method: consolidation}
+			_, err = ps.Generate(ctx, w, nil)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(w.n).To(BeZero())
+			Expect(ps.NotReached()).To(Equal([]string{"single"}))
 		})
 	})
 })
 
-func createCandidates(disruptionCost float64, nodesPerNodePool ...int) ([]*disruption.Candidate, error) {
+// createBlockedCandidates creates n nodes in each NodePool, each with a pod no other node can take and no cheaper node
+// can hold, so single-node consolidation tries each and publishes why it can't consolidate it.
+func createBlockedCandidates(n int) {
+	GinkgoHelper()
+	for _, nodePool := range []*v1.NodePool{nodePool1, nodePool2, nodePool3} {
+		for range n {
+			nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Labels: map[string]string{
+						v1.NodePoolLabelKey:            nodePool.Name,
+						corev1.LabelInstanceTypeStable: leastExpensiveInstance.Name,
+						v1.CapacityTypeLabelKey:        leastExpensiveOffering.Requirements.Get(v1.CapacityTypeLabelKey).Any(),
+						corev1.LabelTopologyZone:       leastExpensiveOffering.Requirements.Get(corev1.LabelTopologyZone).Any(),
+					},
+				},
+				Status: v1.NodeClaimStatus{
+					Allocatable: map[corev1.ResourceName]resource.Quantity{corev1.ResourceCPU: resource.MustParse("32"), corev1.ResourcePods: resource.MustParse("100")},
+				},
+			})
+			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
+			pod := replicaSetPod()
+			pod.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("20")}
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, pod)
+			ExpectManualBinding(ctx, env.Client, pod, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+		}
+	}
+}
+
+// triedInOrder are the nodes single-node consolidation published it couldn't consolidate, in order.
+func triedInOrder() []string {
+	var out []string
+	recorder.ForEachEvent(func(evt events.Event) {
+		if n, ok := evt.InvolvedObject.(*corev1.Node); ok && evt.Reason == events.Unconsolidatable {
+			out = append(out, n.Name)
+		}
+	})
+	return out
+}
+
+func createCandidates(disruptionCost float64, nodesPerNodePool ...int) ([]*planner.Candidate, error) {
 	// Default to 3 nodes per nodepool if not specified
 	numNodesPerNodePool := 3
 	if len(nodesPerNodePool) > 0 && nodesPerNodePool[0] > 0 {
@@ -255,29 +277,14 @@ func createCandidates(disruptionCost float64, nodesPerNodePool ...int) ([]*disru
 		}
 	}
 
-	limits, err := pdb.NewLimits(ctx, env.Client)
+	all, err := disruptionController.Executor().Reader().Candidates(ctx, planner.Graceful)
 	if err != nil {
 		return nil, err
 	}
-
-	return lo.Map(nodeClaims, func(nodeClaim *v1.NodeClaim, _ int) *disruption.Candidate {
-		stateNode := ExpectStateNodeExistsForNodeClaim(cluster, nodeClaim)
-		candidate, err := disruption.NewCandidate(
-			ctx,
-			env.Client,
-			recorder,
-			env.Clock,
-			stateNode,
-			limits,
-			nodePoolMap,
-			nodePoolInstanceTypeMap,
-			queue,
-			disruption.GracefulDisruptionClass,
-		)
-		if err != nil {
-			return nil
-		}
-		candidate.DisruptionCost = disruptionCost
-		return candidate
-	}), nil
+	names := lo.SliceToMap(nodeClaims, func(nc *v1.NodeClaim) (string, bool) { return nc.Name, true })
+	out := lo.Filter(all, func(c *planner.Candidate, _ int) bool { return names[c.NodeClaim.Name] })
+	for _, c := range out {
+		c.DisruptionCost = disruptionCost
+	}
+	return out, nil
 }

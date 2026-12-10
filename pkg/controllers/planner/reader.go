@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
+	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/state/cost"
 	disruptionutils "sigs.k8s.io/karpenter/pkg/utils/disruption"
 	nodepoolutils "sigs.k8s.io/karpenter/pkg/utils/nodepool"
@@ -206,6 +207,21 @@ func (r *Reader) nodes() state.StateNodes {
 	nodes := r.Cluster.ListNodes()
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].ProviderID() < nodes[j].ProviderID() })
 	return nodes
+}
+
+// InstanceTypes are the instance types the cloud provider offers the NodePool that its requirements allow.
+func (r *Reader) InstanceTypes(ctx context.Context, np *v1.NodePool) ([]*cloudprovider.InstanceType, error) {
+	its, err := r.CloudProvider.GetInstanceTypes(ctx, np)
+	if err != nil {
+		return nil, err
+	}
+	reqs := scheduling.NewNodeSelectorRequirementsWithMinValues(np.Spec.Template.Spec.Requirements...)
+	return lo.Filter(its, func(it *cloudprovider.InstanceType, _ int) bool { return it.Requirements.Compatible(reqs) == nil }), nil
+}
+
+// InZone is the requirement of a zone, to narrow offerings with.
+func InZone(zone string) scheduling.Requirements {
+	return scheduling.NewRequirements(scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, zone))
 }
 
 // NodePools returns the managed NodePools by name.

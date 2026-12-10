@@ -17,8 +17,6 @@ limitations under the License.
 package disruption
 
 import (
-	"errors"
-
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
@@ -39,63 +37,6 @@ const (
 	// floatComparisonDelta is the tolerance for floating point comparisons in tests
 	floatComparisonDelta = 0.001
 )
-
-var _ = Describe("getValidationFailureReason", func() {
-	It("maps validation errors to metric reasons", func() {
-		tests := []struct {
-			name     string
-			err      error
-			expected string
-		}{
-			{
-				name:     "nil error",
-				err:      nil,
-				expected: "unknown",
-			},
-			{
-				name:     "non-validation error",
-				err:      errors.New("some other error"),
-				expected: "unknown",
-			},
-			{
-				name:     "budget error - nominated",
-				err:      NewBudgetValidationError(errors.New("a candidate was nominated during validation")),
-				expected: "budget",
-			},
-			{
-				name:     "budget error - budget",
-				err:      NewBudgetValidationError(errors.New("can no longer be disrupted without violating budgets")),
-				expected: "budget",
-			},
-			{
-				name:     "scheduling error",
-				err:      NewSchedulingValidationError(errors.New("scheduling simulation produced new results")),
-				expected: "scheduling",
-			},
-			{
-				name:     "churn error - no longer valid",
-				err:      NewChurnValidationError(errors.New("candidates are no longer valid")),
-				expected: "churn",
-			},
-			{
-				name:     "churn error - churn",
-				err:      NewChurnValidationError(errors.New("pod churn detected")),
-				expected: "churn",
-			},
-			{
-				name:     "generic validation error",
-				err:      NewValidationError(errors.New("something unexpected")),
-				expected: "unknown",
-			},
-		}
-
-		for _, tt := range tests {
-			By(tt.name)
-			result := getValidationFailureReason(tt.err)
-			Expect(result).To(Equal(tt.expected), tt.name)
-		}
-	})
-})
 
 var _ = Describe("Command.EstimatedSavings", func() {
 	It("sums the cost of multiple replacement NodeClaims", func() {

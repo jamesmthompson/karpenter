@@ -79,7 +79,7 @@ func (p *Plan) Allows(ctx context.Context, sources ...*Candidate) bool {
 			return false
 		}
 	}
-	return p.ownChecksPass(ctx, m)
+	return p.ownChecksPass(ctx, m, true)
 }
 
 // Covered returns, in order, the candidates the budget left in the pass covers together: each is kept if the budget
@@ -105,6 +105,25 @@ func (p *Plan) Covered(_ context.Context, cs []*Candidate) []*Candidate {
 // the plan took the move. The sources, destinations and empty checks run only before the steps: the move was just
 // planned from the sources and the simulation.
 func (p *Plan) Add(ctx context.Context, m *Move) bool {
+	if !p.judge(ctx, m, true) {
+		return false
+	}
+	if isBalanced(m) {
+		for _, c := range m.Sources() {
+			p.pass.recorder.Publish(disruptionevents.ConsolidationCandidate(c.Node, c.NodeClaim, m.StringForNode(c), m.Savings())...)
+		}
+	}
+	p.budgets.charge(m.Sources())
+	p.moves = append(p.moves, m)
+	return true
+}
+
+// Takes reports whether Add would take the move now, by the same checks, publishing and charging nothing. A search
+// that compares moves before it chooses one (multi-node consolidation's) calls it, then adds the one it chooses.
+func (p *Plan) Takes(ctx context.Context, m *Move) bool { return p.judge(ctx, m, false) }
+
+// judge runs the checks Add runs on m, publishing their events and recording the Balanced scores if publish.
+func (p *Plan) judge(ctx context.Context, m *Move, publish bool) bool {
 	p.own(m)
 	m.CreatedAt = p.pass.reader.Clock.Now()
 	if err := p.budgets.covers(m.Sources(), p.facts.Budget()); err != nil {
@@ -121,32 +140,31 @@ func (p *Plan) Add(ctx context.Context, m *Move) bool {
 	if isBalanced(m) {
 		totals := p.balancedTotals(ctx)
 		approved, scores, lowest := balancedVerdict(m.Savings(), m.Sources(), totals)
-		logScores(ctx, m, scores, totals)
 		m.Score = lowest
-		p.publishApproved(m, scores)
-		recordScores(m, scores)
+		if publish {
+			logScores(ctx, m, scores, totals)
+			p.publishApproved(m, scores)
+			recordScores(m, scores)
+		}
 		if !approved {
 			return false
 		}
 	}
-	if !p.ownChecksPass(ctx, m) {
-		return false
-	}
-	if isBalanced(m) {
-		for _, c := range m.Sources() {
-			p.pass.recorder.Publish(disruptionevents.ConsolidationCandidate(c.Node, c.NodeClaim, m.StringForNode(c), m.Savings())...)
-		}
-	}
-	p.budgets.charge(m.Sources())
-	p.moves = append(p.moves, m)
-	return true
+	return p.ownChecksPass(ctx, m, publish)
 }
 
-// Blocked publishes why a candidate the method considered can't be disrupted; an empty why publishes nothing.
+// Blocked publishes why a candidate the method considered can't be disrupted, as Pass.Generate publishes why a node
+// isn't a candidate: Unconsolidatable for a graceful method, DisruptionBlocked otherwise. An empty why publishes
+// nothing.
 func (p *Plan) Blocked(c *Candidate, why string) {
-	if c.NodeClaim != nil && why != "" {
-		p.pass.recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim, why)...)
+	if c.NodeClaim == nil || why == "" {
+		return
 	}
+	if p.facts.Class == Graceful {
+		p.pass.recorder.Publish(disruptionevents.Unconsolidatable(c.Node, c.NodeClaim, why)...)
+		return
+	}
+	p.pass.recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim, why)...)
 }
 
 // Resume returns where the method's last search stopped (StopAt), and forgets it; nil if it didn't stop. It is for a
@@ -233,8 +251,8 @@ func (p *Plan) own(m *Move) *Move {
 	return m
 }
 
-// ownChecksPass runs the method's checks before step 1 on m, publishing a failing check's events.
-func (p *Plan) ownChecksPass(ctx context.Context, m *Move) bool {
+// ownChecksPass runs the method's checks before step 1 on m, publishing a failing check's events if publish.
+func (p *Plan) ownChecksPass(ctx context.Context, m *Move, publish bool) bool {
 	for _, c := range p.facts.Checks {
 		if !c.RunsBefore(Step1) {
 			continue
@@ -244,7 +262,9 @@ func (p *Plan) ownChecksPass(ctx context.Context, m *Move) bool {
 			continue
 		}
 		if f, ok := lo.ErrorsAs[*Failure](err); ok {
-			p.pass.recorder.Publish(f.Events()...)
+			if publish {
+				p.pass.recorder.Publish(f.Events()...)
+			}
 			log.FromContext(ctx).V(1).Info("not proposing a move, a check failed", "check", c.Name, "move", m.String(), "reason", err)
 		} else {
 			log.FromContext(ctx).Error(err, "failed running a check", "check", c.Name)

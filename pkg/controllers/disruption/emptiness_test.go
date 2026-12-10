@@ -867,10 +867,9 @@ var _ = Describe("Emptiness", func() {
 			for _, nc := range nodeClaims {
 				nc.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
 			}
-			c := disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
 			emptiness := disruption.NewEmptiness(cluster)
-			singleNodeConsolidation := disruption.NewSingleNodeConsolidation(c)
-			multiNodeConsolidation := disruption.NewMultiNodeConsolidation(c)
+			singleNodeConsolidation := disruption.NewSingleNodeConsolidation()
+			multiNodeConsolidation := disruption.NewMultiNodeConsolidation()
 
 			ExpectApplied(ctx, env.Client, staticNp, nodeClaims[0], nodeClaims[1], nodes[0], nodes[1])
 
@@ -881,13 +880,8 @@ var _ = Describe("Emptiness", func() {
 			Expect(err).To(Succeed())
 			Expect(lo.Filter(graceful, func(c *planner.Candidate, _ int) bool { ok, _ := emptiness.ShouldDisrupt(ctx, c); return ok })).To(BeEmpty())
 
-			candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, singleNodeConsolidation.ShouldDisrupt, singleNodeConsolidation.Class(), queue)
-			Expect(err).To(Succeed())
-			Expect(candidates).To(HaveLen(0))
-
-			candidates, err = disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, multiNodeConsolidation.ShouldDisrupt, multiNodeConsolidation.Class(), queue)
-			Expect(err).To(Succeed())
-			Expect(candidates).To(HaveLen(0))
+			Expect(candidatesOf(singleNodeConsolidation)).To(HaveLen(0))
+			Expect(candidatesOf(multiNodeConsolidation)).To(HaveLen(0))
 		})
 	})
 	Context("Buffer pod protection", func() {

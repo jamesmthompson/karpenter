@@ -54,7 +54,7 @@ var _ = Describe("Balanced Consolidation", func() {
 	})
 
 	Context("Single-Node", func() {
-		It("should approve replacing an oversized node", func() {
+		It("should approve replacing an oversized node", Label("P0.7"), func() {
 			rs := test.ReplicaSet()
 			ExpectApplied(ctx, env.Client, rs)
 			Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(rs), rs)).To(Succeed())
@@ -100,12 +100,12 @@ var _ = Describe("Balanced Consolidation", func() {
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
 
 			// Replace should create a cheaper node
-			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+			ExpectMakeMoveLaunchesReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
+			ExpectStepsReconciled(nodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 
 			nodeClaims := ExpectNodeClaims(ctx, env.Client)
@@ -174,7 +174,7 @@ var _ = Describe("Balanced Consolidation", func() {
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(0))
 			Expect(recorder.Calls(events.ConsolidationApproved)).To(Equal(0))
 		})
@@ -182,6 +182,9 @@ var _ = Describe("Balanced Consolidation", func() {
 
 	Context("Multi-Node", func() {
 		It("should approve consolidating multiple underutilized nodes", func() {
+			// Single-node consolidation's delete of one of these nodes scores higher than the merge, and the plan is now
+			// ranked by score across methods, so the spec runs multi-node consolidation alone to test the merge.
+			disruptionController = newPlannerController(plannerMethod[*disruption.MultiNodeConsolidation]())
 			rs := test.ReplicaSet()
 			ExpectApplied(ctx, env.Client, rs)
 			Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(rs), rs)).To(Succeed())
@@ -232,12 +235,12 @@ var _ = Describe("Balanced Consolidation", func() {
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(len(cmds[0].Candidates)).To(BeNumerically(">=", 2))
+			Expect(len(cmds[0].Sources())).To(BeNumerically(">=", 2))
 
-			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectMakeMoveLaunchesReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
+			ExpectStepsReconciled(cmds[0].Sources()[0].NodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims...)
 
 			remaining := ExpectNodeClaims(ctx, env.Client)
@@ -295,7 +298,7 @@ var _ = Describe("Balanced Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Budget of 0% should block all disruption even though balanced scoring would approve
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(0))
 			Expect(recorder.Calls(events.ConsolidationApproved)).To(Equal(0))
 
@@ -379,12 +382,11 @@ var _ = Describe("Balanced Consolidation", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Emptiness, on the planner, takes the budget of 1 for the empty node, and consolidation doesn't run.
-			Expect(queue.GetCommands()).To(BeEmpty())
-			moves := steps().Moves()
-			Expect(moves).To(HaveLen(1), "expected exactly 1 disruption move due to budget of 1")
+			cmds := steps().Moves()
+			Expect(cmds).To(HaveLen(1), "expected exactly 1 disruption command due to budget of 1")
 
 			// The empty node should be selected (higher score: minimal disruption fraction)
-			candidateNodeClaimNames := lo.Map(moves[0].Sources(), func(c *planner.Candidate, _ int) string { return c.NodeClaim.Name })
+			candidateNodeClaimNames := lo.Map(cmds[0].Sources(), func(c *planner.Candidate, _ int) string { return c.NodeClaim.Name })
 			Expect(candidateNodeClaimNames).To(ContainElement(emptyNodeClaim.Name), "expected empty node to be disrupted first")
 			Expect(candidateNodeClaimNames).NotTo(ContainElement(underutilizedNodeClaim.Name), "expected underutilized node to NOT be disrupted")
 		})
@@ -477,18 +479,18 @@ var _ = Describe("Balanced Consolidation", func() {
 				[]*v1.NodeClaim{nodeClaimA, nodeClaimB})
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).ToNot(BeEmpty())
 
 			// Find the delete command (node A's pod fits on node B, no replacement needed)
-			deleteCmd := lo.Filter(cmds, func(cmd *disruption.Command, _ int) bool {
-				return cmd.Decision() == disruption.DeleteDecision
+			deleteCmd := lo.Filter(cmds, func(cmd *planner.Move, _ int) bool {
+				return cmd.Decision() == planner.DeleteDecision
 			})
 			Expect(deleteCmd).ToNot(BeEmpty(), "expected at least one delete command")
 
 			cmd := deleteCmd[0]
 			// Savings for delete = full source node price
-			Expect(cmd.EstimatedSavings()).To(BeNumerically("~", sourceOffering.Price, 0.01))
+			Expect(cmd.Savings()).To(BeNumerically("~", sourceOffering.Price, 0.01))
 		})
 
 		It("should approve deleting a node whose pods have a large negative pod-deletion-cost", func() {
@@ -548,12 +550,12 @@ var _ = Describe("Balanced Consolidation", func() {
 				[]*v1.NodeClaim{nodeClaimA, nodeClaimB})
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Reason()).To(Equal(v1.DisruptionReasonUnderutilized))
-			Expect(cmds[0].Decision()).To(Equal(disruption.DeleteDecision))
-			Expect(cmds[0].Candidates).To(HaveLen(1))
-			Expect(cmds[0].Candidates[0].NodeClaim.Name).To(Equal(nodeClaimA.Name))
+			Expect(cmds[0].Facts.Reason).To(Equal(v1.DisruptionReasonUnderutilized))
+			Expect(cmds[0].Decision()).To(Equal(planner.DeleteDecision))
+			Expect(cmds[0].Sources()).To(HaveLen(1))
+			Expect(cmds[0].Sources()[0].NodeClaim.Name).To(Equal(nodeClaimA.Name))
 		})
 
 		It("should choose replace when pods need a new cheaper node", func() {
@@ -607,20 +609,23 @@ var _ = Describe("Balanced Consolidation", func() {
 				[]*v1.NodeClaim{nodeClaimA})
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
 
 			cmd := cmds[0]
-			Expect(cmd.Decision()).To(Equal(disruption.ReplaceDecision))
+			Expect(cmd.Decision()).To(Equal(planner.ReplaceDecision))
 			// Savings for replace = source price - destination price.
 			// The destination should be cheaper than the source.
-			Expect(cmd.EstimatedSavings()).To(BeNumerically(">", 0))
-			Expect(cmd.EstimatedSavings()).To(BeNumerically("<", mostExpensiveOffering.Price))
+			Expect(cmd.Savings()).To(BeNumerically(">", 0))
+			Expect(cmd.Savings()).To(BeNumerically("<", mostExpensiveOffering.Price))
 		})
 	})
 
 	Context("Ratio Sort in Multi-Node", func() {
 		It("should select highest-ratio candidates first when nodes have heterogeneous prices and pod counts", func() {
+			// Single-node consolidation's delete of one of these nodes scores higher than the merge, and the plan is now
+			// ranked by score across methods, so the spec runs multi-node consolidation alone to test the merge.
+			disruptionController = newPlannerController(plannerMethod[*disruption.MultiNodeConsolidation]())
 			rs := test.ReplicaSet()
 			ExpectApplied(ctx, env.Client, rs)
 			Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(rs), rs)).To(Succeed())
@@ -738,14 +743,14 @@ var _ = Describe("Balanced Consolidation", func() {
 				[]*v1.NodeClaim{nodeClaimA, nodeClaimB, nodeClaimC})
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).ToNot(BeEmpty(), "expected at least one consolidation command")
 
 			// The multi-node binary search processes candidates sorted by ratio
 			// descending: B (4.0), A (1.45), C (0.13). The resulting command's
 			// candidates list preserves this order.
 			cmd := cmds[0]
-			candidateNames := lo.Map(cmd.Candidates, func(c *disruption.Candidate, _ int) string { return c.NodeClaim.Name })
+			candidateNames := lo.Map(cmd.Sources(), func(c *planner.Candidate, _ int) string { return c.NodeClaim.Name })
 
 			// B must appear as a candidate (highest ratio means it is always in the
 			// binary search window).
@@ -762,7 +767,10 @@ var _ = Describe("Balanced Consolidation", func() {
 	})
 
 	Context("Mixed-Policy NodePools", func() {
-		It("should apply scoring to Balanced pools while non-Balanced pools consolidate normally", func() {
+		It("should apply scoring to Balanced pools while non-Balanced pools consolidate normally", Label("P4.10"), func() {
+			// Single-node consolidation's delete of one of these nodes scores higher than the merge, and the plan is now
+			// ranked by score across methods, so the spec runs multi-node consolidation alone to test the merge.
+			disruptionController = newPlannerController(plannerMethod[*disruption.MultiNodeConsolidation]())
 			balancedPool := test.NodePool(v1.NodePool{
 				Spec: v1.NodePoolSpec{
 					Disruption: v1.Disruption{
@@ -854,12 +862,12 @@ var _ = Describe("Balanced Consolidation", func() {
 				[]*v1.NodeClaim{balancedNodeClaim, defaultNodeClaim})
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).ToNot(BeEmpty(), "expected at least one consolidation command")
 
 			for _, cmd := range cmds {
-				ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmd)
-				ExpectObjectReconciled(ctx, env.Client, queue, cmd.Candidates[0].NodeClaim)
+				ExpectMakeMoveLaunchesReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmd)
+				ExpectStepsReconciled(cmd.Sources()[0].NodeClaim)
 			}
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, balancedNodeClaim, defaultNodeClaim)
 

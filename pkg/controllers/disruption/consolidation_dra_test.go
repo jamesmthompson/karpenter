@@ -17,26 +17,27 @@ limitations under the License.
 package disruption_test
 
 import (
+	"context"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
-	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
-	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
-	"sigs.k8s.io/karpenter/pkg/utils/pdb"
 )
 
-// These tests exercise DRA behavior through the disruption/consolidation SimulateScheduling path. They drive
-// SimulateScheduling directly with a consolidation candidate (rather than the full reconcile + queue machinery), which
+// These tests exercise DRA behavior through the consolidation methods' simulation (planner.Plan.Simulate). They drive
+// the simulation directly with consolidation candidates (rather than the full reconcile + steps machinery), which
 // is the same approach the suite uses elsewhere and isolates the two DRA-specific concerns:
 //   - (A) ResourceSlices owned by a candidate node (simulated for deletion) are not considered scheduling targets.
 //   - (B) Devices held by candidate pods (which would be deallocated) are freed and their claims re-allocated.
@@ -55,25 +56,17 @@ var _ = Describe("Consolidation/DRA", func() {
 		nodePool.Spec.Disruption.ConsolidateAfter = v1.MustParseNillableDuration("0s")
 	})
 
-	// simulateConsolidation builds a disruption candidate for each given node and runs SimulateScheduling against them,
-	// reconciling the deviceallocation controller first so the allocator sees the current allocated-device state. It
-	// returns the simulation results, which describe where the candidates' pods would reschedule.
-	simulateConsolidation := func(nodes ...*corev1.Node) pscheduling.Results {
+	// simulateConsolidation lists the given nodes as candidates and simulates removing them, as the consolidation
+	// methods' simulation does (planner.Plan.Simulate), reconciling the deviceallocation controller first so the
+	// allocator sees the current allocated-device state. The simulation says where the candidates' pods would go.
+	simulateConsolidation := func(nodes ...*corev1.Node) *planner.Simulation {
 		GinkgoHelper()
 		ExpectDeviceAllocationReconciled(ctx, env.Client, draController)
-		pdbs, err := pdb.NewLimits(ctx, env.Client)
+		m := &simulation{nodes: sets.New(lo.Map(nodes, func(n *corev1.Node, _ int) string { return n.Name })...)}
+		_, err := generate(m)
 		Expect(err).To(Succeed())
-		nodePoolMap, nodePoolToInstanceTypesMap, err := disruption.BuildNodePoolMap(ctx, env.Client, cloudProvider)
-		Expect(err).To(Succeed())
-		candidates := lo.Map(nodes, func(node *corev1.Node, _ int) *disruption.Candidate {
-			stateNode := ExpectStateNodeExists(cluster, node)
-			candidate, err := disruption.NewCandidate(ctx, env.Client, recorder, env.Clock, stateNode, pdbs, nodePoolMap, nodePoolToInstanceTypesMap, queue, disruption.GracefulDisruptionClass)
-			Expect(err).To(Succeed())
-			return candidate
-		})
-		results, err := disruption.SimulateScheduling(ctx, env.Client, cluster, prov, env.Clock, recorder, []pscheduling.Options{pscheduling.IsConsolidationSimulation}, disruption.SimulationOptions{}, candidates...)
-		Expect(err).To(Succeed())
-		return results
+		Expect(m.sim).ToNot(BeNil())
+		return m.sim
 	}
 
 	// gpuNodeClaimAndNode builds a managed NodeClaim+Node pair of the given instance type, applies it, and informs
@@ -137,8 +130,8 @@ var _ = Describe("Consolidation/DRA", func() {
 
 		// The pod reschedules with no error, onto a freshly launched NodeClaim (the candidate's published slice is
 		// excluded, so the only way to satisfy the claim is a new node's template GPU).
-		Expect(results.PodErrors[pod]).To(BeNil())
-		Expect(results.NewNodeClaims).To(HaveLen(1))
+		Expect(results.Errors()).ToNot(ContainSubstring(pod.Name))
+		Expect(results.NewNodeClaims()).To(HaveLen(1))
 	})
 
 	It("does not target a candidate node's published device (A, positive)", func() {
@@ -153,11 +146,13 @@ var _ = Describe("Consolidation/DRA", func() {
 
 		results := simulateConsolidation(node)
 
-		Expect(results.PodErrors[pod]).To(BeNil())
+		Expect(results.Errors()).ToNot(ContainSubstring(pod.Name))
 		// The replacement is a new NodeClaim, and it does not reuse the candidate node as an existing scheduling target.
-		Expect(results.NewNodeClaims).To(HaveLen(1))
-		for _, en := range results.ExistingNodes {
-			Expect(en.Name()).ToNot(Equal(node.Name), "the candidate node must not be a scheduling target")
+		Expect(results.NewNodeClaims()).To(HaveLen(1))
+		for _, a := range results.Move().Of(planner.BindPod) {
+			if a.Dest != nil {
+				Expect(a.Dest.Name()).ToNot(Equal(node.Name), "the candidate node must not be a scheduling target")
+			}
 		}
 	})
 
@@ -180,8 +175,8 @@ var _ = Describe("Consolidation/DRA", func() {
 		// The claim can't be re-allocated, so the candidate pod fails to schedule and no replacement is produced —
 		// consolidation cannot proceed. (PodErrors is keyed by the scheduler's internal pod copies, so we assert on the
 		// pointer-independent signals.)
-		Expect(results.NewNodeClaims).To(BeEmpty())
-		Expect(results.AllNonPendingPodsScheduled()).To(BeFalse())
+		Expect(results.NewNodeClaims()).To(BeEmpty())
+		Expect(results.AllPlaced()).To(BeFalse())
 	})
 
 	It("does not free a device held by a live pod on a non-candidate node (A, negative)", func() {
@@ -209,8 +204,8 @@ var _ = Describe("Consolidation/DRA", func() {
 
 		// The live pod's device is not available (not freed, claim not reclassified), so the candidate pod can't
 		// reschedule and consolidation cannot proceed.
-		Expect(results.NewNodeClaims).To(BeEmpty())
-		Expect(results.AllNonPendingPodsScheduled()).To(BeFalse())
+		Expect(results.NewNodeClaims()).To(BeEmpty())
+		Expect(results.AllPlaced()).To(BeFalse())
 	})
 
 	It("re-allocates devices from multiple candidate nodes onto one replacement (B, multi-candidate)", func() {
@@ -230,12 +225,14 @@ var _ = Describe("Consolidation/DRA", func() {
 
 		// Both pods reschedule with no error onto a single replacement NodeClaim (its two template GPUs satisfy both
 		// reclassified claims). Neither candidate node is reused as a scheduling target.
-		Expect(results.PodErrors[pod1]).To(BeNil())
-		Expect(results.PodErrors[pod2]).To(BeNil())
-		Expect(results.NewNodeClaims).To(HaveLen(1))
-		Expect(results.AllNonPendingPodsScheduled()).To(BeTrue())
-		for _, en := range results.ExistingNodes {
-			Expect([]string{node1.Name, node2.Name}).ToNot(ContainElement(en.Name()), "candidate nodes must not be scheduling targets")
+		Expect(results.Errors()).ToNot(ContainSubstring(pod1.Name))
+		Expect(results.Errors()).ToNot(ContainSubstring(pod2.Name))
+		Expect(results.NewNodeClaims()).To(HaveLen(1))
+		Expect(results.AllPlaced()).To(BeTrue())
+		for _, a := range results.Move().Of(planner.BindPod) {
+			if a.Dest != nil {
+				Expect([]string{node1.Name, node2.Name}).ToNot(ContainElement(a.Dest.Name()), "candidate nodes must not be scheduling targets")
+			}
 		}
 	})
 
@@ -279,8 +276,8 @@ var _ = Describe("Consolidation/DRA", func() {
 		// The candidate pod reschedules: its 10Gi share is reclaimed (B1 partial subtraction) and its claim reclassified
 		// (B2), re-allocating onto the shared device whose remaining capacity (16 - 4 live = 12Gi) now fits 10Gi. The
 		// live pod's 4Gi is untouched. no-gpu-it provides no template GPU, so the cluster-wide device is the only option.
-		Expect(results.PodErrors[candidatePod]).To(BeNil())
-		Expect(results.AllNonPendingPodsScheduled()).To(BeTrue())
+		Expect(results.Errors()).ToNot(ContainSubstring(candidatePod.Name))
+		Expect(results.AllPlaced()).To(BeTrue())
 	})
 	// Requirement-scoped DynamicResources: the fixture's GPU runs in DRA or device-plugin mode, selected by an
 	// offering-level mode label. The GPU's devices are only published by offerings in DRA mode.
@@ -305,10 +302,10 @@ var _ = Describe("Consolidation/DRA", func() {
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 			return nodeClaim, ExpectExists(ctx, env.Client, node)
 		}
-		replacementMode := func(results pscheduling.Results) []string {
+		replacementMode := func(results *planner.Simulation) []string {
 			GinkgoHelper()
-			Expect(results.NewNodeClaims).To(HaveLen(1))
-			return results.NewNodeClaims[0].Requirements.Get(fake.DriverModeGPULabelKey).Values()
+			Expect(results.NewNodeClaims()).To(HaveLen(1))
+			return results.NewNodeClaims()[0].Requirements.Get(fake.DriverModeGPULabelKey).Values()
 		}
 
 		BeforeEach(func() {
@@ -328,7 +325,7 @@ var _ = Describe("Consolidation/DRA", func() {
 
 			results := simulateConsolidation(node)
 
-			Expect(results.PodErrors[pod]).To(BeNil())
+			Expect(results.Errors()).ToNot(ContainSubstring(pod.Name))
 			Expect(replacementMode(results)).To(ConsistOf(fake.DriverModeDRA))
 		})
 		It("replaces a legacy candidate without mode labels in DRA mode", func() {
@@ -338,7 +335,7 @@ var _ = Describe("Consolidation/DRA", func() {
 
 			results := simulateConsolidation(node)
 
-			Expect(results.PodErrors[pod]).To(BeNil())
+			Expect(results.Errors()).ToNot(ContainSubstring(pod.Name))
 			Expect(replacementMode(results)).To(ConsistOf(fake.DriverModeDRA))
 		})
 		It("prices a candidate the same in every mode", func() {
@@ -350,14 +347,30 @@ var _ = Describe("Consolidation/DRA", func() {
 				nil,
 			} {
 				_, node := modeNodeClaimAndNode(labels)
-				pdbs, err := pdb.NewLimits(ctx, env.Client)
-				Expect(err).To(Succeed())
-				nodePoolMap, nodePoolToInstanceTypesMap, err := disruption.BuildNodePoolMap(ctx, env.Client, cloudProvider)
-				Expect(err).To(Succeed())
-				candidate, err := disruption.NewCandidate(ctx, env.Client, recorder, env.Clock, ExpectStateNodeExists(cluster, node), pdbs, nodePoolMap, nodePoolToInstanceTypesMap, queue, disruption.GracefulDisruptionClass)
-				Expect(err).To(Succeed())
+				candidate, ok := lo.Find(candidatesOf(&simulation{nodes: sets.New(node.Name)}), func(c *planner.Candidate) bool { return c.Name() == node.Name })
+				Expect(ok).To(BeTrue())
 				Expect(candidate.Price).To(Equal(price))
 			}
 		})
 	})
 })
+
+// simulation is a planner method that only simulates removing its candidates, the nodes named, as consolidation's
+// simulation does, and keeps the simulation.
+type simulation struct {
+	nodes sets.Set[string]
+	sim   *planner.Simulation
+}
+
+func (s *simulation) Facts() planner.Facts {
+	return planner.Facts{Reason: v1.DisruptionReasonUnderutilized, Class: planner.Graceful, Priority: planner.PriorityCost}
+}
+
+func (s *simulation) ShouldDisrupt(_ context.Context, c *planner.Candidate) (bool, string) {
+	return s.nodes.Has(c.Name()), ""
+}
+
+func (s *simulation) Generate(ctx context.Context, p *planner.Plan, candidates []*planner.Candidate) (err error) {
+	s.sim, err = p.Simulate(ctx, candidates)
+	return err
+}

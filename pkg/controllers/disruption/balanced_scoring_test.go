@@ -28,12 +28,14 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
@@ -90,6 +92,14 @@ func makeCandidate(nodeName string, np *v1.NodePool, it *cloudprovider.InstanceT
 		Price:                    disruptionutils.ResolveOfferingPrice(sn.Labels(), it),
 		RescheduleDisruptionCost: disruptionutils.ComputeRescheduleDisruptionCost(options.ToContext(context.Background(), &options.Options{}), pods),
 	}
+}
+
+// asPlanner makes the planner candidates consolidation orders, with the prices and disruption costs of cs.
+func asPlanner(cs ...*Candidate) []*planner.Candidate {
+	return lo.Map(cs, func(c *Candidate, _ int) *planner.Candidate {
+		return &planner.Candidate{StateNode: c.StateNode, NodePool: c.NodePool, Price: c.Price, DisruptionCost: c.DisruptionCost,
+			RescheduleDisruptionCost: c.RescheduleDisruptionCost}
+	})
 }
 
 // makeNodePool creates a NodePool with the given name and consolidation policy.
@@ -538,33 +548,7 @@ var _ = Describe("Balanced Scoring", func() {
 		})
 	})
 
-	Describe("ShouldDisrupt", func() {
-		It("should accept Balanced candidates", func() {
-			rec := &mockRecorder{}
-			c := consolidation{recorder: rec}
-
-			np := makeNodePool("test-pool", v1.ConsolidationPolicyBalanced)
-			candidate := makeShouldDisruptCandidate(np, v1.ConsolidationPolicyBalanced)
-
-			ctx := options.ToContext(context.Background(), &options.Options{})
-
-			Expect(c.ShouldDisrupt(ctx, candidate)).To(BeTrue())
-		})
-
-		It("should accept WhenEmptyOrUnderutilized candidates", func() {
-			rec := &mockRecorder{}
-			c := consolidation{recorder: rec}
-
-			np := makeNodePool("test-pool", v1.ConsolidationPolicyWhenEmptyOrUnderutilized)
-			candidate := makeShouldDisruptCandidate(np, v1.ConsolidationPolicyWhenEmptyOrUnderutilized)
-
-			ctx := options.ToContext(context.Background(), &options.Options{})
-
-			Expect(c.ShouldDisrupt(ctx, candidate)).To(BeTrue())
-		})
-	})
-
-	Describe("sortCandidates", func() {
+	Describe("consolidation order", func() {
 		It("should sort Balanced candidates by savings ratio (highest first)", func() {
 			balancedNP := makeNodePool("balanced", v1.ConsolidationPolicyBalanced)
 
@@ -589,15 +573,12 @@ var _ = Describe("Balanced Scoring", func() {
 			})
 			candC.DisruptionCost = 50.0
 
-			c := consolidation{}
-			ctx := options.ToContext(context.Background(), &options.Options{})
-			candidates := []*Candidate{candB, candC, candA}
-			sorted := c.sortCandidates(ctx, candidates)
+			sorted := consolidation{}.order(asPlanner(candB, candC, candA))
 
 			// Expected order: A (ratio 5.0) > C (ratio 1.25) > B (ratio 0.11)
-			Expect(sorted[0]).To(Equal(candA), "expected first candidate to be A (highest ratio)")
-			Expect(sorted[1]).To(Equal(candC), "expected second candidate to be C (medium ratio)")
-			Expect(sorted[2]).To(Equal(candB), "expected third candidate to be B (lowest ratio)")
+			Expect(sorted[0].Name()).To(Equal(candA.Name()), "expected first candidate to be A (highest ratio)")
+			Expect(sorted[1].Name()).To(Equal(candC.Name()), "expected second candidate to be C (medium ratio)")
+			Expect(sorted[2].Name()).To(Equal(candB.Name()), "expected third candidate to be B (lowest ratio)")
 		})
 
 		It("should sort non-Balanced candidates by savings ratio descending", func() {
@@ -615,14 +596,12 @@ var _ = Describe("Balanced Scoring", func() {
 			candC := makeCandidate("node-c", np, itC, []*corev1.Pod{makePod("pc", "")})
 			candC.RescheduleDisruptionCost = 5.0 // ratio = 4.84/5 = 0.968
 
-			c := consolidation{}
-			ctx := options.ToContext(context.Background(), &options.Options{})
-			sorted := c.sortCandidates(ctx, []*Candidate{candA, candB, candC})
+			sorted := consolidation{}.order(asPlanner(candA, candB, candC))
 
 			// Expected order by ratio descending: B (4.84) > C (0.968) > A (0.484)
-			Expect(sorted[0]).To(Equal(candB))
-			Expect(sorted[1]).To(Equal(candC))
-			Expect(sorted[2]).To(Equal(candA))
+			Expect(sorted[0].Name()).To(Equal(candB.Name()))
+			Expect(sorted[1].Name()).To(Equal(candC.Name()))
+			Expect(sorted[2].Name()).To(Equal(candA.Name()))
 		})
 
 		It("should sort all candidates by savings ratio when any uses Balanced", func() {
@@ -635,11 +614,9 @@ var _ = Describe("Balanced Scoring", func() {
 			candBalanced := makeCandidate("node-balanced", balancedNP, itExpensive, []*corev1.Pod{makePod("p1", "")})
 			candDefault := makeCandidate("node-default", defaultNP, itCheap, []*corev1.Pod{makePod("p2", "")})
 
-			c := consolidation{}
-			ctx := options.ToContext(context.Background(), &options.Options{})
-			sorted := c.sortCandidates(ctx, []*Candidate{candDefault, candBalanced})
+			sorted := consolidation{}.order(asPlanner(candDefault, candBalanced))
 
-			Expect(sorted[0]).To(Equal(candBalanced), "expected balanced candidate first (higher ratio)")
+			Expect(sorted[0].Name()).To(Equal(candBalanced.Name()), "expected balanced candidate first (higher ratio)")
 		})
 	})
 

@@ -17,6 +17,7 @@ limitations under the License.
 package disruption_test
 
 import (
+	"context"
 	"strconv"
 	"time"
 
@@ -225,9 +226,9 @@ var _ = Describe("Queue", func() {
 			// A single-node consolidation command's Decision() is "replace" (it has both
 			// candidates and replacements) while its ConsolidationType() is "single". The
 			// failures metric must report the consolidation type, not the decision.
-			c := disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
+			// Consolidation runs on the planner; this queue reports what a method of that type would.
 			cmd := &disruption.Command{
-				Method:            disruption.NewSingleNodeConsolidation(c),
+				Method:            upstreamConsolidation{metric: disruption.SingleNodeConsolidationType.Name},
 				CreationTimestamp: env.Clock.Now(),
 				ID:                uuid.New(),
 				Results:           scheduling.Results{},
@@ -492,9 +493,9 @@ var _ = Describe("Queue", func() {
 			driftMethod := func() disruption.Method {
 				return disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff)
 			}
-			// Emptiness runs on the planner; single-node consolidation is a consolidation method still on this queue.
+			// Consolidation runs on the planner; a method of its reason stands for it on this queue.
 			consolidationMethod := func() disruption.Method {
-				return disruption.NewSingleNodeConsolidation(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
+				return upstreamConsolidation{metric: disruption.SingleNodeConsolidationType.Name}
 			}
 			withReplacement := func(nodePool *v1.NodePool) []*disruption.Replacement {
 				nct := scheduling.NewNodeClaimTemplate(nodePool)
@@ -618,3 +619,15 @@ var _ = Describe("Queue", func() {
 		})
 	})
 })
+
+// upstreamConsolidation is an upstream method with consolidation's reason and class, for this queue's specs:
+// consolidation itself runs on the planner. It generates nothing.
+type upstreamConsolidation struct{ metric string }
+
+func (upstreamConsolidation) ShouldDisrupt(context.Context, *disruption.Candidate) bool { return false }
+func (upstreamConsolidation) ComputeCommands(context.Context, map[string]int, ...*disruption.Candidate) ([]disruption.Command, error) {
+	return nil, nil
+}
+func (upstreamConsolidation) Reason() v1.DisruptionReason { return v1.DisruptionReasonUnderutilized }
+func (upstreamConsolidation) Class() string               { return disruption.GracefulDisruptionClass }
+func (u upstreamConsolidation) ConsolidationType() string { return u.metric }

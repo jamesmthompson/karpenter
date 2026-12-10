@@ -471,7 +471,7 @@ func (s *Steps) drainAndRemove(ctx context.Context, m *Move) error {
 		if wait := termination.MinDrainTime - s.Clock.Since(m.progress.closedAt); wait > 0 {
 			return fmt.Errorf("waiting %s after closing the sources", wait)
 		}
-		if err := runChecks(ctx, s.reader.Before(Step2, nil), m, Step2); err != nil {
+		if err := RunChecks(ctx, s.reader.Before(Step2, nil), m, Step2); err != nil {
 			return &unrecoverable{err}
 		}
 		m.progress.resumed = false
@@ -628,7 +628,7 @@ func (s *Steps) drainSource(ctx context.Context, m *Move, src *Candidate) (sourc
 		// A move that evicts nothing waits for pods that are already terminating: they are leaving on their own.
 		return sourceActive, lo.Ternary(err != nil, err, errDraining)
 	}
-	if err := runChecks(ctx, s.reader.Before(Step3, src), m, Step3); err != nil {
+	if err := RunChecks(ctx, s.reader.Before(Step3, src), m, Step3); err != nil {
 		if !IsStop(err) {
 			return sourceActive, err
 		}

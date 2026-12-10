@@ -18,7 +18,6 @@ package disruption_test
 
 import (
 	"context"
-	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -100,91 +99,13 @@ func NewMethodsWithRealValidator() []disruption.Method {
 	return disruption.NewMethods(ctx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
 }
 
-type NopValidator struct{}
-
-func (n NopValidator) Validate(_ context.Context, command disruption.Command, _ time.Duration) (disruption.Command, error) {
-	return command, nil
-}
-
+// NewMethodsWithNopValidator are the methods not yet ported to the planner, which run on upstream's path. The
+// consolidation methods are planner methods (NewRounds); upstream drift's moves are validated by upstream's own path.
 func NewMethodsWithNopValidator() []disruption.Method {
-	c := disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
-	multiNodeConsolidation := disruption.NewMultiNodeConsolidation(c, disruption.WithValidator(NopValidator{}))
-	singleNodeConsolidation := disruption.NewSingleNodeConsolidation(c, disruption.WithValidator(NopValidator{}))
 	return []disruption.Method{
 		disruption.NewStaticDrift(cluster, prov, cloudProvider, recorder, nodePoolBackoff),
 		disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
-		multiNodeConsolidation,
-		singleNodeConsolidation,
 	}
-}
-
-type TestConsolidationValidator struct {
-	blocked       bool
-	churn         bool
-	nominated     bool
-	cluster       *state.Cluster
-	nodePool      *v1.NodePool
-	consolidation *disruption.ConsolidationValidator
-}
-
-type TestConsolidationValidatorOption func(*TestConsolidationValidator)
-
-func WithUnderutilizedChurn() TestConsolidationValidatorOption {
-	return func(v *TestConsolidationValidator) {
-		v.churn = true
-	}
-}
-
-func WithUnderutilizedBlockingBudget() TestConsolidationValidatorOption {
-	return func(v *TestConsolidationValidator) {
-		v.blocked = true
-	}
-}
-
-func WithUnderutilizedNodeNomination() TestConsolidationValidatorOption {
-	return func(v *TestConsolidationValidator) {
-		v.nominated = true
-	}
-}
-
-func NewTestSingleConsolidationValidator(nodePool *v1.NodePool, opts ...TestConsolidationValidatorOption) disruption.Validator {
-	return newTestConsolidationValidator(nodePool, disruption.NewSingleConsolidationValidator(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)), opts...)
-}
-
-func NewTestMultiConsolidationValidator(nodePool *v1.NodePool, opts ...TestConsolidationValidatorOption) disruption.Validator {
-	return newTestConsolidationValidator(nodePool, disruption.NewMultiConsolidationValidator(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)), opts...)
-}
-
-func newTestConsolidationValidator(nodePool *v1.NodePool, c *disruption.ConsolidationValidator, opts ...TestConsolidationValidatorOption) disruption.Validator {
-	v := &TestConsolidationValidator{
-		cluster:       cluster,
-		nodePool:      nodePool,
-		consolidation: c,
-	}
-	for _, opt := range opts {
-		opt(v)
-	}
-	return v
-}
-
-func (t *TestConsolidationValidator) Validate(ctx context.Context, cmd disruption.Command, _ time.Duration) (disruption.Command, error) {
-	stateNodes := t.cluster.DeepCopyNodes()
-	nodes := make([]*corev1.Node, len(stateNodes))
-	nodeClaims := make([]*v1.NodeClaim, len(stateNodes))
-	for i, stateNode := range stateNodes {
-		nodes[i] = stateNode.Node
-		nodeClaims[i] = stateNode.NodeClaim
-	}
-	if t.blocked {
-		blockingBudget(nodes, nodeClaims, t.nodePool)
-	}
-	if t.churn {
-		churn(nodes, nodeClaims)
-	}
-	if t.nominated {
-		nominated(nodes, nodeClaims)
-	}
-	return t.consolidation.Validate(ctx, cmd, 0)
 }
 
 func churn(nodes []*corev1.Node, nodeClaims []*v1.NodeClaim) {

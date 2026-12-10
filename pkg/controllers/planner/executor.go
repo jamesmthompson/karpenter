@@ -268,7 +268,7 @@ func (e *Executor) run(ctx context.Context, m *Move) error {
 		return err
 	}
 	defer e.release(m)
-	if err := runChecks(ctx, e.base, m, Step1); err != nil {
+	if err := RunChecks(ctx, e.base, m, Step1); err != nil {
 		return err
 	}
 	return e.steps.Start(ctx, m, e)

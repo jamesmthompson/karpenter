@@ -53,22 +53,22 @@ const (
 // controller: repair rides the shared disruption budget (reason "Unhealthy"), verifies rescheduling capacity before
 // terminating workload-bearing nodes, orders candidates by rank + age/τ, and is vetoed by do-not-repair.
 type Repair struct {
-	consolidation
+	upstreamClients
 	policyMatcher *health.RepairPolicyMatcher
 	rebootHistory *RebootHistory
 }
 
 // NewRepair constructs the repair method around the matcher cluster state matches Nodes with. It panics when cluster
 // state has none, since health.NewRepairPolicyMatcher only returns nil when node repair is disabled or replaced by --legacy-node-repair.
-func NewRepair(c consolidation) *Repair {
+func NewRepair(c upstreamClients) *Repair {
 	policyMatcher := c.cluster.RepairPolicyMatcher()
 	if policyMatcher == nil {
 		panic("node repair requires cluster state built with a repair policy matcher")
 	}
 	return &Repair{
-		consolidation: c,
-		policyMatcher: policyMatcher,
-		rebootHistory: newRebootHistory(c.clock),
+		upstreamClients: c,
+		policyMatcher:   policyMatcher,
+		rebootHistory:   newRebootHistory(c.clock),
 	}
 }
 

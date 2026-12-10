@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -71,6 +72,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 	disruptionutils "sigs.k8s.io/karpenter/pkg/utils/disruption"
+	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
 	. "sigs.k8s.io/karpenter/pkg/utils/testing"
 )
@@ -94,8 +96,35 @@ func newController(methods ...disruption.Method) *disruption.Controller {
 // newExecutor installs a planner in the provisioner and returns its executor, which drains through evictionQueue.
 func newExecutor() *planner.Executor {
 	evictionQueue = terminator.NewQueue(env.Clock, env.Client, recorder)
-	return planner.Install(planner.Clients{Cluster: cluster, KubeClient: env.Client, CloudProvider: cloudProvider, ClusterCost: clusterCost,
-		Terminator: terminator.NewTerminator(env.Clock, env.Client, evictionQueue, recorder), Provisioner: prov, Clock: env.Clock}, recorder)
+	return planner.Install(plannerClients(env.Clock), recorder)
+}
+
+// plannerClients are the clients the planner reads and writes with, on clk.
+func plannerClients(clk clock.Clock) planner.Clients {
+	return planner.Clients{Cluster: cluster, KubeClient: env.Client, CloudProvider: cloudProvider, ClusterCost: clusterCost,
+		Terminator: terminator.NewTerminator(env.Clock, env.Client, evictionQueue, recorder), Provisioner: prov, Clock: clk}
+}
+
+// newPlannerController is newController with only methods in the planner pass, whose moves don't wait, and no
+// method on upstream's path.
+func newPlannerController(methods ...planner.Method) *disruption.Controller {
+	return disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
+		disruption.WithMethods(), disruption.WithExecutor(newExecutor()), disruption.WithRounds(planner.Rounds{Second: methods}))
+}
+
+// newSerialController is newController with the second round's methods generating one after the other instead of at
+// once.
+func newSerialController() *disruption.Controller {
+	opts := planner.DefaultOptions()
+	opts.ParallelGeneration = false
+	return disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
+		disruption.WithMethods(NewMethodsWithNopValidator()...), disruption.WithExecutor(newExecutor()), noWait(), disruption.WithPlannerOptions(opts))
+}
+
+// newControllerWithoutPair is newController without pair consolidation (roundsWithoutPair).
+func newControllerWithoutPair() *disruption.Controller {
+	return disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
+		disruption.WithMethods(NewMethodsWithNopValidator()...), disruption.WithExecutor(newExecutor()), disruption.WithRounds(roundsWithoutPair(disruption.WithDelay(0))))
 }
 
 // noWait runs the planner pass's methods with moves that don't wait.
@@ -104,9 +133,18 @@ func noWait() option.Function[disruption.ControllerOptions] {
 }
 
 // newRealController is newController with the methods' real validators, and planner moves that wait as the operator's.
-func newRealController() *disruption.Controller {
+// opts change the controller further.
+func newRealController(opts ...option.Function[disruption.ControllerOptions]) *disruption.Controller {
 	return disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-		disruption.WithMethods(NewMethodsWithRealValidator()...), disruption.WithExecutor(newExecutor()))
+		append([]option.Function[disruption.ControllerOptions]{disruption.WithMethods(NewMethodsWithRealValidator()...), disruption.WithExecutor(newExecutor())}, opts...)...)
+}
+
+// roundsWithoutPair are the planner pass's rounds (NewRounds) without pair consolidation, for specs about how
+// multi-node and single-node consolidation share a pass: pair consolidation finds moves among the same nodes.
+func roundsWithoutPair(opts ...option.Function[disruption.MethodOptions]) planner.Rounds {
+	r := disruption.NewRounds(cluster, opts...)
+	r.Second = lo.Reject(r.Second, func(m planner.Method, _ int) bool { _, ok := m.(*disruption.PairConsolidation); return ok })
+	return r
 }
 
 // ExpectPodsStateUpdated tells cluster state about pods, as the operator's pod informer does when a pod changes. The
@@ -137,14 +175,17 @@ func ExpectStepReconciled(nodeClaim *v1.NodeClaim) {
 }
 
 // ExpectStepsReconciled carries the planner move in flight that has nodeClaim as a source through steps 2 and 3,
-// stepping the clock past MinDrainTime, until it is done.
+// stepping the clock past MinDrainTime and completing the evictions of its drain (ExpectEvictionsCompleted), until it
+// is done.
 func ExpectStepsReconciled(nodeClaim *v1.NodeClaim) {
 	GinkgoHelper()
 	for range 20 {
 		ExpectStepReconciled(nodeClaim)
-		if moveFor(nodeClaim) == nil {
+		m := moveFor(nodeClaim)
+		if m == nil {
 			return
 		}
+		ExpectEvictionsCompleted(m)
 		env.Clock.Step(termination.MinDrainTime)
 	}
 	Fail(fmt.Sprintf("the move of NodeClaim %s didn't finish", nodeClaim.Name))
@@ -162,6 +203,138 @@ func expectEachMoveReconciled(n int) {
 
 // steps carries out the planner's moves in flight.
 func steps() *planner.Steps { return disruptionController.Executor().Steps() }
+
+// plannerMethod returns the planner pass's method of type T (NewRounds), whose moves don't wait.
+func plannerMethod[T planner.Method]() T {
+	rounds := disruption.NewRounds(cluster, disruption.WithDelay(0))
+	m, ok := lo.Find(slices.Concat(rounds.First, rounds.Second), func(m planner.Method) bool { _, ok := m.(T); return ok })
+	Expect(ok).To(BeTrue())
+	return m.(T)
+}
+
+// generations counts the passes that ran a method's Generate, in passMemory.
+type generations struct {
+	planner.Method
+	n int
+}
+
+func (g *generations) Generate(ctx context.Context, p *planner.Plan, candidates []*planner.Candidate) error {
+	g.n++
+	return g.Method.Generate(ctx, p, candidates)
+}
+
+// passMemory is what the planner keeps between the passes generate runs in a spec; counted wraps each method it ran.
+var passMemory *planner.Memory
+var counted map[planner.Method]*generations
+
+func countedMethod(m planner.Method) *generations {
+	if counted[m] == nil {
+		counted[m] = &generations{Method: m}
+	}
+	return counted[m]
+}
+
+// generate runs m in a pass of its own, as the disruption controller's pass would, and returns the moves it planned.
+// The passes of a spec share what the planner keeps about m between passes.
+func generate(m planner.Method) ([]*planner.Move, error) {
+	p, err := planner.NewPass(disruptionController.Executor().Reader(), recorder, passMemory).Generate(ctx, countedMethod(m), nil)
+	if err != nil {
+		return nil, err
+	}
+	return p.Moves(), nil
+}
+
+// foundNothing reports whether the planner has marked m as having found nothing: the next pass, run now, skips it.
+func foundNothing(m planner.Method) bool {
+	GinkgoHelper()
+	before := countedMethod(m).n
+	_, err := generate(m)
+	Expect(err).ToNot(HaveOccurred())
+	return countedMethod(m).n == before
+}
+
+// checkMove makes the changes during, then executes a method's move, as a disruption pass does once the move's wait
+// is over. It returns the error that stopped or failed the move.
+func checkMove(m *planner.Move, during func()) (*planner.Move, error) {
+	during()
+	out := disruptionController.Executor().Execute(ctx, []*planner.Move{m})
+	if err, ok := out.Stopped[m]; ok {
+		return m, err
+	}
+	return m, out.Failed[m]
+}
+
+// checkBefore runs the move's checks before step s, as the executor and steps do, and returns a *planner.StopError
+// for the first that fails.
+func checkBefore(m *planner.Move, s planner.Step) error {
+	return planner.RunChecks(ctx, disruptionController.Executor().Reader().Before(s, nil), m, s)
+}
+
+// candidatesOf are the candidates of the method's class that the method takes, as a pass lists them.
+func candidatesOf(m planner.Method) []*planner.Candidate {
+	GinkgoHelper()
+	all, err := disruptionController.Executor().Reader().Candidates(ctx, m.Facts().Class)
+	Expect(err).ToNot(HaveOccurred())
+	return lo.Filter(all, func(c *planner.Candidate, _ int) bool { ok, _ := m.ShouldDisrupt(ctx, c); return ok })
+}
+
+// ExpectMakeMoveLaunchesReady makes the NodeClaims a move launched deployed and initialized.
+func ExpectMakeMoveLaunchesReady(ctx context.Context, c client.Client, clk clock.Clock, cluster *state.Cluster, cloudProvider cloudprovider.CloudProvider, m *planner.Move) {
+	GinkgoHelper()
+	for _, l := range m.Launches() {
+		nc := &v1.NodeClaim{}
+		Expect(c.Get(ctx, types.NamespacedName{Name: l.Name}, nc)).To(Succeed())
+		nc, n := ExpectNodeClaimDeployedAndStateUpdated(ctx, c, cluster, cloudProvider, nc)
+		ExpectMakeNodeClaimsInitialized(ctx, c, clk, nc)
+		ExpectMakeNodesInitialized(ctx, c, clk, n)
+	}
+}
+
+// ExpectEvictionsCompleted runs the eviction queue for each pod it holds from the move's sources, and deletes each pod
+// it evicted, as kubelet would once the pod's containers stop.
+func ExpectEvictionsCompleted(m *planner.Move) {
+	GinkgoHelper()
+	for _, src := range m.ActiveSources() {
+		pods, err := nodeutils.GetPods(ctx, env.Client, src.Node.Name)
+		Expect(err).ToNot(HaveOccurred())
+		for _, p := range pods {
+			if !evictionQueue.Has(p) {
+				continue
+			}
+			ExpectObjectReconciled(ctx, env.Client, evictionQueue, p)
+			stored := &corev1.Pod{}
+			if err := env.Client.Get(ctx, client.ObjectKeyFromObject(p), stored); err == nil && stored.DeletionTimestamp.IsZero() {
+				continue
+			}
+			ExpectDeleted(ctx, env.Client, p)
+			ExpectPodsStateUpdated(p)
+		}
+	}
+}
+
+// budgetTicker is a clock for the planner's time budget that moves one second forward every time it is read, so how
+// much of a search fits in a budget is fixed by the code, not by how fast the test runs.
+type budgetTicker struct {
+	clock.Clock
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *budgetTicker) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(time.Second)
+	return c.now
+}
+func (c *budgetTicker) Since(t time.Time) time.Duration { return c.Now().Sub(t) }
+
+// budgetedPass is a pass whose time budget is d on a budgetTicker, reading the cluster as the controller's pass does,
+// keeping what the planner keeps about methods in memory.
+func budgetedPass(d time.Duration, memory *planner.Memory) *planner.Pass {
+	ps := planner.NewPass(planner.NewReader(plannerClients(&budgetTicker{Clock: env.Clock, now: env.Clock.Now()}), steps(), nil), recorder, memory)
+	ps.StartTimeBudget(d)
+	return ps
+}
 
 var clusterCost *cost.ClusterCost
 var cluster *state.Cluster
@@ -250,6 +423,7 @@ var _ = BeforeEach(func() {
 	nodePoolBackoff = nodepoolbackoff.NewState(env.Clock)
 	*queue = lo.FromPtr(disruption.NewQueue(env.Client, recorder, cluster, env.Clock, prov, nodePoolBackoff))
 	disruptionController = newController()
+	passMemory, counted = planner.NewMemory(), map[planner.Method]*generations{}
 	cluster.MarkUnconsolidated()
 
 	// Reset Feature Flags to test defaults
@@ -568,11 +742,11 @@ var _ = Describe("Simulate Scheduling", func() {
 		ExpectSingletonReconciled(ctx, disruptionController)
 
 		// disruption won't delete the old node until the new node is ready
-		Expect(queue.GetCommands()).To(HaveLen(1))
-		ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, queue.GetCommands()[0])
+		Expect(steps().Moves()).To(HaveLen(1))
+		ExpectMakeMoveLaunchesReady(ctx, env.Client, env.Clock, cluster, cloudProvider, steps().Moves()[0])
 
 		// Process the item so that the nodes can be deleted.
-		ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+		ExpectStepsReconciled(nodeClaim)
 		// Cascade any deletion of the nodeClaim to the node
 		ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 
@@ -720,7 +894,24 @@ var _ = Describe("Disruption Taints", func() {
 		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
 		ExpectApplied(ctx, env.Client, nodeClaim, nodePool)
 	})
-	It("should remove taints from NodeClaims that were left tainted from a previous disruption action", func() {
+	It("should clear the drain's termination timestamp and Drained condition from NodeClaims it reopens", Label("P3.33", "P5.7"), func() {
+		nodePool.Spec.Disruption.ConsolidateAfter = v1.MustParseNillableDuration("Never")
+		node.Spec.Taints = append(node.Spec.Taints, v1.DisruptedNoScheduleTaint)
+		nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{
+			v1.NodeClaimTerminationTimestampAnnotationKey: env.Clock.Now().Add(-time.Minute).Format(time.RFC3339),
+		})
+		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDisruptionReason)
+		nodeClaim.StatusConditions().SetUnknown(v1.ConditionTypeDrained)
+		ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+		ExpectSingletonReconciled(ctx, disruptionController)
+		Expect(ExpectNodeExists(ctx, env.Client, node.Name).Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
+		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
+		Expect(nodeClaim.Annotations).ToNot(HaveKey(v1.NodeClaimTerminationTimestampAnnotationKey))
+		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrained)).To(BeNil())
+		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDisruptionReason)).To(BeNil())
+	})
+	It("should remove taints from NodeClaims that were left tainted from a previous disruption action", Label("P0.4", "P5.11", "P5.18"), func() {
 		pod := test.Pod(test.PodOptions{
 			ResourceRequirements: corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{
@@ -747,7 +938,7 @@ var _ = Describe("Disruption Taints", func() {
 		Expect(nodeClaims).To(HaveLen(1))
 		Expect(nodeClaims[0].StatusConditions().Get(v1.ConditionTypeDisruptionReason)).To(BeNil())
 	})
-	It("should add and remove taints from NodeClaims that fail to disrupt", func() {
+	It("should add and remove taints from NodeClaims that fail to disrupt", Label("P0.4", "P5.7"), func() {
 		nodePool.Spec.Disruption.ConsolidationPolicy = v1.ConsolidationPolicyWhenEmptyOrUnderutilized
 		pod := test.Pod(test.PodOptions{
 			ResourceRequirements: corev1.ResourceRequirements{
@@ -766,7 +957,7 @@ var _ = Describe("Disruption Taints", func() {
 		ExpectSingletonReconciled(ctx, disruptionController)
 
 		// Process the item so that the nodes can be deleted.
-		cmds := queue.GetCommands()
+		cmds := steps().Moves()
 		Expect(cmds).To(HaveLen(1))
 
 		node = ExpectNodeExists(ctx, env.Client, node.Name)
@@ -786,7 +977,7 @@ var _ = Describe("Disruption Taints", func() {
 		ExpectNotFound(ctx, env.Client, createdNodeClaim[0])
 		cluster.DeleteNodeClaim(createdNodeClaim[0].Name)
 
-		ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+		ExpectStepReconciled(nodeClaim)
 
 		node = ExpectNodeExists(ctx, env.Client, node.Name)
 		Expect(node.Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
@@ -2273,6 +2464,8 @@ var _ = Describe("Metrics", func() {
 		// only allow one node to be disruptable
 		nodeClaims[0].StatusConditions().SetTrue(v1.ConditionTypeDrifted)
 		Expect(nodeClaims[1].StatusConditions().Clear(v1.ConditionTypeConsolidatable)).To(Succeed())
+		// Consolidation, on the planner, runs before drift on upstream's path: it mustn't take the drifted node first.
+		Expect(nodeClaims[0].StatusConditions().Clear(v1.ConditionTypeConsolidatable)).To(Succeed())
 
 		ExpectApplied(ctx, env.Client, pods[0], pods[1], pods[2], pods[3], nodeClaims[0], nodes[0], nodeClaims[1], nodes[1], nodePool)
 
@@ -2344,6 +2537,9 @@ var _ = Describe("Metrics", func() {
 		})
 	})
 	It("should fire metrics for multi-node delete disruption", func() {
+		// Pair consolidation would find the same two-node delete; identical moves conflict and the executor runs one of
+		// them, so the spec leaves it out to see multi-node's.
+		disruptionController = newControllerWithoutPair()
 		// create our RS so we can link a pod to it
 		rs := test.ReplicaSet()
 		ExpectApplied(ctx, env.Client, rs)
@@ -2494,7 +2690,7 @@ var _ = Describe("Metrics", func() {
 		// inform cluster state about nodes and nodeclaims
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{nodes[0], nodes[1], nodes[2]}, []*v1.NodeClaim{nodeClaims[0], nodeClaims[1], nodeClaims[2]})
 		// create timeout in the past
-		timeoutCtx, cancel := context.WithTimeout(ctx, -disruption.MultiNodeConsolidationTimeoutDuration)
+		timeoutCtx, cancel := context.WithTimeout(ctx, -time.Minute)
 		defer cancel()
 
 		ExpectSingletonReconciled(timeoutCtx, disruptionController)

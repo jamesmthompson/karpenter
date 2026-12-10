@@ -37,55 +37,53 @@ import (
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
 
-// observedMethod is a method whose Generate calls before first and after last, and records the budgets it was given
-// and the moves it returned.
+// observedMethod is a method whose Generate calls before first and after last, and records how many of its
+// candidates the budget left in the pass covered together, and the moves it planned.
 type observedMethod struct {
-	disruption.Method
-	before func()
-	after  func()
-	mu     sync.Mutex
-	calls  []map[string]int
-	moves  []*disruption.Move
+	planner.Method
+	before  func()
+	after   func()
+	mu      sync.Mutex
+	covered []int
+	moves   []*planner.Move
 }
 
-func (o *observedMethod) Generate(ctx context.Context, budgets disruption.BudgetsLeft, candidates ...*disruption.Candidate) ([]*disruption.Move, error) {
+func (o *observedMethod) Generate(ctx context.Context, p *planner.Plan, candidates []*planner.Candidate) error {
 	if o.before != nil {
 		o.before()
 	}
 	o.mu.Lock()
-	o.calls = append(o.calls, lo.Assign(budgets))
+	o.covered = append(o.covered, len(p.Covered(ctx, candidates)))
 	o.mu.Unlock()
-	moves, err := o.Method.Generate(ctx, budgets, candidates...)
+	err := o.Method.Generate(ctx, p, candidates)
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.moves = append(o.moves, moves...)
+	o.moves = append(o.moves, p.Moves()...)
 	if o.after != nil {
 		o.after()
 	}
-	return moves, err
+	return err
 }
 
-// gatedClock is a generation budget clock on real time that runs gate before every read.
-type gatedClock struct{ gate func() }
-
-func (c gatedClock) Now() time.Time                  { c.gate(); return time.Now() }
-func (c gatedClock) Since(t time.Time) time.Duration { return c.Now().Sub(t) }
-
-// observed returns the methods (with a move delay of delay), emptiness and each consolidation method wrapped in an
-// observedMethod.
-func observed(delay time.Duration) ([]disruption.Method, map[string]*observedMethod) {
+// observed returns the planner pass's rounds (with a move delay of delay), emptiness and single-node and multi-node
+// consolidation each wrapped in an observedMethod, and a controller that runs them.
+func observed(delay time.Duration) (*disruption.Controller, map[string]*observedMethod) {
 	byType := map[string]*observedMethod{}
-	methods := lo.Map(disruption.NewMethods(ctx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost, disruption.WithDelay(delay)),
-		func(m disruption.Method, _ int) disruption.Method {
-			switch m.ConsolidationType() {
+	wrap := func(ms []planner.Method) []planner.Method {
+		return lo.Map(ms, func(m planner.Method, _ int) planner.Method {
+			switch t := m.Facts().Metric; t {
 			case "empty", "single", "multi":
-				o := &observedMethod{Method: m}
-				byType[m.ConsolidationType()] = o
-				return o
+				byType[t] = &observedMethod{Method: m}
+				return byType[t]
 			}
 			return m
 		})
-	return methods, byType
+	}
+	rounds := disruption.NewRounds(cluster, disruption.WithDelay(delay))
+	rounds.First, rounds.Second = wrap(rounds.First), wrap(rounds.Second)
+	c := disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
+		disruption.WithMethods(), disruption.WithExecutor(newExecutor()), disruption.WithRounds(rounds))
+	return c, byType
 }
 
 var _ = Describe("Execution in rounds", func() {
@@ -130,10 +128,12 @@ var _ = Describe("Execution in rounds", func() {
 	sourcePools := func(o *observedMethod) []string {
 		o.mu.Lock()
 		defer o.mu.Unlock()
-		return lo.Uniq(lo.FlatMap(o.moves, func(m *disruption.Move, _ int) []string {
-			return lo.Map(m.Sources(), func(c *disruption.Candidate, _ int) string { return c.NodePool.Name })
+		return lo.Uniq(lo.FlatMap(o.moves, func(m *planner.Move, _ int) []string {
+			return lo.Map(m.Sources(), func(c *planner.Candidate, _ int) string { return c.NodePool.Name })
 		}))
 	}
+	// started reports whether a move with the node with this provider ID as a source has started.
+	started := func(providerID string) bool { return disruptionController.Executor().Steps().HasAny(providerID) }
 	providerID := func(n *corev1.Node) string { return n.Spec.ProviderID }
 
 	BeforeEach(func() {
@@ -146,44 +146,47 @@ var _ = Describe("Execution in rounds", func() {
 		np := pool("100%")
 		ExpectApplied(ctx, env.Client, np)
 		nodes := nodesIn(np, 4, 1)
-		methods, byType := observed(0)
+		c, byType := observed(0)
+		disruptionController = c
 		var sawDelete atomic.Bool
 		byType["multi"].before = func() {
 			// Multi-node generation doesn't finish until the empty node's move has started, or a while has passed.
 			deadline := time.Now().Add(10 * time.Second)
-			for time.Now().Before(deadline) && !queue.HasAny(providerID(nodes[0])) {
+			for time.Now().Before(deadline) && !started(providerID(nodes[0])) {
 				time.Sleep(10 * time.Millisecond)
 			}
-			sawDelete.Store(queue.HasAny(providerID(nodes[0])))
+			sawDelete.Store(started(providerID(nodes[0])))
 		}
-		ExpectSingletonReconciled(ctx, newController(env.Client, prov, queue, false, methods...))
+		ExpectSingletonReconciled(ctx, disruptionController)
 		Expect(sawDelete.Load()).To(BeTrue(), "the empty node's delete had not started while multi-node consolidation generated")
 	})
 	It("generates no consolidation for a NodePool whose budget the empty-node deletes use up", Label("P3.3"), func() {
 		np := pool("1")
 		ExpectApplied(ctx, env.Client, np)
 		nodes := nodesIn(np, 3, 1)
-		methods, byType := observed(0)
-		ExpectSingletonReconciled(ctx, newController(env.Client, prov, queue, false, methods...))
-		Expect(queue.HasAny(providerID(nodes[0]))).To(BeTrue())
+		c, byType := observed(0)
+		disruptionController = c
+		ExpectSingletonReconciled(ctx, disruptionController)
+		Expect(started(providerID(nodes[0]))).To(BeTrue())
 		for _, t := range []string{"single", "multi"} {
-			Expect(byType[t].calls).To(BeEmpty(), "%s consolidation generated", t)
+			Expect(byType[t].covered).To(Equal([]int{0}), "%s consolidation had budget", t)
+			Expect(byType[t].moves).To(BeEmpty(), "%s consolidation planned", t)
 		}
-		Expect(queue.HasAny(providerID(nodes[1])) || queue.HasAny(providerID(nodes[2]))).To(BeFalse())
+		Expect(started(providerID(nodes[1])) || started(providerID(nodes[2]))).To(BeFalse())
 	})
 	It("still generates consolidation, in the same pass, for a NodePool with budget left", Label("P3.3"), func() {
 		full, roomy := pool("1"), pool("100%")
 		ExpectApplied(ctx, env.Client, full, roomy)
 		fullNodes := nodesIn(full, 3, 1)
 		roomyNodes := nodesIn(roomy, 3, 0)
-		methods, byType := observed(0)
-		ExpectSingletonReconciled(ctx, newController(env.Client, prov, queue, false, methods...))
-		Expect(queue.HasAny(providerID(fullNodes[0]))).To(BeTrue())
-		Expect(byType["single"].calls).ToNot(BeEmpty())
-		Expect(byType["single"].calls[0]).To(HaveKeyWithValue(full.Name, 0))
+		c, byType := observed(0)
+		disruptionController = c
+		ExpectSingletonReconciled(ctx, disruptionController)
+		Expect(started(providerID(fullNodes[0]))).To(BeTrue())
+		Expect(byType["single"].covered).To(HaveLen(1))
 		Expect(append(sourcePools(byType["single"]), sourcePools(byType["multi"])...)).To(ContainElement(roomy.Name))
 		Expect(append(sourcePools(byType["single"]), sourcePools(byType["multi"])...)).ToNot(ContainElement(full.Name))
-		Expect(lo.SomeBy(roomyNodes, func(n *corev1.Node) bool { return queue.HasAny(providerID(n)) })).To(BeTrue())
+		Expect(lo.SomeBy(roomyNodes, func(n *corev1.Node) bool { return started(providerID(n)) })).To(BeTrue())
 	})
 	It("generates the second round against budgets read once, before the first round executes", Label("P3.3", "P5.2"), func() {
 		// The budget allows 2; the empty-node delete needs 1, so consolidation has 1 left. Read after the delete had
@@ -192,41 +195,34 @@ var _ = Describe("Execution in rounds", func() {
 		np := pool("2")
 		ExpectApplied(ctx, env.Client, np)
 		nodes := nodesIn(np, 4, 1)
-		methods, byType := observed(0)
-		var emptyGenerated atomic.Bool
-		byType["empty"].after = func() { emptyGenerated.Store(true) }
-		// Once emptiness has generated, the second round's methods don't start until the empty node's delete has
-		// started: their generation budget check waits for it.
-		clk := gatedClock{gate: func() {
-			if !emptyGenerated.Load() {
-				return
-			}
+		c, byType := observed(0)
+		disruptionController = c
+		// The second round's methods don't generate until the empty node's delete has started.
+		waitForDelete := func() {
 			deadline := time.Now().Add(10 * time.Second)
-			for time.Now().Before(deadline) && !queue.HasAny(providerID(nodes[0])) {
+			for time.Now().Before(deadline) && !started(providerID(nodes[0])) {
 				time.Sleep(10 * time.Millisecond)
 			}
-		}}
-		pl := planner.New(env.Clock, env.Client, cluster, prov, cloudProvider, recorder, queue, clusterCost, planner.DefaultOptions())
-		opts := append(pl.Install(ctx, checkedMethods(methods)...), disruption.WithGenerationBudget(time.Hour, clk))
-		ExpectSingletonReconciled(ctx, disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost, opts...))
-		Expect(queue.HasAny(providerID(nodes[0]))).To(BeTrue())
+		}
+		byType["single"].before, byType["multi"].before = waitForDelete, waitForDelete
+		ExpectSingletonReconciled(ctx, disruptionController)
+		Expect(started(providerID(nodes[0]))).To(BeTrue())
 		for _, t := range []string{"single", "multi"} {
-			Expect(byType[t].calls).To(HaveLen(1), "%s consolidation generated", t)
-			Expect(byType[t].calls[0]).To(HaveKeyWithValue(np.Name, 1), "%s consolidation's budget", t)
+			Expect(byType[t].covered).To(Equal([]int{1}), "%s consolidation's budget", t)
 		}
 	})
 	It("makes an empty-node delete generated early wait its whole delay, and checks it after", Label("P3.5", "P5.1"), func() {
 		np := pool("100%")
 		ExpectApplied(ctx, env.Client, np)
 		nodes := nodesIn(np, 3, 1)
-		methods, byType := observed(15 * time.Second)
+		c, byType := observed(15 * time.Second)
 		generated := make(chan struct{})
 		var once sync.Once
 		byType["single"].before = func() {
 			// Single-node generation takes 10s of the clock, after the empty node's move was generated.
 			once.Do(func() { env.Clock.Step(10 * time.Second); close(generated) })
 		}
-		c := newController(env.Client, prov, queue, true, methods...)
+		disruptionController = c
 		var done atomic.Bool
 		go func() {
 			defer GinkgoRecover()
@@ -236,10 +232,10 @@ var _ = Describe("Execution in rounds", func() {
 		<-generated
 		Eventually(env.Clock.HasWaiters).Should(BeTrue())
 		// 10s after it was generated, the empty node's move is still waiting.
-		Consistently(func() bool { return queue.HasAny(providerID(nodes[0])) }, time.Second).Should(BeFalse())
+		Consistently(func() bool { return started(providerID(nodes[0])) }, time.Second).Should(BeFalse())
 		env.Clock.Step(5 * time.Second)
 		// 15s after: it has run its checks and started.
-		Eventually(func() bool { return queue.HasAny(providerID(nodes[0])) }, 10*time.Second).Should(BeTrue())
+		Eventually(func() bool { return started(providerID(nodes[0])) }, 10*time.Second).Should(BeTrue())
 		Eventually(func() bool {
 			if env.Clock.HasWaiters() {
 				env.Clock.Step(15 * time.Second)

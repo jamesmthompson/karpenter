@@ -84,14 +84,6 @@ var _ = Describe("Generation budget", func() {
 		}
 	})
 
-	It("records a pass that didn't run out of budget", func() {
-		ExpectApplied(ctx, env.Client, nodePool, nodeClaims[0], nodes[0])
-		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes[:1], nodeClaims[:1])
-		c := budgetedController(time.Hour)
-		ExpectSingletonReconciled(ctx, c)
-		Expect(c.LastGeneration()).To(Equal(disruption.GenerationOutcome{}))
-		Expect(queue.GetMoves()).To(HaveLen(1))
-	})
 	It("records the budgeted methods a spent budget didn't reach, and still runs the others", Label("P0.9", "P5.3"), func() {
 		// The budget is spent before the first budgeted method: emptiness doesn't generate, drift does.
 		nodeClaims[0].StatusConditions().SetTrue(v1.ConditionTypeDrifted)
@@ -106,65 +98,6 @@ var _ = Describe("Generation budget", func() {
 		moves := queue.GetMoves()
 		Expect(moves).To(HaveLen(1))
 		Expect(moves[0].Reason()).To(Equal(v1.DisruptionReasonDrifted))
-	})
-	It("resumes single-node consolidation at the candidate the budget stopped it at", Label("P5.3", "P6.9"), func() {
-		// nodes[0] has one pod that must stay on it, so it ranks first (one pod) and can't be consolidated;
-		// nodes[1]'s two pods fit on nodes[0]. The budget allows one candidate per pass (the deadline, the check before
-		// the method, one check per candidate, one second each).
-		pinned := test.Pod(test.PodOptions{NodeSelector: map[string]string{corev1.LabelHostname: nodes[0].Name},
-			ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}}})
-		movable := test.Pods(2, test.PodOptions{ObjectMeta: metav1.ObjectMeta{OwnerReferences: ownerReferences()},
-			ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}}})
-		nodes[0].Labels[corev1.LabelHostname] = nodes[0].Name
-		ExpectApplied(ctx, env.Client, nodePool, nodeClaims[0], nodes[0], nodeClaims[1], nodes[1], pinned, movable[0], movable[1])
-		ExpectManualBinding(ctx, env.Client, pinned, nodes[0])
-		ExpectManualBinding(ctx, env.Client, movable[0], nodes[1])
-		ExpectManualBinding(ctx, env.Client, movable[1], nodes[1])
-		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
-		c := budgetedController(3*time.Second, plannerMethod[*disruption.SingleNodeConsolidation]())
-
-		// Pass 1: nodes[0] is evaluated and can't be consolidated; the budget stops the method at nodes[1].
-		ExpectSingletonReconciled(ctx, c)
-		Expect(c.LastGeneration()).To(Equal(disruption.GenerationOutcome{BudgetHit: true, StoppedIn: []string{"single"}}))
-		Expect(queue.GetMoves()).To(BeEmpty())
-
-		// Pass 2: it starts at nodes[1], which it deletes. Starting over, it would evaluate nodes[0] and stop again.
-		ExpectSingletonReconciled(ctx, c)
-		moves := queue.GetMoves()
-		Expect(moves).To(HaveLen(1))
-		Expect(moves[0].SourceNodeNames()).To(ConsistOf(nodes[1].Name))
-	})
-	It("doesn't mark the cluster consolidated when the budget stops a multi-node search that found nothing yet", Label("P2.24", "P5.3"), func() {
-		// Each node has one pod that fits on a cheaper node with the other's: a multi-node move replaces both.
-		movable := test.Pods(2, test.PodOptions{ObjectMeta: metav1.ObjectMeta{OwnerReferences: ownerReferences()},
-			ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}}})
-		ExpectApplied(ctx, env.Client, nodePool, nodeClaims[0], nodes[0], nodeClaims[1], nodes[1], movable[0], movable[1])
-		ExpectManualBinding(ctx, env.Client, movable[0], nodes[0])
-		ExpectManualBinding(ctx, env.Client, movable[1], nodes[1])
-		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
-		multi := plannerMethod[*disruption.MultiNodeConsolidation]()
-
-		// Pass 1: the budget (the deadline, the check before the method) stops the search before its first step.
-		c := budgetedController(2*time.Second, multi)
-		ExpectSingletonReconciled(ctx, c)
-		Expect(c.LastGeneration()).To(Equal(disruption.GenerationOutcome{BudgetHit: true, StoppedIn: []string{"multi"}}))
-		Expect(queue.GetMoves()).To(BeEmpty())
-		Expect(multi.IsConsolidated()).To(BeFalse(), "a search the budget stopped found nothing yet")
-
-		// Pass 2, nothing having changed: the search resumes and finds the move, instead of skipping as consolidated.
-		ExpectSingletonReconciled(ctx, budgetedController(time.Hour, multi))
-		moves := queue.GetMoves()
-		Expect(moves).To(HaveLen(1))
-		Expect(moves[0].SourceNodeNames()).To(ConsistOf(nodes[0].Name, nodes[1].Name))
-	})
-	It("stops emptiness at the empty node the budget runs out at, with the moves it made", Label("P5.3"), func() {
-		ExpectApplied(ctx, env.Client, nodePool, nodeClaims[0], nodes[0], nodeClaims[1], nodes[1])
-		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
-		// The budget allows one empty node (the deadline, the check before the method, one check per node).
-		c := budgetedController(3*time.Second, plannerMethod[*disruption.Emptiness]())
-		ExpectSingletonReconciled(ctx, c)
-		Expect(c.LastGeneration()).To(Equal(disruption.GenerationOutcome{BudgetHit: true, StoppedIn: []string{"empty"}}))
-		Expect(queue.GetMoves()).To(HaveLen(1))
 	})
 })
 

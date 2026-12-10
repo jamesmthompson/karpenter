@@ -17,6 +17,8 @@ limitations under the License.
 package disruption_test
 
 import (
+	"context"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
@@ -26,6 +28,7 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
@@ -70,8 +73,7 @@ var _ = Describe("Destinations after pods leave the destination nodes", func() {
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
 
 		// The checks' view reads every node, as a pass's candidate listing does at its start.
-		checks := disruption.NewChecks(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost)
-		_, err := checks.Reader().Candidates(ctx, disruption.GracefulDisruptionClass, nil)
+		_, err := disruptionController.Executor().Reader().Candidates(ctx, planner.Graceful)
 		Expect(err).ToNot(HaveOccurred())
 
 		// A scale-down removes the big pods from nodes[1] and nodes[2].
@@ -79,12 +81,7 @@ var _ = Describe("Destinations after pods leave the destination nodes", func() {
 		ExpectPodsStateUpdated(big1, big2)
 
 		// Planning deletes nodes[0]: its big pod now fits on nodes[1] or nodes[2].
-		single := disruption.NewSingleNodeConsolidation(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
-		candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, single.ShouldDisrupt, single.Class(), queue)
-		Expect(err).ToNot(HaveOccurred())
-		candidates = lo.Filter(candidates, func(c *disruption.Candidate, _ int) bool { return c.Name() == nodes[0].Name })
-		Expect(candidates).To(HaveLen(1))
-		moves, err := single.Generate(ctx, map[string]int{nodePool.Name: 10}, candidates...)
+		moves, err := generate(onlyNodes(disruption.NewSingleNodeConsolidation(disruption.WithDelay(0)), nodes[0].Name))
 		Expect(err).ToNot(HaveOccurred())
 		Expect(moves).To(HaveLen(1))
 		Expect(moves[0].Launches()).To(BeEmpty(), "a delete: the big pod fits on an existing node")
@@ -95,7 +92,7 @@ var _ = Describe("Destinations after pods leave the destination nodes", func() {
 		ExpectManualBinding(ctx, env.Client, late, nodes[1])
 		ExpectPodsStateUpdated(late)
 
-		Expect(moves[0].Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		Expect(checkBefore(moves[0], planner.Step1)).To(Succeed())
 	})
 })
 
@@ -133,15 +130,11 @@ var _ = Describe("Destinations claim before step 2", func() {
 		ExpectManualBinding(ctx, env.Client, keep2, nodes[2])
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
 
-		single := disruption.NewSingleNodeConsolidation(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
-		candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, single.ShouldDisrupt, single.Class(), queue)
-		Expect(err).ToNot(HaveOccurred())
-		candidates = lo.Filter(candidates, func(c *disruption.Candidate, _ int) bool { return c.Name() == nodes[0].Name })
-		moves, err := single.Generate(ctx, map[string]int{nodePool.Name: 10}, candidates...)
+		moves, err := generate(onlyNodes(disruption.NewSingleNodeConsolidation(disruption.WithDelay(0)), nodes[0].Name))
 		Expect(err).ToNot(HaveOccurred())
 		Expect(moves).To(HaveLen(1))
 		move := moves[0]
-		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		Expect(checkBefore(move, planner.Step1)).To(Succeed())
 		claimed := move.Footprint().Destinations
 		Expect(claimed.Len()).To(Equal(1))
 
@@ -152,7 +145,21 @@ var _ = Describe("Destinations claim before step 2", func() {
 		ExpectApplied(ctx, env.Client, filler)
 		ExpectManualBinding(ctx, env.Client, filler, first)
 		ExpectPodsStateUpdated(filler)
-		Expect(move.Check(ctx, nil, disruption.StepLaunch)).To(Succeed())
+		Expect(checkBefore(move, planner.Step1)).To(Succeed())
 		Expect(move.Footprint().Destinations.Has(other.Spec.ProviderID)).To(BeTrue())
 	})
 })
+
+// onlyNodes is m with only the candidates on the named nodes.
+func onlyNodes(m planner.Method, names ...string) planner.Method {
+	return &nodesOnly{Method: m, names: names}
+}
+
+type nodesOnly struct {
+	planner.Method
+	names []string
+}
+
+func (o *nodesOnly) Generate(ctx context.Context, p *planner.Plan, candidates []*planner.Candidate) error {
+	return o.Method.Generate(ctx, p, lo.Filter(candidates, func(c *planner.Candidate, _ int) bool { return lo.Contains(o.names, c.Name()) }))
+}

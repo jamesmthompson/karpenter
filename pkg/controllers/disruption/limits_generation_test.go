@@ -25,6 +25,7 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
@@ -35,13 +36,11 @@ import (
 var _ = Describe("NodePool limits at generation", func() {
 	var nodePool *v1.NodePool
 
-	generate := func() []*disruption.Move {
+	proposed := func() []*planner.Move {
 		GinkgoHelper()
-		single := disruption.NewSingleNodeConsolidation(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
-		candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, single.ShouldDisrupt, single.Class(), queue)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(candidates).To(HaveLen(1))
-		moves, err := single.Generate(ctx, map[string]int{nodePool.Name: 10}, candidates...)
+		single := disruption.NewSingleNodeConsolidation(disruption.WithDelay(0))
+		Expect(candidatesOf(single)).To(HaveLen(1))
+		moves, err := generate(single)
 		Expect(err).ToNot(HaveOccurred())
 		return moves
 	}
@@ -76,13 +75,13 @@ var _ = Describe("NodePool limits at generation", func() {
 	})
 
 	It("proposes a replacement in a NodePool within its limits", func() {
-		moves := generate()
+		moves := proposed()
 		Expect(moves).To(HaveLen(1))
 		Expect(moves[0].Launches()).To(HaveLen(1))
 	})
 	It("proposes no replacement in a NodePool whose usage already exceeds its limits", Label("P3.7"), func() {
 		nodePool.Spec.Limits = v1.Limits(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")})
 		ExpectApplied(ctx, env.Client, nodePool)
-		Expect(generate()).To(BeEmpty())
+		Expect(proposed()).To(BeEmpty())
 	})
 })
