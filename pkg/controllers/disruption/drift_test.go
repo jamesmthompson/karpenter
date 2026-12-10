@@ -79,7 +79,7 @@ var _ = Describe("Drift", func() {
 		})
 	})
 	Context("Metrics", func() {
-		It("should correctly report eligible drifted nodes", func() {
+		It("should correctly report eligible drifted nodes", Label("P0.8"), func() {
 			eligibleNodesLabels := map[string]string{
 				metrics.ReasonLabel: strings.ToLower(string(v1.DisruptionReasonDrifted)),
 			}
@@ -121,7 +121,7 @@ var _ = Describe("Drift", func() {
 			ExpectApplied(ctx, env.Client, rs)
 			Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(rs), rs)).To(Succeed())
 		})
-		It("should only consider 3 nodes allowed to be disrupted because of budgets", func() {
+		It("should only consider 3 nodes allowed to be disrupted because of budgets", Label("P0.8", "P6.7"), func() {
 			nodeClaims, nodes = test.NodeClaimsAndNodes(numNodes, v1.NodeClaim{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{
@@ -394,7 +394,7 @@ var _ = Describe("Drift", func() {
 			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
 			Expect(nodeClaim.StatusConditions().Clear(v1.ConditionTypeConsolidatable)).To(BeNil())
 		})
-		It("should continue to the next drifted node if the first cannot reschedule all pods", func() {
+		It("should continue to the next drifted node if the first cannot reschedule all pods", Label("P2.26"), func() {
 			pod := test.Pod(test.PodOptions{
 				ResourceRequirements: corev1.ResourceRequirements{
 					Requests: corev1.ResourceList{
@@ -491,7 +491,7 @@ var _ = Describe("Drift", func() {
 			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(1))
 			ExpectExists(ctx, env.Client, nodeClaim)
 		})
-		It("should delete drifted nodes with the karpenter.sh/do-not-disrupt annotation set to false", func() {
+		It("should delete drifted nodes with the karpenter.sh/do-not-disrupt annotation set to false", Label("P2.12"), func() {
 			node.Annotations = lo.Assign(node.Annotations, map[string]string{v1.DoNotDisruptAnnotationKey: "false"})
 			labels := map[string]string{
 				"app": "test",
@@ -618,7 +618,7 @@ var _ = Describe("Drift", func() {
 			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(1))
 			ExpectExists(ctx, env.Client, nodeClaim)
 		})
-		Context("Pods whose eviction is blocked", func() {
+		Context("Pods whose eviction is blocked", Label("P7.6"), func() {
 			// A drifted NodeClaim with a terminationGracePeriod drains to its deadline, when the pods whose eviction is
 			// blocked are deleted. Drift plans room for those a controller will recreate, and only for those.
 			var rs *appsv1.ReplicaSet
@@ -682,7 +682,7 @@ var _ = Describe("Drift", func() {
 				Expect(b).To(HaveKeyWithValue(blocked.UID, ""))
 				Expect(b).ToNot(HaveKey(jobPod.UID))
 			})
-			It("should not plan room for a blocked pod with no owner", func() {
+			It("should not plan room for a blocked pod with no owner", Label("P7.6"), func() {
 				blocked := pdbBlocked()
 				orphan := test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: podLabels}})
 				ExpectApplied(ctx, env.Client, nodeClaim, node, nodePool, blocked, orphan, budget())
@@ -861,7 +861,7 @@ var _ = Describe("Drift", func() {
 			// All grace periods expired, drift should now proceed
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(2))
 		})
-		It("should replace drifted nodes", func() {
+		It("should replace drifted nodes", Label("P6.7"), func() {
 			labels := map[string]string{
 				"app": "test",
 			}
@@ -910,7 +910,7 @@ var _ = Describe("Drift", func() {
 			Expect(nodeclaims[0].Name).ToNot(Equal(nodeClaim.Name))
 			Expect(nodes[0].Name).ToNot(Equal(node.Name))
 		})
-		It("should delete drifted nodes", func() {
+		It("should delete drifted nodes", Label("P4.11"), func() {
 			labels := map[string]string{
 				"app": "test",
 			}
@@ -988,7 +988,7 @@ var _ = Describe("Drift", func() {
 				metrics.ReasonLabel: strings.ToLower(string(v1.DisruptionReasonDrifted)),
 			})
 		})
-		It("should drift empty nodes before non-empty nodes", func() {
+		It("should drift empty nodes before non-empty nodes", Label("P2.26"), func() {
 			nodePool.Spec.Disruption.ConsolidateAfter = v1.MustParseNillableDuration("Never")
 			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
 
@@ -1126,7 +1126,7 @@ var _ = Describe("Drift", func() {
 			node = ExpectExists(ctx, env.Client, node)
 			Expect(node.Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
 		})
-		It("can replace drifted nodes with multiple nodes", func() {
+		It("can replace drifted nodes with multiple nodes", Label("P4.11"), func() {
 			currentInstance := fake.NewInstanceType("current-on-demand",
 				fake.WithOfferings(cloudprovider.Offering{
 					Available:    false,
@@ -1212,7 +1212,7 @@ var _ = Describe("Drift", func() {
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(3))
 			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(3))
 		})
-		It("should drift one non-empty node at a time, starting with the earliest drift", func() {
+		It("should drift one non-empty node at a time, starting with the earliest drift", Label("P2.26", "P4.5", "P6.7"), func() {
 			labels := map[string]string{
 				"app": "test",
 			}
@@ -1289,7 +1289,7 @@ var _ = Describe("Drift", func() {
 	})
 
 	Context("Static NodePool", func() {
-		It("should not consider static nodepool for drift", func() {
+		It("should not consider static nodepool for drift", Label("P2.25"), func() {
 			staticNp := test.StaticNodePool(v1.NodePool{
 				Spec: v1.NodePoolSpec{
 					Replicas:   new(int64(2)), // Static nodepool with 2 desired replica

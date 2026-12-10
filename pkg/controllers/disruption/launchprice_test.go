@@ -126,7 +126,7 @@ var _ = Describe("A replacement price cap", func() {
 		method = &cappedDeprecation{deprecation: deprecation{Checks: disruption.NewChecks(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost)}}
 	})
 
-	It("refuses a replacement that is cheap on spot but over the cap on on-demand", func() {
+	It("refuses a replacement that is cheap on spot but over the cap on on-demand", Label("P4.8"), func() {
 		controller = newController(env.Client, prov, queue, false, method)
 		ExpectSingletonReconciled(ctx, controller)
 		Expect(queue.GetMoves()).To(BeEmpty())
@@ -134,7 +134,7 @@ var _ = Describe("A replacement price cap", func() {
 		Expect(method.cheapest).To(BeNumerically("~", 0.4))
 		Expect(method.most).To(BeNumerically("~", 1.5))
 	})
-	It("accepts it once pinned to spot, so the price the rule checked is the most the launch can cost", func() {
+	It("accepts it once pinned to spot, so the price the rule checked is the most the launch can cost", Label("P4.8", "P4.9"), func() {
 		method.pin = true
 		controller = newController(env.Client, prov, queue, false, method)
 		ExpectSingletonReconciled(ctx, controller)

@@ -652,7 +652,7 @@ var _ = Describe("Disruption Taints", func() {
 		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
 		ExpectApplied(ctx, env.Client, nodeClaim, nodePool)
 	})
-	It("should clear the drain's termination timestamp and Drained condition from NodeClaims it reopens", func() {
+	It("should clear the drain's termination timestamp and Drained condition from NodeClaims it reopens", Label("P3.33", "P5.7"), func() {
 		nodePool.Spec.Disruption.ConsolidateAfter = v1.MustParseNillableDuration("Never")
 		node.Spec.Taints = append(node.Spec.Taints, v1.DisruptedNoScheduleTaint)
 		nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{
@@ -669,7 +669,7 @@ var _ = Describe("Disruption Taints", func() {
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrained)).To(BeNil())
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDisruptionReason)).To(BeNil())
 	})
-	It("should remove taints from NodeClaims that were left tainted from a previous disruption action", func() {
+	It("should remove taints from NodeClaims that were left tainted from a previous disruption action", Label("P0.4", "P5.11", "P5.18"), func() {
 		pod := test.Pod(test.PodOptions{
 			ResourceRequirements: corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{
@@ -696,7 +696,7 @@ var _ = Describe("Disruption Taints", func() {
 		Expect(nodeClaims).To(HaveLen(1))
 		Expect(nodeClaims[0].StatusConditions().Get(v1.ConditionTypeDisruptionReason)).To(BeNil())
 	})
-	It("should add and remove taints from NodeClaims that fail to disrupt", func() {
+	It("should add and remove taints from NodeClaims that fail to disrupt", Label("P0.4", "P5.7"), func() {
 		nodePool.Spec.Disruption.ConsolidationPolicy = v1.ConsolidationPolicyWhenEmptyOrUnderutilized
 		pod := test.Pod(test.PodOptions{
 			ResourceRequirements: corev1.ResourceRequirements{
@@ -903,7 +903,7 @@ var _ = Describe("BuildDisruptionBudgetMapping", func() {
 			Expect(budgets[nodePool.Name]).To(Equal(8))
 		}
 	})
-	It("should consider not ready nodes to the disruption count", func() {
+	It("should consider not ready nodes to the disruption count", Label("P3.2", "P3.24"), func() {
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "100%"}}
 		ExpectApplied(ctx, env.Client, nodePool)
 
@@ -924,7 +924,7 @@ var _ = Describe("BuildDisruptionBudgetMapping", func() {
 			Expect(budgets[nodePool.Name]).To(Equal(8))
 		}
 	})
-	It("should not consider not ready nodes for the Unhealthy repair budget", func() {
+	It("should not consider not ready nodes for the Unhealthy repair budget", Label("P3.24"), func() {
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "100%", Reasons: []v1.DisruptionReason{v1.DisruptionReasonUnhealthy, v1.DisruptionReasonDrifted}}}
 		ExpectApplied(ctx, env.Client, nodePool)
 
@@ -946,7 +946,7 @@ var _ = Describe("BuildDisruptionBudgetMapping", func() {
 		Expect(err).To(Succeed())
 		Expect(budgets[nodePool.Name]).To(Equal(8))
 	})
-	It("should still consider marked-for-deletion nodes for the Unhealthy repair budget", func() {
+	It("should still consider marked-for-deletion nodes for the Unhealthy repair budget", Label("P3.24"), func() {
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "100%", Reasons: []v1.DisruptionReason{v1.DisruptionReasonUnhealthy}}}
 		ExpectApplied(ctx, env.Client, nodePool)
 
@@ -966,7 +966,7 @@ var _ = Describe("BuildDisruptionBudgetMapping", func() {
 		Expect(err).To(Succeed())
 		Expect(budgets[nodePool.Name]).To(Equal(8))
 	})
-	It("should consider rebooting nodes to the disruption count for all reasons, while draining and once issued", func() {
+	It("should consider rebooting nodes to the disruption count for all reasons, while draining and once issued", Label("P3.24"), func() {
 		// An absolute budget, so a node wrongly dropped from the total can't cancel out of a percentage.
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "10"}}
 		ExpectApplied(ctx, env.Client, nodePool)
@@ -1012,7 +1012,7 @@ var _ = Describe("BuildDisruptionBudgetMapping", func() {
 				Expect(numDisrupting[nodePool.Name]).To(Equal(disrupting), "reason %s", reason)
 			}
 		}
-		It("should count a rebooted node that hasn't re-initialized in the total and as disrupting for all reasons", func() {
+		It("should count a rebooted node that hasn't re-initialized in the total and as disrupting for all reasons", Label("P3.23"), func() {
 			markRebootSucceeded()
 			expectStats(10, 1)
 		})
@@ -1028,7 +1028,7 @@ var _ = Describe("BuildDisruptionBudgetMapping", func() {
 			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(nodes[0]))
 			expectStats(10, 0)
 		})
-		It("should not count an uninitialized node that never rebooted", func() {
+		It("should not count an uninitialized node that never rebooted", Label("P3.23"), func() {
 			delete(nodes[0].Labels, v1.NodeInitializedLabelKey)
 			ExpectApplied(ctx, env.Client, nodes[0])
 			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(nodes[0]))
@@ -1090,7 +1090,7 @@ var _ = Describe("Pod Eviction Cost", func() {
 		})
 		Expect(cost).To(BeNumerically("<", standardPodCost))
 	})
-	It("should prefer disruption-cost over pod-deletion-cost", func() {
+	It("should prefer disruption-cost over pod-deletion-cost", Label("P0.19"), func() {
 		cost := disruptionutils.EvictionCost(ctx, &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
 				corev1.PodDeletionCost:         "100",
@@ -1161,7 +1161,7 @@ var _ = Describe("Candidate Filtering", func() {
 		pdbLimits, err = pdb.NewLimits(ctx, env.Client)
 		Expect(err).ToNot(HaveOccurred())
 	})
-	It("should not consider candidates that have do-not-disrupt pods scheduled and no terminationGracePeriod", func() {
+	It("should not consider candidates that have do-not-disrupt pods scheduled and no terminationGracePeriod", Label("P2.20"), func() {
 		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Labels: map[string]string{
@@ -1190,7 +1190,7 @@ var _ = Describe("Candidate Filtering", func() {
 		Expect(state.IsPodBlockEvictionError(err)).To(BeTrue())
 		Expect(recorder.DetectedEvent(fmt.Sprintf(`Pod has "karpenter.sh/do-not-disrupt" annotation (Pod=%s)`, client.ObjectKeyFromObject(pod)))).To(BeTrue())
 	})
-	It("should not consider candidates that have do-not-disrupt mirror pods scheduled", func() {
+	It("should not consider candidates that have do-not-disrupt mirror pods scheduled", Label("P2.13"), func() {
 		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Labels: map[string]string{
@@ -1267,7 +1267,7 @@ var _ = Describe("Candidate Filtering", func() {
 		Expect(err.Error()).To(Equal(fmt.Sprintf(`validating pod disruption, pod has "karpenter.sh/do-not-disrupt" annotation (Pod=%s) (Node=%s)`, client.ObjectKeyFromObject(pod), node.Name)))
 		Expect(recorder.DetectedEvent(fmt.Sprintf(`Pod has "karpenter.sh/do-not-disrupt" annotation (Pod=%s)`, client.ObjectKeyFromObject(pod)))).To(BeTrue())
 	})
-	It("should consider candidates that have do-not-disrupt pods scheduled with a terminationGracePeriod set for eventual disruption", func() {
+	It("should consider candidates that have do-not-disrupt pods scheduled with a terminationGracePeriod set for eventual disruption", Label("P2.14"), func() {
 		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Labels: map[string]string{
@@ -1296,7 +1296,7 @@ var _ = Describe("Candidate Filtering", func() {
 		Expect(c.NodeClaim).ToNot(BeNil())
 		Expect(c.Node).ToNot(BeNil())
 	})
-	It("should consider candidates that have PDB-blocked pods scheduled with a terminationGracePeriod set for eventual disruption", func() {
+	It("should consider candidates that have PDB-blocked pods scheduled with a terminationGracePeriod set for eventual disruption", Label("P2.20"), func() {
 		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Labels: map[string]string{
@@ -1357,7 +1357,7 @@ var _ = Describe("Candidate Filtering", func() {
 		Expect(err.Error()).To(Equal(fmt.Sprintf(`validating pod disruption, pod has "karpenter.sh/do-not-disrupt" annotation (Pod=%s) (Node=%s)`, client.ObjectKeyFromObject(pod), node.Name)))
 		Expect(recorder.DetectedEvent(fmt.Sprintf(`Pod has "karpenter.sh/do-not-disrupt" annotation (Pod=%s)`, client.ObjectKeyFromObject(pod)))).To(BeTrue())
 	})
-	It("should not consider candidates that have PDB-blocked pods scheduled with a terminationGracePeriod set for graceful disruption", func() {
+	It("should not consider candidates that have PDB-blocked pods scheduled with a terminationGracePeriod set for graceful disruption", Label("P2.14", "P2.20"), func() {
 		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Labels: map[string]string{
@@ -1486,7 +1486,7 @@ var _ = Describe("Candidate Filtering", func() {
 		Expect(c.NodeClaim).ToNot(BeNil())
 		Expect(c.Node).ToNot(BeNil())
 	})
-	It("should consider candidates that have do-not-disrupt terminal pods", func() {
+	It("should consider candidates that have do-not-disrupt terminal pods", Label("P2.13"), func() {
 		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Labels: map[string]string{
@@ -1524,7 +1524,7 @@ var _ = Describe("Candidate Filtering", func() {
 		Expect(c.NodeClaim).ToNot(BeNil())
 		Expect(c.Node).ToNot(BeNil())
 	})
-	It("should not consider candidates that have do-not-disrupt on nodes", func() {
+	It("should not consider candidates that have do-not-disrupt on nodes", Label("P0.19", "P2.12"), func() {
 		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Annotations: map[string]string{
@@ -1547,7 +1547,7 @@ var _ = Describe("Candidate Filtering", func() {
 		Expect(err.Error()).To(Equal(fmt.Sprintf(`validating node for disruption, disruption is blocked through the "karpenter.sh/do-not-disrupt" annotation (Node=%s)`, node.Name)))
 		Expect(recorder.DetectedEvent(`Disruption is blocked through the "karpenter.sh/do-not-disrupt" annotation`)).To(BeTrue())
 	})
-	It("should not consider candidates that have multiple PDBs on the same pod", func() {
+	It("should not consider candidates that have multiple PDBs on the same pod", Label("P2.15"), func() {
 		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Labels: map[string]string{
@@ -1597,7 +1597,7 @@ var _ = Describe("Candidate Filtering", func() {
 		Expect(e[0].Message).To(ContainSubstring(client.ObjectKeyFromObject(budget1).String()))
 		Expect(e[0].Message).To(ContainSubstring(client.ObjectKeyFromObject(budget2).String()))
 	})
-	It("should not consider candidates that have fully blocking PDBs", func() {
+	It("should not consider candidates that have fully blocking PDBs", Label("P2.15"), func() {
 		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Labels: map[string]string{
@@ -1873,7 +1873,7 @@ var _ = Describe("Candidate Filtering", func() {
 		Expect(c.NodeClaim).ToNot(BeNil())
 		Expect(c.Node).ToNot(BeNil())
 	})
-	It("should not consider candidates that has just a Node representation", func() {
+	It("should not consider candidates that has just a Node representation", Label("P2.16"), func() {
 		_, node := test.NodeClaimAndNode(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Labels: map[string]string{
@@ -1911,7 +1911,7 @@ var _ = Describe("Candidate Filtering", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(Equal(fmt.Sprintf(`validating node for disruption, nodeclaim does not have an associated node (NodeClaim=%s)`, nodeClaim.Name)))
 	})
-	It("should not consider candidates that are nominated", func() {
+	It("should not consider candidates that are nominated", Label("P2.11"), func() {
 		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Labels: map[string]string{
@@ -1954,7 +1954,7 @@ var _ = Describe("Candidate Filtering", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(Equal(fmt.Sprintf(`validating node for disruption, node is deleting or marked for deletion (Node=%s)`, node.Name)))
 	})
-	It("should not consider candidates that are MarkedForDeletion", func() {
+	It("should not consider candidates that are MarkedForDeletion", Label("P2.16"), func() {
 		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Labels: map[string]string{
@@ -1995,7 +1995,7 @@ var _ = Describe("Candidate Filtering", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(Equal(fmt.Sprintf(`validating node for disruption, node isn't initialized nor registered (NodeClaim=%s)`, nodeClaim.Name)))
 	})
-	It("should not consider candidates that registered but aren't yet initialized", func() {
+	It("should not consider candidates that registered but aren't yet initialized", Label("P2.16"), func() {
 		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Labels: map[string]string{
@@ -2016,7 +2016,7 @@ var _ = Describe("Candidate Filtering", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(Equal(fmt.Sprintf(`validating node for disruption, node isn't initialized (Node=%s)`, node.Name)))
 	})
-	It("should not consider candidates that are not owned by a NodePool (no karpenter.sh/nodepool label)", func() {
+	It("should not consider candidates that are not owned by a NodePool (no karpenter.sh/nodepool label)", Label("P2.31"), func() {
 		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Labels: map[string]string{
@@ -2035,7 +2035,7 @@ var _ = Describe("Candidate Filtering", func() {
 		Expect(err.Error()).To(Equal(fmt.Sprintf(`validating node for disruption, node doesn't have required label (label=karpenter.sh/nodepool) (Node=%s)`, node.Name)))
 		Expect(recorder.DetectedEvent(`Node doesn't have required label (label=karpenter.sh/nodepool)`)).To(BeTrue())
 	})
-	It("should not consider candidates that are have a non-existent NodePool", func() {
+	It("should not consider candidates that are have a non-existent NodePool", Label("P2.21"), func() {
 		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Labels: map[string]string{
@@ -2131,7 +2131,7 @@ var _ = Describe("Candidate Filtering", func() {
 		_, err := disruption.NewCandidate(ctx, env.Client, recorder, env.Clock, cluster.ListNodes()[0], pdbLimits, nodePoolMap, nodePoolInstanceTypeMap, queue, disruption.GracefulDisruptionClass)
 		Expect(err).ToNot(HaveOccurred())
 	})
-	It("should not consider candidates that are actively being processed in the queue", func() {
+	It("should not consider candidates that are actively being processed in the queue", Label("P2.19"), func() {
 		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Labels: map[string]string{
@@ -2215,7 +2215,7 @@ var _ = Describe("Metrics", func() {
 			"consolidation_type":  "empty",
 		})
 	})
-	It("should fire metrics for single node delete disruption", func() {
+	It("should fire metrics for single node delete disruption", Label("P5.13"), func() {
 		nodeClaims, nodes = nodeClaims[:2], nodes[:2]
 		pods := test.Pods(4, test.PodOptions{})
 

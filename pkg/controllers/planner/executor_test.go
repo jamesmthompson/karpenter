@@ -114,7 +114,7 @@ var _ = Describe("Executor", func() {
 		Expect(out.Started).To(ConsistOf(fallback))
 		Expect(out.Deferred).To(BeEmpty())
 	})
-	It("starts a lower-ranked move that overlaps only a higher-ranked move its predicate stopped", func() {
+	It("starts a lower-ranked move that overlaps only a higher-ranked move its predicate stopped", Label("P4.2"), func() {
 		// A 2-node merge and a single-node delete share a node. The merge ranks higher and is tried first and stopped, so
 		// the single-node delete stays eligible and starts in the same pass.
 		merge, single := fakeMove("merge", []string{"n1", "n2"}, stop), fakeMove("single", []string{"n1"}, pass)
@@ -124,7 +124,7 @@ var _ = Describe("Executor", func() {
 		Expect(out.Started).To(ConsistOf(single))
 		Expect(out.Deferred).To(BeEmpty())
 	})
-	It("defers only moves that conflict with a started move, not moves that conflict with a deferred one", func() {
+	It("defers only moves that conflict with a started move, not moves that conflict with a deferred one", Label("P4.2"), func() {
 		// a starts; b shares n1 with a and is deferred; c shares n2 only with b, which didn't start, so c starts.
 		a, b, c := fakeMove("a", []string{"n1"}, pass), fakeMove("b", []string{"n1", "n2"}, pass), fakeMove("c", []string{"n2"}, pass)
 		a.Score, b.Score, c.Score = 3, 2, 1
@@ -132,7 +132,7 @@ var _ = Describe("Executor", func() {
 		Expect(out.Started).To(Equal([]*disruption.Move{a, c}))
 		Expect(out.Deferred).To(ConsistOf(b))
 	})
-	It("defers a move that conflicts with a move of an earlier plan of the same pass", func() {
+	It("defers a move that conflicts with a move of an earlier plan of the same pass", Label("P4.2"), func() {
 		drift := fakeMove("drift", []string{"n1"}, pass)
 		earlier := pl.Execute(ctx, []*disruption.Move{drift})
 		Expect(earlier.Started).To(HaveLen(1))
@@ -150,7 +150,7 @@ var _ = Describe("Executor", func() {
 		Expect(out.Started).To(Equal([]*disruption.Move{moveA}))
 		Expect(out.Deferred).To(ConsistOf(moveB, other))
 	})
-	It("doesn't run overlapping moves from different plans at the same time", func() {
+	It("doesn't run overlapping moves from different plans at the same time", Label("P4.4"), func() {
 		// Two copies execute plans touching the same node concurrently. The executor serializes them.
 		var running, maxRunning atomic.Int32
 		slow := func(context.Context, disruption.Step) error {
@@ -180,7 +180,7 @@ var _ = Describe("Executor", func() {
 })
 
 var _ = Describe("Predicate", func() {
-	It("checks the limits of every NodePool in the move's footprint", func() {
+	It("checks the limits of every NodePool in the move's footprint", Label("P3.6"), func() {
 		it := fake.InstanceTypesAssorted()[0]
 		limited := test.NodePool(v1.NodePool{Spec: v1.NodePoolSpec{Limits: v1.Limits{corev1.ResourceCPU: resource.MustParse("1")}}})
 		roomy := test.NodePool()
@@ -208,10 +208,10 @@ var _ = Describe("Footprint", func() {
 		Expect(launchIn("a").Footprint().Limits.Len()).To(BeZero())
 		Expect(planner.LaunchOnlyMove(pl, "a").Footprint().Limits.Has("a")).To(BeTrue())
 	})
-	It("doesn't make a provisioning move wait for a move that adds nodes in the same NodePool", func() {
+	It("doesn't make a provisioning move wait for a move that adds nodes in the same NodePool", Label("P1.6", "P4.4", "P6.2"), func() {
 		Expect(launchIn("a").Footprint().Overlaps(planner.LaunchOnlyMove(pl, "a").Footprint())).To(BeFalse())
 	})
-	It("makes two moves that recheck the same NodePool's limits wait for each other", func() {
+	It("makes two moves that recheck the same NodePool's limits wait for each other", Label("P3.6", "P4.4"), func() {
 		Expect(planner.LaunchOnlyMove(pl, "a").Footprint().Overlaps(planner.LaunchOnlyMove(pl, "a").Footprint())).To(BeTrue())
 		Expect(planner.LaunchOnlyMove(pl, "a").Footprint().Overlaps(planner.LaunchOnlyMove(pl, "b").Footprint())).To(BeFalse())
 	})
@@ -277,7 +277,7 @@ var _ = Describe("Parallel emptiness", func() {
 		return moves, met
 	}
 
-	It("runs every empty node's move at the same time when the budget allows them all", func() {
+	It("runs every empty node's move at the same time when the budget allows them all", Label("P4.4"), func() {
 		moves, met := emptinessMoves(3)
 		Expect(moves).To(HaveLen(3))
 		out := pl.Execute(ctx, moves)
@@ -288,7 +288,7 @@ var _ = Describe("Parallel emptiness", func() {
 		}
 	})
 
-	It("gives the last of the budget to the higher-ranked move, even when it is admitted later", func() {
+	It("gives the last of the budget to the higher-ranked move, even when it is admitted later", Label("P3.4", "P3.5", "P4.3", "P6.10"), func() {
 		moves, _ := emptinessMoves(0)
 		moves = moves[:2]
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "1"}}
@@ -306,7 +306,7 @@ var _ = Describe("Parallel emptiness", func() {
 		Expect(disruption.PredicateCheck(out.Stopped[lower])).To(Equal(disruption.CheckBudget))
 	})
 
-	It("gives budget to a higher-priority move of a later plan before a lower-priority move of an earlier plan", func() {
+	It("gives budget to a higher-priority move of a later plan before a lower-priority move of an earlier plan", Label("P4.3"), func() {
 		moves, _ := emptinessMoves(0)
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "1"}}
 		ExpectApplied(ctx, env.Client, nodePool)
@@ -335,7 +335,7 @@ var _ = Describe("Parallel emptiness", func() {
 		Expect(disruption.PredicateCheck(earlier.Stopped[cost])).To(Equal(disruption.CheckBudget))
 	})
 
-	It("runs as many at once as the budget has left, and the budget check stops the rest", func() {
+	It("runs as many at once as the budget has left, and the budget check stops the rest", Label("P3.4", "P6.10"), func() {
 		moves, met := emptinessMoves(2)
 		Expect(moves).To(HaveLen(3))
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "2"}}
@@ -386,7 +386,7 @@ func (c pausingClock) Now() time.Time {
 }
 
 var _ = Describe("Budget admission", func() {
-	It("doesn't admit a move past the budget when an executing move marks its node and releases while the move reads budgets", func() {
+	It("doesn't admit a move past the budget when an executing move marks its node and releases while the move reads budgets", Label("P3.4"), func() {
 		it := fake.InstanceTypesAssorted()[0]
 		// The budget's schedule makes reading it read the clock, after the node counts.
 		nodePool := test.NodePool(v1.NodePool{Spec: v1.NodePoolSpec{Disruption: v1.Disruption{

@@ -108,7 +108,7 @@ var _ = Describe("Drift back-off", func() {
 		ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{NodePoolDriftBackoff: new(true)}}))
 	})
 	Context("Selection", func() {
-		It("skips a backed-off NodePool's candidates and services a healthy NodePool instead", func() {
+		It("skips a backed-off NodePool's candidates and services a healthy NodePool instead", Label("P0.7", "P2.25"), func() {
 			backedOff := backoffNodePool()
 			healthy := backoffNodePool()
 			// The backed-off pool's candidate is the oldest, so absent back-off it would be selected first.
@@ -160,7 +160,7 @@ var _ = Describe("Drift back-off", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 			ExpectMetricCounterValue(disruption.DriftBackoffsTotal, 0, map[string]string{metrics.NodePoolLabel: nodePool.Name})
 		})
-		It("becomes eligible again once the back-off window elapses", func() {
+		It("becomes eligible again once the back-off window elapses", Label("P5.10", "P6.8"), func() {
 			nodePool := backoffNodePool()
 			nc, node, _ := driftedNodeClaimAndNode(nodePool.Name, -time.Hour, nil)
 			ExpectApplied(ctx, env.Client, nodePool, nc, node)
@@ -182,7 +182,7 @@ var _ = Describe("Drift back-off", func() {
 			Expect(cmds).To(HaveLen(1))
 			Expect(cmds[0].Sources()[0].NodePool.Name).To(Equal(nodePool.Name))
 		})
-		It("resets back-off and level when a NodePool becomes un-drifted", func() {
+		It("resets back-off and level when a NodePool becomes un-drifted", Label("P5.10"), func() {
 			nodePool := backoffNodePool()
 			nc, node, _ := driftedNodeClaimAndNode(nodePool.Name, -time.Hour, nil)
 			ExpectApplied(ctx, env.Client, nodePool, nc, node)
@@ -208,7 +208,7 @@ var _ = Describe("Drift back-off", func() {
 		})
 	})
 	Context("Starvation regression", func() {
-		It("lets a younger NodePool progress after the oldest pool's replacement fails unrecoverably", func() {
+		It("lets a younger NodePool progress after the oldest pool's replacement fails unrecoverably", Label("P5.10", "P6.8"), func() {
 			rs := test.ReplicaSet()
 			ExpectApplied(ctx, env.Client, rs)
 
@@ -252,7 +252,7 @@ var _ = Describe("Drift back-off", func() {
 	})
 
 	// Back-off is for drift replacements that fail to launch. A move stopped for another reason doesn't arm it.
-	Context("Stops that are not launch failures", func() {
+	Context("Stops that are not launch failures", Label("P7.8"), func() {
 		It("doesn't back off when a pod with do-not-disrupt stops the drain", func() {
 			rs := test.ReplicaSet()
 			ExpectApplied(ctx, env.Client, rs)

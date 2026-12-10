@@ -112,7 +112,7 @@ var _ = Describe("Prediction", func() {
 		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
 	})
 
-	DescribeTable("should consolidate based on predicted workload requests only when the PredictionEnabled feature gate is enabled",
+	DescribeTable("should consolidate based on predicted workload requests only when the PredictionEnabled feature gate is enabled", Label("P1.32"),
 		func(predictionEnabled bool, expectConsolidation bool) {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{PredictionEnabled: new(predictionEnabled)}}))
 			rs := test.ReplicaSet()
@@ -382,7 +382,7 @@ var _ = Describe("Prediction", func() {
 		Expect(cmds[0].Launches()[0].InstanceTypeOptions).To(ContainElement(HaveField("Name", "expensive")))
 	})
 
-	It("should wait for the prediction store to hydrate before disrupting when the PredictionEnabled feature gate is enabled", func() {
+	It("should wait for the prediction store to hydrate before disrupting when the PredictionEnabled feature gate is enabled", Label("P2.18"), func() {
 		hydrationStore := prediction.NewStore(env.Client)
 		hydrationProv := provisioning.NewProvisioner(env.Client, recorder, cloudProvider, cluster, env.Clock, draController, virtualpods.NewVirtualPodCache(env.Client), hydrationStore)
 

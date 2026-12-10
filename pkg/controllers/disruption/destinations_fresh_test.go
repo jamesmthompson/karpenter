@@ -100,7 +100,7 @@ var _ = Describe("Destinations after pods leave the destination nodes", func() {
 })
 
 var _ = Describe("Destinations claim before step 2", func() {
-	It("claims the existing node the step-2 simulation places the moved pod on", func() {
+	It("claims the existing node the step-2 simulation places the moved pod on", Label("P3.11"), func() {
 		nodePool := test.NodePool(v1.NodePool{Spec: v1.NodePoolSpec{Disruption: v1.Disruption{
 			ConsolidateAfter:    v1.MustParseNillableDuration("0s"),
 			ConsolidationPolicy: v1.ConsolidationPolicyWhenEmptyOrUnderutilized,

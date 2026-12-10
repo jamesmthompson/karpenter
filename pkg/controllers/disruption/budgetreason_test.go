@@ -114,14 +114,14 @@ var _ = Describe("A method that shares drift's budget under its own reason", fun
 		return nc, node
 	}
 
-	It("counts against the Drifted budget", func() {
+	It("counts against the Drifted budget", Label("P3.2"), func() {
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "0", Reasons: []v1.DisruptionReason{v1.DisruptionReasonDrifted}}, {Nodes: "100%"}}
 		ExpectApplied(ctx, env.Client, nodePool)
 		apply()
 		ExpectSingletonReconciled(ctx, controller)
 		Expect(queue.GetMoves()).To(BeEmpty())
 	})
-	It("reports under its own reason, and a failed launch doesn't trip drift back-off", func() {
+	It("reports under its own reason, and a failed launch doesn't trip drift back-off", Label("P0.5"), func() {
 		nc, _ := apply()
 		ExpectSingletonReconciled(ctx, controller)
 		cmds := queue.GetMoves()

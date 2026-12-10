@@ -73,6 +73,7 @@ func generators(ms []*disruption.Move) string {
 	return fmt.Sprint(out)
 }
 
+// Properties: P4.1
 func TestOrdered(t *testing.T) {
 	// The priority vector comes first: static drift's bit, then drift's, then the cost bit. Moves with the cost bit
 	// then rank by savings, whichever method made them, with score breaking ties: the Balanced threshold decides
@@ -92,6 +93,7 @@ func TestOrdered(t *testing.T) {
 	}
 }
 
+// Properties: P4.1 P7.10
 func TestOrderedRanksMovesThatPlacePendingPodsBySavingsThenScoreThenDisruption(t *testing.T) {
 	// Moves that place the same pending pod: by savings, then score, then disruption; a provisioning move, which saves
 	// nothing and scores 0, last.
@@ -107,6 +109,7 @@ func TestOrderedRanksMovesThatPlacePendingPodsBySavingsThenScoreThenDisruption(t
 	}
 }
 
+// Properties: P4.1
 func TestOrderedPutsMovesThatPlacePendingPodsFirst(t *testing.T) {
 	// Among cost-motivated moves, placing pending pods outranks any score.
 	moves := []*disruption.Move{

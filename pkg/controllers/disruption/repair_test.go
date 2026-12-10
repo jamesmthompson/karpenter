@@ -222,7 +222,7 @@ var _ = Describe("Repair", func() {
 		Expect(cmds[0].Launches()).To(BeEmpty())
 	})
 
-	It("should commit an in-place reboot (no replacement, no termination) for a RebootNode policy", func() {
+	It("should commit an in-place reboot (no replacement, no termination) for a RebootNode policy", Label("P0.1", "P0.5", "P4.12", "P5.12"), func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{
 			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, ReasonRegex: "RebootMe", TolerationDuration: 10 * time.Minute, Action: cloudprovider.RebootNode, TerminationGracePeriod: lo.ToPtr(5 * time.Minute)},
 			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, Action: cloudprovider.ReplaceNode},
@@ -361,7 +361,7 @@ var _ = Describe("Repair", func() {
 			env.Clock.Step(11 * time.Minute)
 		}
 
-		It("should escalate to replacement when the fault recurs after two successful reboots", func() {
+		It("should escalate to replacement when the fault recurs after two successful reboots", Label("P2.28"), func() {
 			rebootAndSucceed()
 			rebootAndSucceed()
 
@@ -383,7 +383,7 @@ var _ = Describe("Repair", func() {
 	})
 
 	// Repair never fires before the policy toleration elapses.
-	It("should not repair before the toleration duration elapses", func() {
+	It("should not repair before the toleration duration elapses", Label("P2.28"), func() {
 		initNode(nodeClaim, node)
 		markUnhealthy(node, "BadNode")
 		env.Clock.Step(10 * time.Minute) // still within the 30m toleration
@@ -514,7 +514,7 @@ var _ = Describe("Repair", func() {
 	})
 
 	// do-not-repair blocks repair; do-not-disrupt does NOT (no behavior change for that annotation).
-	It("should not repair a node carrying the do-not-repair annotation", func() {
+	It("should not repair a node carrying the do-not-repair annotation", Label("P0.6", "P2.28"), func() {
 		node.Annotations = lo.Assign(node.Annotations, map[string]string{v1.DoNotRepairAnnotationKey: "true"})
 		initNode(nodeClaim, node)
 		markUnhealthy(node, "BadNode")
@@ -573,7 +573,7 @@ var _ = Describe("Repair", func() {
 		Expect(recorder.Calls(karpenterevents.DisruptionBlocked)).To(Equal(0))
 	})
 
-	It("should still repair a node carrying only the do-not-disrupt annotation", func() {
+	It("should still repair a node carrying only the do-not-disrupt annotation", Label("P2.12", "P2.20"), func() {
 		node.Annotations = lo.Assign(node.Annotations, map[string]string{v1.DoNotDisruptAnnotationKey: "true"})
 		initNode(nodeClaim, node)
 		markUnhealthy(node, "BadNode")
@@ -585,7 +585,7 @@ var _ = Describe("Repair", func() {
 	})
 
 	// do-not-repair blocks only on the literal value "true"; any other value does not block repair.
-	It("should still repair a node whose do-not-repair annotation is not \"true\"", func() {
+	It("should still repair a node whose do-not-repair annotation is not \"true\"", Label("P0.19"), func() {
 		node.Annotations = lo.Assign(node.Annotations, map[string]string{v1.DoNotRepairAnnotationKey: "false"})
 		initNode(nodeClaim, node)
 		markUnhealthy(node, "BadNode")
@@ -607,7 +607,7 @@ var _ = Describe("Repair", func() {
 		Expect(queue.GetMoves()).To(BeEmpty())
 	})
 
-	It("should repair when a disruption budget without reasons is zero", func() {
+	It("should repair when a disruption budget without reasons is zero", Label("P3.20"), func() {
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "0"}}
 		ExpectApplied(ctx, env.Client, nodePool)
 		initNode(nodeClaim, node)
@@ -619,7 +619,7 @@ var _ = Describe("Repair", func() {
 		Expect(queue.GetMoves()).To(HaveLen(1))
 	})
 
-	It("should repair with the full policy decision once a blocking budget lifts", func() {
+	It("should repair with the full policy decision once a blocking budget lifts", Label("P3.20"), func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{
 			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: lo.ToPtr(5 * time.Minute), Action: cloudprovider.ReplaceNode},
 		})
@@ -641,7 +641,7 @@ var _ = Describe("Repair", func() {
 		Expect(*cmds[0].Sources()[0].TerminationGracePeriod).To(Equal(5 * time.Minute))
 	})
 
-	It("should stop repairing a NodePool when more than 20% of its nodes are unhealthy", func() {
+	It("should stop repairing a NodePool when more than 20% of its nodes are unhealthy", Label("P0.3", "P2.29"), func() {
 		const count = 10
 		nodeClaims, nodes := test.NodeClaimsAndNodes(count, v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: labels()}})
 		for i := range nodes {
@@ -669,7 +669,7 @@ var _ = Describe("Repair", func() {
 		}
 	})
 
-	It("should round the repair circuit-breaker threshold up for small NodePools", func() {
+	It("should round the repair circuit-breaker threshold up for small NodePools", Label("P2.29"), func() {
 		const count = 3
 		nodeClaims, nodes := test.NodeClaimsAndNodes(count, v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: labels()}})
 		for i := range nodes {
@@ -682,7 +682,7 @@ var _ = Describe("Repair", func() {
 		Expect(queue.GetMoves()).To(HaveLen(1))
 	})
 
-	It("rechecks the unhealthy cutoff before the move starts", func() {
+	It("rechecks the unhealthy cutoff before the move starts", Label("P2.29"), func() {
 		nodeClaims, nodes := test.NodeClaimsAndNodes(3, v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: labels()}})
 		for i := range nodes {
 			initNode(nodeClaims[i], nodes[i])
@@ -702,7 +702,7 @@ var _ = Describe("Repair", func() {
 	})
 
 	// Ordering is prioritizable — a higher-priority fault repairs before a lower-priority one in the same pass.
-	It("should repair the higher-priority condition first", func() {
+	It("should repair the higher-priority condition first", Label("P4.12"), func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{
 			{ConditionType: "LowPriority", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, Priority: 10, Action: cloudprovider.ReplaceNode},
 			{ConditionType: "HighPriority", ConditionStatus: corev1.ConditionFalse, ReasonRegex: ".*", TolerationDuration: 30 * time.Minute, Priority: 90, Action: cloudprovider.ReplaceNode},
@@ -731,7 +731,7 @@ var _ = Describe("Repair", func() {
 	// Two nodes that broke at the same moment have equal repair scores, so repair should pick the one whose name sorts
 	// first. Repair checks each node at a slightly different time, so it must score both at one time before choosing.
 	// Otherwise the node checked last would look more overdue and win.
-	It("should break a tie by node name between candidates resolved at different times", func() {
+	It("should break a tie by node name between candidates resolved at different times", Label("P4.12"), func() {
 		// Repair stops when more than 20% of a pool's nodes are unhealthy, so break only 2 of 10 nodes.
 		nodeClaims, nodes := test.NodeClaimsAndNodes(10, v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: labels()}})
 		for i := range nodes {
@@ -926,7 +926,7 @@ var _ = Describe("Repair", func() {
 			HaveKeyWithValue(v1.NodeClaimTerminationTimestampAnnotationKey, env.Clock.Now().Format(time.RFC3339)))
 	})
 
-	It("should preserve an existing earlier termination deadline", func() {
+	It("should preserve an existing earlier termination deadline", Label("P0.6", "P3.13"), func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{
 			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: lo.ToPtr(10 * time.Minute), Action: cloudprovider.ReplaceNode},
 		})
@@ -989,7 +989,7 @@ var _ = Describe("Repair", func() {
 	})
 
 	// When both the policy and the NodeClaim bound the drain, the smaller (most forceful) wins.
-	It("should stamp min(policy TGP, NodeClaim TGP) before requesting deletion", func() {
+	It("should stamp min(policy TGP, NodeClaim TGP) before requesting deletion", Label("P3.13"), func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{
 			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: lo.ToPtr(20 * time.Minute), Action: cloudprovider.ReplaceNode},
 		})
@@ -1040,7 +1040,7 @@ var _ = Describe("Repair", func() {
 
 	// The deadline is stamped only after required replacement readiness, so a replacement that never becomes healthy
 	// leaves the original both un-terminated AND un-stamped (the bounded policy proves it would stamp if termination ran).
-	It("should neither terminate nor stamp a deadline when the replacement never becomes healthy", func() {
+	It("should neither terminate nor stamp a deadline when the replacement never becomes healthy", Label("P3.16", "P5.5"), func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{
 			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: lo.ToPtr(10 * time.Minute), Action: cloudprovider.ReplaceNode},
 		})
@@ -1060,7 +1060,7 @@ var _ = Describe("Repair", func() {
 		Expect(nc.Annotations).ToNot(HaveKey(v1.NodeClaimTerminationTimestampAnnotationKey))
 	})
 
-	It("should not bypass a blocking pod without a bounded drain", func() {
+	It("should not bypass a blocking pod without a bounded drain", Label("P2.14", "P2.28"), func() {
 		initNode(nodeClaim, node)
 		bindBlockingPod(node)
 		markUnhealthy(node, "BadNode")
@@ -1071,7 +1071,7 @@ var _ = Describe("Repair", func() {
 		Expect(recorder.DetectedEvent("repair requires a termination grace period to bypass blocking pods")).To(BeTrue())
 	})
 
-	It("should size replacement capacity for a blocking pod when the drain is bounded", func() {
+	It("should size replacement capacity for a blocking pod when the drain is bounded", Label("P2.14"), func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{
 			{
 				ConditionType:          "BadNode",
@@ -1097,7 +1097,7 @@ var _ = Describe("Repair", func() {
 		})).To(ContainElement(blockingPod.Name))
 	})
 
-	It("should repair a static NodePool with a one-for-one replacement from the same pool", func() {
+	It("should repair a static NodePool with a one-for-one replacement from the same pool", Label("P4.12"), func() {
 		nodePool = test.StaticNodePool(v1.NodePool{
 			Spec: v1.NodePoolSpec{
 				Replicas: lo.ToPtr[int64](5),
@@ -1188,7 +1188,7 @@ var _ = Describe("Repair", func() {
 		cluster.NodePoolState.ReleaseNodeCount(nodePool.Name, 1)
 	})
 
-	It("rechecks the Unhealthy budget before it starts a repair move", func() {
+	It("rechecks the Unhealthy budget before it starts a repair move", Label("P3.1", "P3.2"), func() {
 		nodePool = test.StaticNodePool(v1.NodePool{
 			Spec: v1.NodePoolSpec{
 				Replicas: lo.ToPtr[int64](5),
@@ -1256,7 +1256,7 @@ var _ = Describe("Repair", func() {
 		Expect(err).To(MatchError(ContainSubstring(injectedErr.Error())))
 	})
 
-	It("should explicitly exclude standalone NodeClaims that have no safe replacement template", func() {
+	It("should explicitly exclude standalone NodeClaims that have no safe replacement template", Label("P2.31"), func() {
 		standaloneClaim, standaloneNode := test.NodeClaimAndNode(v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
 			v1.CapacityTypeLabelKey:  v1.CapacityTypeOnDemand,
 			corev1.LabelTopologyZone: "test-zone-1a",
@@ -1314,7 +1314,7 @@ var _ = Describe("Repair", func() {
 			ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nc))
 		}
 
-		It("should repair an unhealthy node that never initialized", func() {
+		It("should repair an unhealthy node that never initialized", Label("P2.16"), func() {
 			registerNode(nodeClaim, node)
 			markUnhealthy(node, "BadNode")
 			env.Clock.Step(31 * time.Minute)

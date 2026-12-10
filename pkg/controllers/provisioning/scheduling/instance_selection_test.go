@@ -1281,7 +1281,7 @@ var _ = Describe("Instance Type Selection", func() {
 			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
 			ExpectNotScheduled(ctx, env.Client, pod)
 		})
-		It("schedule should fail if minimum number of InstanceTypes is not met as per the minValues in the requirement after truncation", func() {
+		It("schedule should fail if minimum number of InstanceTypes is not met as per the minValues in the requirement after truncation", Label("P1.19"), func() {
 			var instanceTypes []*cloudprovider.InstanceType
 			// Create fake InstanceTypeOptions where one instances can fit 2 pods and another one can fit only 1 pod.
 			instanceTypes = append(instanceTypes, fake.NewInstanceType("instance-type-1",

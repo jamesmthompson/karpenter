@@ -125,7 +125,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 			staticDriftController = newController(env.Client, prov, queue, false, disruption.NewStaticDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)))
 		})
 
-		It("issues a delete-only command for a static NodePool at its node limit when TerminateFirstDrift is enabled", func() {
+		It("issues a delete-only command for a static NodePool at its node limit when TerminateFirstDrift is enabled", Label("P4.13"), func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true)}}))
 			// At the node limit (limit == replicas == 1): the pool can't stage a replacement without bursting over the
 			// limit, so terminate-first applies.
@@ -142,7 +142,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 			Expect(cmds[0].Launches()).To(HaveLen(0))
 		})
 
-		It("blocks instead of terminating first when the static NodePool at its node limit is NotReady", func() {
+		It("blocks instead of terminating first when the static NodePool at its node limit is NotReady", Label("P3.12", "P4.13"), func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true)}}))
 			nodePool.Spec.Limits = v1.Limits{resources.Node: resource.MustParse("1")}
 			nodePool.StatusConditions().SetFalse(v1.ConditionTypeValidationSucceeded, "NotReady", "NotReady")
@@ -155,7 +155,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 			Expect(recorder.DetectedEvent("static NodePool is at its node limit and cannot stage a replacement")).To(BeTrue())
 		})
 
-		It("replaces-first for a static NodePool below its node limit even when TerminateFirstDrift is enabled", func() {
+		It("replaces-first for a static NodePool below its node limit even when TerminateFirstDrift is enabled", Label("P4.13"), func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true)}}))
 			// Below the node limit (limit 2 > replicas 1): the pool can stage a replacement without bursting over the
 			// limit, so it replaces-first rather than terminating first even with the gate on.
@@ -356,7 +356,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 			// Candidate order is arbitrary, so with a budget of 1 the one candidate that frees a usable slot must be moved
 			// ahead of those that don't.
-			It("terminates first the candidate holding an offered reservation slot ahead of those that don't", func() {
+			It("terminates first the candidate holding an offered reservation slot ahead of those that don't", Label("P4.13"), func() {
 				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReservedCapacity: new(true), TerminateFirstDrift: new(true)}}))
 				withReservation(0)
 				const unoffered = 20
@@ -533,7 +533,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 			driftController = newController(env.Client, prov, queue, false, disruption.NewDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)))
 		}
 
-		It("issues a delete-only command when the reservation is full and there is no fallback", func() {
+		It("issues a delete-only command when the reservation is full and there is no fallback", Label("P3.12", "P4.11"), func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true), ReservedCapacity: new(true)}}))
 			setupReservedOffering(0, true, v1.CapacityTypeReserved) // full but healthy (row 1), reserved-only pool
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
@@ -553,7 +553,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 			Expect(newNodeBinds(cmds[0])).ToNot(BeEmpty())
 		})
 
-		It("stops a terminate-first move when a pod on the source can no longer be placed", func() {
+		It("stops a terminate-first move when a pod on the source can no longer be placed", Label("P3.12"), func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true), ReservedCapacity: new(true)}}))
 			setupReservedOffering(0, true, v1.CapacityTypeReserved) // full but healthy, reserved-only pool
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
@@ -587,7 +587,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 			Expect(out.Started).To(HaveLen(1))
 		})
 		// kubectl describe node shows this event, so it should say why the node goes first.
-		It("says why the node goes before its replacement in the termination event", func() {
+		It("says why the node goes before its replacement in the termination event", Label("P0.7", "P3.12"), func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true), ReservedCapacity: new(true)}}))
 			setupReservedOffering(0, true, v1.CapacityTypeReserved) // full but healthy, reserved-only pool
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)

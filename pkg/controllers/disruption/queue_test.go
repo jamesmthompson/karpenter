@@ -89,7 +89,7 @@ var _ = Describe("Queue", func() {
 		node2.Spec.Taints = append(node2.Spec.Taints, v1.DisruptedNoScheduleTaint)
 	})
 	Context("Reconcile", func() {
-		It("should keep nodes tainted when replacements haven't finished initialization", func() {
+		It("should keep nodes tainted when replacements haven't finished initialization", Label("P0.4", "P0.20", "P5.4"), func() {
 			ExpectApplied(ctx, env.Client, nodeClaim1, node1, nodePool)
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node1}, []*v1.NodeClaim{nodeClaim1})
 
@@ -122,7 +122,7 @@ var _ = Describe("Queue", func() {
 			node1 = ExpectNodeExists(ctx, env.Client, node1.Name)
 			Expect(node1.Spec.Taints).To(ContainElement(v1.DisruptedNoScheduleTaint))
 		})
-		It("should untaint the source when creating its replacement fails", func() {
+		It("should untaint the source when creating its replacement fails", Label("P0.4", "P5.7"), func() {
 			node1.Spec.Taints = nil
 			ExpectApplied(ctx, env.Client, nodeClaim1, node1, nodePool)
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node1}, []*v1.NodeClaim{nodeClaim1})
@@ -195,7 +195,7 @@ var _ = Describe("Queue", func() {
 			ExpectQueueReconciled(stateNode.NodeClaim)
 			Expect(queue.HasAny(stateNode.ProviderID())).To(BeTrue()) // Expect the command to still be in the queue
 		})
-		It("should untaint nodes when a command times out", func() {
+		It("should untaint nodes when a command times out", Label("P5.5"), func() {
 			ExpectApplied(ctx, env.Client, nodeClaim1, node1, nodePool)
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node1}, []*v1.NodeClaim{nodeClaim1})
 			stateNode := ExpectStateNodeExistsForNodeClaim(cluster, nodeClaim1)
@@ -224,7 +224,7 @@ var _ = Describe("Queue", func() {
 			node1 = ExpectNodeExists(ctx, env.Client, node1.Name)
 			Expect(node1.Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
 		})
-		It("should emit the consolidation type in the failures metric when a command fails", func() {
+		It("should emit the consolidation type in the failures metric when a command fails", Label("P0.8", "P5.5"), func() {
 			ExpectApplied(ctx, env.Client, nodeClaim1, node1, nodePool)
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node1}, []*v1.NodeClaim{nodeClaim1})
 			stateNode := ExpectStateNodeExistsForNodeClaim(cluster, nodeClaim1)
@@ -310,7 +310,7 @@ var _ = Describe("Queue", func() {
 			// And expect the nodeClaim and node to be deleted
 			ExpectNotFound(ctx, env.Client, nodeClaim1, node1)
 		})
-		It("should only finish a command when all replacements are initialized", func() {
+		It("should only finish a command when all replacements are initialized", Label("P3.16", "P5.4"), func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim1, node1)
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node1}, []*v1.NodeClaim{nodeClaim1})
 			stateNode := ExpectStateNodeExistsForNodeClaim(cluster, nodeClaim1)
@@ -543,7 +543,7 @@ var _ = Describe("Queue", func() {
 				ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim1)
 			}
 
-			DescribeTable("observing a completed command's outcome",
+			DescribeTable("observing a completed command's outcome", Label("P5.10"),
 				func(newMethod func() disruption.Method, replacements func(*v1.NodePool) []*disruption.Replacement, preArm bool, complete func(*disruption.Move), wantBackedOff bool) {
 					ExpectApplied(ctx, env.Client, nodeClaim1, node1, nodePool)
 					ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node1}, []*v1.NodeClaim{nodeClaim1})
@@ -602,7 +602,7 @@ var _ = Describe("Queue", func() {
 			})
 		})
 		Context("CalculateRetryDuration", func() {
-			DescribeTable("should calculate correct timeout based on queue length",
+			DescribeTable("should calculate correct timeout based on queue length", Label("P0.3", "P5.5", "P7.11"),
 				func(numCommands int, expectedDuration time.Duration) {
 					q := disruption.NewQueue(env.Client, recorder, cluster, env.Clock, prov, nodepoolbackoff.NewState(env.Clock), drainer, cloudProvider)
 					q.Lock()

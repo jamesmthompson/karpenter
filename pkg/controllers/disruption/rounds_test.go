@@ -142,7 +142,7 @@ var _ = Describe("Execution in rounds", func() {
 		Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(rs), rs)).To(Succeed())
 	})
 
-	It("starts empty-node deletes before multi-node consolidation finishes generating", func() {
+	It("starts empty-node deletes before multi-node consolidation finishes generating", Label("P5.2"), func() {
 		np := pool("100%")
 		ExpectApplied(ctx, env.Client, np)
 		nodes := nodesIn(np, 4, 1)
@@ -159,7 +159,7 @@ var _ = Describe("Execution in rounds", func() {
 		ExpectSingletonReconciled(ctx, newController(env.Client, prov, queue, false, methods...))
 		Expect(sawDelete.Load()).To(BeTrue(), "the empty node's delete had not started while multi-node consolidation generated")
 	})
-	It("generates no consolidation for a NodePool whose budget the empty-node deletes use up", func() {
+	It("generates no consolidation for a NodePool whose budget the empty-node deletes use up", Label("P3.3"), func() {
 		np := pool("1")
 		ExpectApplied(ctx, env.Client, np)
 		nodes := nodesIn(np, 3, 1)
@@ -171,7 +171,7 @@ var _ = Describe("Execution in rounds", func() {
 		}
 		Expect(queue.HasAny(providerID(nodes[1])) || queue.HasAny(providerID(nodes[2]))).To(BeFalse())
 	})
-	It("still generates consolidation, in the same pass, for a NodePool with budget left", func() {
+	It("still generates consolidation, in the same pass, for a NodePool with budget left", Label("P3.3"), func() {
 		full, roomy := pool("1"), pool("100%")
 		ExpectApplied(ctx, env.Client, full, roomy)
 		fullNodes := nodesIn(full, 3, 1)
@@ -185,7 +185,7 @@ var _ = Describe("Execution in rounds", func() {
 		Expect(append(sourcePools(byType["single"]), sourcePools(byType["multi"])...)).ToNot(ContainElement(full.Name))
 		Expect(lo.SomeBy(roomyNodes, func(n *corev1.Node) bool { return queue.HasAny(providerID(n)) })).To(BeTrue())
 	})
-	It("generates the second round against budgets read once, before the first round executes", func() {
+	It("generates the second round against budgets read once, before the first round executes", Label("P3.3", "P5.2"), func() {
 		// The budget allows 2; the empty-node delete needs 1, so consolidation has 1 left. Read after the delete had
 		// marked its node, the budget would count that node twice, as disrupting and as the first round's need, and
 		// leave none.
@@ -215,7 +215,7 @@ var _ = Describe("Execution in rounds", func() {
 			Expect(byType[t].calls[0]).To(HaveKeyWithValue(np.Name, 1), "%s consolidation's budget", t)
 		}
 	})
-	It("makes an empty-node delete generated early wait its whole delay, and checks it after", func() {
+	It("makes an empty-node delete generated early wait its whole delay, and checks it after", Label("P3.5", "P5.1"), func() {
 		np := pool("100%")
 		ExpectApplied(ctx, env.Client, np)
 		nodes := nodesIn(np, 3, 1)

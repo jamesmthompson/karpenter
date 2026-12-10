@@ -33,7 +33,7 @@ import (
 )
 
 var _ = Describe("Admission", func() {
-	It("returns when the context of a move awaiting admission is cancelled, and leaves it holding nothing", func() {
+	It("returns when the context of a move awaiting admission is cancelled, and leaves it holding nothing", Label("P6.10"), func() {
 		nodePool := test.NodePool(v1.NodePool{Spec: v1.NodePoolSpec{Disruption: v1.Disruption{Budgets: []v1.Budget{{Nodes: "100%"}}}}})
 		ExpectApplied(ctx, env.Client, nodePool)
 		nc, n := test.NodeClaimAndNode(v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: nodePool.Name}}})

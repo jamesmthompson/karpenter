@@ -87,7 +87,7 @@ var _ = Describe("NodePool limits across parallel moves", func() {
 				[]*disruption.Replacement{{NodeClaim: &pscheduling.NodeClaim{NodeClaimTemplate: *nct}}}, pscheduling.Results{}, "")
 		}
 	})
-	It("stops the second of two moves whose launches together exceed the NodePool's limits", func() {
+	It("stops the second of two moves whose launches together exceed the NodePool's limits", Label("P3.6"), func() {
 		out := disruption.NewExecutor(checks).Execute(ctx, []*disruption.Move{replace(nodes[1]), replace(nodes[2])})
 		Expect(out.Started).To(HaveLen(1))
 		Expect(out.Stopped).To(HaveLen(1))

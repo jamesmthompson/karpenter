@@ -53,7 +53,7 @@ var _ = Describe("Balanced Consolidation", func() {
 	})
 
 	Context("Single-Node", func() {
-		It("should approve replacing an oversized node", func() {
+		It("should approve replacing an oversized node", Label("P0.7"), func() {
 			rs := test.ReplicaSet()
 			ExpectApplied(ctx, env.Client, rs)
 			Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(rs), rs)).To(Succeed())
@@ -765,7 +765,7 @@ var _ = Describe("Balanced Consolidation", func() {
 	})
 
 	Context("Mixed-Policy NodePools", func() {
-		It("should apply scoring to Balanced pools while non-Balanced pools consolidate normally", func() {
+		It("should apply scoring to Balanced pools while non-Balanced pools consolidate normally", Label("P4.10"), func() {
 			// Single-node consolidation's delete of one of these nodes scores higher than the merge, and the plan is now
 			// ranked by score across methods, so the spec runs multi-node consolidation alone to test the merge.
 			disruptionController = newController(env.Client, prov, queue, false, plannerMethod[*disruption.MultiNodeConsolidation]())

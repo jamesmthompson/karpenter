@@ -84,7 +84,7 @@ var _ = Describe("Underutilized", func() {
 		unmanagedNodeClaim = ExpectExists(ctx, env.Client, unmanagedNodeClaim)
 		Expect(unmanagedNodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable).IsUnknown()).To(BeTrue())
 	})
-	It("should mark NodeClaims as consolidatable", func() {
+	It("should mark NodeClaims as consolidatable", Label("P2.7", "P6.14"), func() {
 		// set the lastPodEvent as now, so it's first marked as not consolidatable
 		nodeClaim.Status.LastPodEventTime.Time = env.Clock.Now()
 		ExpectApplied(ctx, env.Client, nodeClaim)
@@ -98,7 +98,7 @@ var _ = Describe("Underutilized", func() {
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable).IsTrue()).To(BeTrue())
 	})
-	It("should mark NodeClaims as consolidatable based on the nodeclaim initialized time", func() {
+	It("should mark NodeClaims as consolidatable based on the nodeclaim initialized time", Label("P2.7", "P6.14"), func() {
 		// set the lastPodEvent as zero, so it's like no pods have scheduled
 		nodeClaim.Status.LastPodEventTime.Time = time.Time{}
 
@@ -115,7 +115,7 @@ var _ = Describe("Underutilized", func() {
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable).IsTrue()).To(BeTrue())
 	})
-	It("should remove the status condition from the nodeClaim when lastPodEvent is too recent", func() {
+	It("should remove the status condition from the nodeClaim when lastPodEvent is too recent", Label("P6.14"), func() {
 		nodeClaim.Status.LastPodEventTime.Time = env.Clock.Now()
 		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
 		ExpectApplied(ctx, env.Client, nodeClaim)
@@ -124,7 +124,7 @@ var _ = Describe("Underutilized", func() {
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable)).To(BeNil())
 	})
-	It("should remove the status condition from the nodeClaim when consolidateAfter is never", func() {
+	It("should remove the status condition from the nodeClaim when consolidateAfter is never", Label("P2.7"), func() {
 		nodePool.Spec.Disruption.ConsolidateAfter = v1.MustParseNillableDuration("Never")
 		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
@@ -153,7 +153,7 @@ var _ = Describe("Underutilized", func() {
 	})
 	// The consolidateAfter rule and this controller read the same Initialized condition: WithObservedOnly only leaves
 	// missing conditions unfilled, and neither read filters by observed generation (F-P7.18).
-	It("doesn't mark a NodeClaim consolidatable after a recent pod event when its Initialized condition is from an older generation", func() {
+	It("doesn't mark a NodeClaim consolidatable after a recent pod event when its Initialized condition is from an older generation", Label("P7.18"), func() {
 		nodeClaim.Status.LastPodEventTime.Time = env.Clock.Now()
 		nodeClaim.Status.Conditions = lo.Map(nodeClaim.Status.Conditions, func(c status.Condition, _ int) status.Condition {
 			if c.Type == v1.ConditionTypeInitialized {

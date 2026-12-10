@@ -92,7 +92,7 @@ var _ = Describe("Generation budget", func() {
 		Expect(c.LastGeneration()).To(Equal(disruption.GenerationOutcome{}))
 		Expect(queue.GetMoves()).To(HaveLen(1))
 	})
-	It("records the budgeted methods a spent budget didn't reach, and still runs the others", func() {
+	It("records the budgeted methods a spent budget didn't reach, and still runs the others", Label("P0.9", "P5.3"), func() {
 		// The budget is spent before the first budgeted method: emptiness doesn't generate, drift does.
 		nodeClaims[0].StatusConditions().SetTrue(v1.ConditionTypeDrifted)
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaims[0], nodes[0], nodeClaims[1], nodes[1])
@@ -107,7 +107,7 @@ var _ = Describe("Generation budget", func() {
 		Expect(moves).To(HaveLen(1))
 		Expect(moves[0].Reason()).To(Equal(v1.DisruptionReasonDrifted))
 	})
-	It("resumes single-node consolidation at the candidate the budget stopped it at", func() {
+	It("resumes single-node consolidation at the candidate the budget stopped it at", Label("P5.3", "P6.9"), func() {
 		// nodes[0] has one pod that must stay on it, so it ranks first (one pod) and can't be consolidated;
 		// nodes[1]'s two pods fit on nodes[0]. The budget allows one candidate per pass (the deadline, the check before
 		// the method, one check per candidate, one second each).
@@ -134,7 +134,7 @@ var _ = Describe("Generation budget", func() {
 		Expect(moves).To(HaveLen(1))
 		Expect(moves[0].SourceNodeNames()).To(ConsistOf(nodes[1].Name))
 	})
-	It("doesn't mark the cluster consolidated when the budget stops a multi-node search that found nothing yet", func() {
+	It("doesn't mark the cluster consolidated when the budget stops a multi-node search that found nothing yet", Label("P2.24", "P5.3"), func() {
 		// Each node has one pod that fits on a cheaper node with the other's: a multi-node move replaces both.
 		movable := test.Pods(2, test.PodOptions{ObjectMeta: metav1.ObjectMeta{OwnerReferences: ownerReferences()},
 			ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}}})
@@ -157,7 +157,7 @@ var _ = Describe("Generation budget", func() {
 		Expect(moves).To(HaveLen(1))
 		Expect(moves[0].SourceNodeNames()).To(ConsistOf(nodes[0].Name, nodes[1].Name))
 	})
-	It("stops emptiness at the empty node the budget runs out at, with the moves it made", func() {
+	It("stops emptiness at the empty node the budget runs out at, with the moves it made", Label("P5.3"), func() {
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaims[0], nodes[0], nodeClaims[1], nodes[1])
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
 		// The budget allows one empty node (the deadline, the check before the method, one check per node).

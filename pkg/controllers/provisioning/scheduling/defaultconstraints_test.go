@@ -77,7 +77,7 @@ var _ = Describe("DefaultTopologySpreadInjector", func() {
 	}
 
 	Context("owner selectors", func() {
-		It("should deduce a ReplicaSet's selector, not the pod's labels", func() {
+		It("should deduce a ReplicaSet's selector, not the pod's labels", Label("P1.23"), func() {
 			// The RS selector is the source of truth: a pod label absent from it ("extra") must not appear, and
 			// pod-template-hash must, so Deployment pods spread per-revision as they do upstream.
 			replicaSet := test.ReplicaSet(test.ReplicaSetOptions{

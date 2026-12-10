@@ -87,7 +87,7 @@ var _ = Describe("Expiration", func() {
 		metrics.PodsDisruptionInitiatedTotal.Reset()
 	})
 	Context("Metrics", func() {
-		It("should fire a karpenter_nodeclaims_disrupted_total metric when expired", func() {
+		It("should fire a karpenter_nodeclaims_disrupted_total metric when expired", Label("P0.26", "P2.9"), func() {
 			ExpectApplied(ctx, env.Client, nodeClaim)
 
 			// step forward to make the node expired
@@ -119,7 +119,7 @@ var _ = Describe("Expiration", func() {
 				metrics.TerminationModeLabel:     metrics.TerminationModeGraceful,
 			})
 		})
-		It("should fire karpenter_pods_disruption_initiated_total by the count of reschedulable pods on the node when expired", func() {
+		It("should fire karpenter_pods_disruption_initiated_total by the count of reschedulable pods on the node when expired", Label("P0.26"), func() {
 			// Bind 2 reschedulable pods to the node and 1 DaemonSet-owned pod (excluded).
 			nodeClaim.Status.NodeName = node.Name
 			isController := true
@@ -182,11 +182,11 @@ var _ = Describe("Expiration", func() {
 				ExpectExists(ctx, env.Client, nodeClaim)
 			}
 		},
-		Entry("should remove nodeclaims that are expired", true),
+		Entry("should remove nodeclaims that are expired", Label("P5.19"), true),
 		Entry("should ignore expired NodeClaims that are not managed by this Karpenter instance", false),
 	)
 
-	It("should not remove the NodeClaims when expiration is disabled", func() {
+	It("should not remove the NodeClaims when expiration is disabled", Label("P2.9"), func() {
 		nodeClaim.Spec.ExpireAfter = v1.MustParseNillableDuration("Never")
 		ExpectApplied(ctx, env.Client, nodeClaim)
 		ExpectObjectReconciled(ctx, env.Client, expirationController, nodeClaim)
@@ -198,7 +198,7 @@ var _ = Describe("Expiration", func() {
 		ExpectObjectReconciled(ctx, env.Client, expirationController, nodeClaim)
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 	})
-	It("should delete NodeClaims if the nodeClaim is expired but the node isn't", func() {
+	It("should delete NodeClaims if the nodeClaim is expired but the node isn't", Label("P2.9"), func() {
 		nodeClaim.Spec.ExpireAfter = v1.MustParseNillableDuration("30s")
 		ExpectApplied(ctx, env.Client, nodeClaim)
 
@@ -209,7 +209,7 @@ var _ = Describe("Expiration", func() {
 
 		ExpectNotFound(ctx, env.Client, nodeClaim)
 	})
-	It("should return the requeue interval for the time between now and when the nodeClaim expires", func() {
+	It("should return the requeue interval for the time between now and when the nodeClaim expires", Label("P5.19"), func() {
 		nodeClaim.Spec.ExpireAfter = v1.MustParseNillableDuration("200s")
 		ExpectApplied(ctx, env.Client, nodeClaim, node)
 
@@ -218,7 +218,7 @@ var _ = Describe("Expiration", func() {
 		result := ExpectObjectReconciled(ctx, env.Client, expirationController, nodeClaim)
 		Expect(result.RequeueAfter).To(BeNumerically("~", time.Second*100, time.Second))
 	})
-	It("shouldn't expire the same NodeClaim multiple times", func() {
+	It("shouldn't expire the same NodeClaim multiple times", Label("P2.9"), func() {
 		nodeClaim.Finalizers = append(nodeClaim.Finalizers, "test-finalizer")
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
 

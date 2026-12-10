@@ -124,7 +124,7 @@ var _ = Describe("Emptiness", func() {
 			Expect(queue.GetMoves()).To(HaveLen(1))
 			ExpectTaintedNodeCount(ctx, env.Client, 1)
 		})
-		It("waits MinDrainTime after closing the node, then deletes it once it is empty", func() {
+		It("waits MinDrainTime after closing the node, then deletes it once it is empty", Label("P5.4", "P5.14", "P6.6"), func() {
 			// A finalizer keeps the deleted NodeClaim readable, as the termination finalizer does.
 			stored := ExpectExists(ctx, env.Client, nodeClaim)
 			stored.Finalizers = append(stored.Finalizers, "test/keep")
@@ -140,7 +140,7 @@ var _ = Describe("Emptiness", func() {
 			// The queue records that the node is drained, so the termination controller doesn't wait MinDrainTime again.
 			Expect(stored.StatusConditions().IsTrue(v1.ConditionTypeDrained)).To(BeTrue())
 		})
-		It("reopens the node when a pod bound to it after it was closed and before it was empty", func() {
+		It("reopens the node when a pod bound to it after it was closed and before it was empty", Label("P3.15"), func() {
 			// kube-scheduler bound the pod before it saw the taint.
 			pod := test.Pod()
 			ExpectApplied(ctx, env.Client, pod)
@@ -159,7 +159,7 @@ var _ = Describe("Emptiness", func() {
 			Expect(ExpectExists(ctx, env.Client, pod).Spec.NodeName).To(Equal(node.Name))
 			Expect(evictionQueue.Has(pod)).To(BeFalse())
 		})
-		It("leaves a node that another controller deleted to that controller", func() {
+		It("leaves a node that another controller deleted to that controller", Label("P2.32", "P5.8"), func() {
 			ExpectApplied(ctx, env.Client, test.Pod()) // unrelated
 			Expect(env.Client.Delete(ctx, ExpectExists(ctx, env.Client, nodeClaim))).To(Succeed())
 			env.Clock.Step(termination.MinDrainTime)
@@ -278,7 +278,7 @@ var _ = Describe("Emptiness", func() {
 
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(numNodes))
 		})
-		It("should only allow 3 empty nodes to be disrupted", func() {
+		It("should only allow 3 empty nodes to be disrupted", Label("P4.5"), func() {
 			nodeClaims, nodes = test.NodeClaimsAndNodes(numNodes, v1.NodeClaim{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{
@@ -450,7 +450,7 @@ var _ = Describe("Emptiness", func() {
 		})
 	})
 	Context("Emptiness", func() {
-		It("can delete empty nodes", func() {
+		It("can delete empty nodes", Label("P6.6"), func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
 
 			// inform cluster state about nodes and nodeclaims
@@ -486,7 +486,7 @@ var _ = Describe("Emptiness", func() {
 				metrics.ReasonLabel: "drifted",
 			})
 		})
-		It("doesn't generate when a drift move needs the NodePool's whole budget", func() {
+		It("doesn't generate when a drift move needs the NodePool's whole budget", Label("P3.3", "P6.6"), func() {
 			// node is drifted, node2 empty; the budget allows one disruption. The drift move outranks every emptiness
 			// move and needs that one, so emptiness doesn't generate.
 			nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "1"}}
@@ -503,7 +503,7 @@ var _ = Describe("Emptiness", func() {
 			Expect(moves[0].SourceNodeNames()).To(ConsistOf(node.Name))
 			ExpectTaintedNodeCount(ctx, env.Client, 1)
 		})
-		It("generates when the drift move leaves budget for an emptiness move", func() {
+		It("generates when the drift move leaves budget for an emptiness move", Label("P3.3"), func() {
 			// As above, but the budget allows two disruptions: emptiness generates, and node2's move runs too.
 			nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "2"}}
 			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
@@ -532,7 +532,7 @@ var _ = Describe("Emptiness", func() {
 			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(1))
 			ExpectExists(ctx, env.Client, nodeClaim)
 		})
-		It("should ignore nodes with the karpenter.sh/do-not-disrupt annotation", func() {
+		It("should ignore nodes with the karpenter.sh/do-not-disrupt annotation", Label("P2.12"), func() {
 			node.Annotations = lo.Assign(node.Annotations, map[string]string{v1.DoNotDisruptAnnotationKey: "true"})
 			ExpectApplied(ctx, env.Client, nodeClaim, node, nodePool)
 
@@ -686,7 +686,7 @@ var _ = Describe("Emptiness", func() {
 		Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(1))
 		ExpectExists(ctx, env.Client, nodeClaim)
 	})
-	It("will consider a node with a DaemonSet pod as empty", func() {
+	It("will consider a node with a DaemonSet pod as empty", Label("P3.14"), func() {
 		// assign the nodeclaims to the least expensive offering so we don't get a replacement
 		nodeClaim.Labels = lo.Assign(nodeClaim.Labels, map[string]string{
 			corev1.LabelInstanceTypeStable: leastExpensiveInstance.Name,
@@ -735,7 +735,7 @@ var _ = Describe("Emptiness", func() {
 		Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(0))
 		ExpectNotFound(ctx, env.Client, nodeClaim, node)
 	})
-	It("will consider a node with terminating Deployment pods as empty", func() {
+	It("will consider a node with terminating Deployment pods as empty", Label("P2.22", "P3.14"), func() {
 		// assign the nodeclaims to the least expensive offering so we don't get a replacement
 		nodeClaim.Labels = lo.Assign(nodeClaim.Labels, map[string]string{
 			corev1.LabelInstanceTypeStable: leastExpensiveInstance.Name,
@@ -856,7 +856,7 @@ var _ = Describe("Emptiness", func() {
 		ExpectExists(ctx, env.Client, nodeClaim)
 		ExpectExists(ctx, env.Client, node)
 	})
-	It("should wait for the node TTL for empty nodes before consolidating", func() {
+	It("should wait for the node TTL for empty nodes before consolidating", Label("P2.22", "P5.1"), func() {
 		disruptionController = newController(env.Client, prov, queue, true)
 		ExpectApplied(ctx, env.Client, nodeClaims[0], nodes[0], nodePool)
 
@@ -894,7 +894,7 @@ var _ = Describe("Emptiness", func() {
 		ExpectNotFound(ctx, env.Client, nodeClaims[0], nodes[0])
 	})
 	Context("Static NodePool", func() {
-		It("should not consolidate static NodePool nodes", func() {
+		It("should not consolidate static NodePool nodes", Label("P2.22"), func() {
 			staticNp := test.StaticNodePool(v1.NodePool{
 				Spec: v1.NodePoolSpec{
 					Replicas:   new(int64(2)), // Static nodepool with 2 desired replica
@@ -1004,7 +1004,7 @@ var _ = Describe("Emptiness", func() {
 			ExpectNotFound(ctx, env.Client, nodeClaim2)
 		})
 
-		It("should not consider a node with real pods AND buffer pods as empty", func() {
+		It("should not consider a node with real pods AND buffer pods as empty", Label("P2.22"), func() {
 			pod := test.Pod()
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, pod)
 			ExpectManualBinding(ctx, env.Client, pod, node)

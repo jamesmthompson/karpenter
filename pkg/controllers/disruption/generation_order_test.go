@@ -31,10 +31,10 @@ var _ = Describe("generationOrder", func() {
 	}
 	methods := []Method{&Drift{}, &Emptiness{}, &MultiNodeConsolidation{}, &SingleNodeConsolidation{}}
 
-	It("runs the methods without a budget first, then emptiness, then the other budgeted methods in order", func() {
+	It("runs the methods without a budget first, then emptiness, then the other budgeted methods in order", Label("P2.17"), func() {
 		Expect(types(&Controller{methods: methods})).To(Equal([]string{"drift", "empty", "multi", "single"}))
 	})
-	It("runs the methods the last pass's budget stopped or didn't reach right after emptiness", func() {
+	It("runs the methods the last pass's budget stopped or didn't reach right after emptiness", Label("P2.17", "P6.9"), func() {
 		c := &Controller{methods: methods, lastGeneration: GenerationOutcome{BudgetHit: true, StoppedIn: []string{"single"}}}
 		Expect(types(c)).To(Equal([]string{"drift", "empty", "single", "multi"}))
 		c.lastGeneration = GenerationOutcome{BudgetHit: true, NotReached: []string{"single"}}

@@ -66,7 +66,7 @@ var _ = AfterEach(func() {
 })
 
 var _ = Describe("CanEvictPods", func() {
-	It("can evict unhealthy pods when UnhealthyPodEvictionPolicy is set to always allow", func() {
+	It("can evict unhealthy pods when UnhealthyPodEvictionPolicy is set to always allow", Label("P2.15"), func() {
 		if env.Version.Minor() < 27 {
 			Skip("PDB UnhealthyPodEvictionPolicy is only supported in 1.27+")
 		}
@@ -176,7 +176,7 @@ var _ = Describe("CanEvictPods", func() {
 			}),
 		),
 	)
-	DescribeTable("can't evict pods when disruptions are not allowed for one pod in the list",
+	DescribeTable("can't evict pods when disruptions are not allowed for one pod in the list", Label("P2.15"),
 		func(podDisruptionBudgets ...*policyv1.PodDisruptionBudget) {
 			pod1 := test.Pod(test.PodOptions{
 				ObjectMeta: metav1.ObjectMeta{

@@ -232,7 +232,7 @@ var _ = Describe("Static Deprovisioning Controller", func() {
 			Expect(env.Client.List(ctx, existingNodeClaims)).To(Succeed())
 			Expect(existingNodeClaims.Items).To(HaveLen(2))
 		})
-		It("should only consider running nodeclaims and not deleting nodeclaims", func() {
+		It("should only consider running nodeclaims and not deleting nodeclaims", Label("P1.30"), func() {
 			nodePool := test.StaticNodePool()
 			nodePool.Spec.Replicas = new(int64(1))
 
@@ -435,7 +435,7 @@ var _ = Describe("Static Deprovisioning Controller", func() {
 			})
 		})
 		Context("Deprovision Candidate Selection", func() {
-			It("should prioritize nodeclaims that have unresolved providerID", func() {
+			It("should prioritize nodeclaims that have unresolved providerID", Label("P1.30"), func() {
 				nodePool := test.StaticNodePool()
 				nodePool.Spec.Replicas = new(int64(2))
 
@@ -510,7 +510,7 @@ var _ = Describe("Static Deprovisioning Controller", func() {
 				// Post deletion ensure nodeclaims are marked as Deleting
 				ExpectStateNodePoolCount(cluster, nodePool.Name, 2, 2, 0)
 			})
-			It("should prioritize empty nodes (with only daemonset pods) for termination", func() {
+			It("should prioritize empty nodes (with only daemonset pods) for termination", Label("P1.30"), func() {
 				nodePool := test.StaticNodePool()
 				nodePool.Spec.Replicas = new(int64(2))
 

@@ -94,8 +94,8 @@ var _ = Describe("Drift", func() {
 				Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).IsUnknown()).To(BeTrue())
 			}
 		},
-		Entry("should detect drift", true),
-		Entry("should ignore drift for NodeClaims not managed by this instance of Karpenter", false),
+		Entry("should detect drift", Label("P6.15"), true),
+		Entry("should ignore drift for NodeClaims not managed by this instance of Karpenter", Label("P2.1"), false),
 	)
 	It("should detect stale instance type drift if the instance type label doesn't exist", func() {
 		delete(nodeClaim.Labels, corev1.LabelInstanceTypeStable)
@@ -138,7 +138,7 @@ var _ = Describe("Drift", func() {
 		)))
 		Expect(errors.Is(err, providerErr)).To(BeTrue())
 	})
-	It("should detect stale instance type drift if the instance type doesn't exist", func() {
+	It("should detect stale instance type drift if the instance type doesn't exist", Label("P6.15"), func() {
 		cp.InstanceTypes = nil
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
 		env.Clock.Step(time.Hour * 2) // To move 2h past the creationTimestamp
@@ -159,7 +159,7 @@ var _ = Describe("Drift", func() {
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).IsTrue()).To(BeTrue())
 	})
-	It("should detect stale instance type drift if the instance type offerings aren't compatible with the nodeclaim", func() {
+	It("should detect stale instance type drift if the instance type offerings aren't compatible with the nodeclaim", Label("P2.2"), func() {
 		cp.InstanceTypes = lo.Map(cp.InstanceTypes, func(it *cloudprovider.InstanceType, _ int) *cloudprovider.InstanceType {
 			if it.Name == nodeClaim.Labels[corev1.LabelInstanceTypeStable] {
 				for i := range it.Offerings {
@@ -177,7 +177,7 @@ var _ = Describe("Drift", func() {
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).IsTrue()).To(BeTrue())
 	})
-	It("should detect static drift before cloud provider drift", func() {
+	It("should detect static drift before cloud provider drift", Label("P0.17", "P2.2"), func() {
 		cp.Drifted = "drifted"
 		nodePool.Annotations = lo.Assign(nodePool.Annotations, map[string]string{
 			v1.NodePoolHashAnnotationKey:        "test-123456789",
@@ -194,7 +194,7 @@ var _ = Describe("Drift", func() {
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).IsTrue()).To(BeTrue())
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason).To(Equal(string(disruption.NodePoolDrifted)))
 	})
-	It("should detect node requirement drift before cloud provider drift", func() {
+	It("should detect node requirement drift before cloud provider drift", Label("P0.17", "P2.2"), func() {
 		cp.Drifted = "drifted"
 		nodePool.Spec.Template.Spec.Requirements = []v1.NodeSelectorRequirementWithMinValues{
 			{
@@ -209,7 +209,7 @@ var _ = Describe("Drift", func() {
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).IsTrue()).To(BeTrue())
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason).To(Equal(string(disruption.RequirementsDrifted)))
 	})
-	It("should remove the status condition from the nodeClaim when the nodeClaim launch condition is unknown", func() {
+	It("should remove the status condition from the nodeClaim when the nodeClaim launch condition is unknown", Label("P2.1"), func() {
 		cp.Drifted = "drifted"
 		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
@@ -221,7 +221,7 @@ var _ = Describe("Drift", func() {
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted)).To(BeNil())
 	})
-	It("should remove the status condition from the nodeClaim when the nodeClaim launch condition is false", func() {
+	It("should remove the status condition from the nodeClaim when the nodeClaim launch condition is false", Label("P2.1"), func() {
 		cp.Drifted = "drifted"
 		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
@@ -233,7 +233,7 @@ var _ = Describe("Drift", func() {
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted)).To(BeNil())
 	})
-	It("should not detect drift if the nodePool does not exist", func() {
+	It("should not detect drift if the nodePool does not exist", Label("P2.1", "P7.17"), func() {
 		cp.Drifted = "drifted"
 		ExpectApplied(ctx, env.Client, nodeClaim)
 		ExpectObjectReconciled(ctx, env.Client, nodeClaimDisruptionController, nodeClaim)
@@ -241,7 +241,7 @@ var _ = Describe("Drift", func() {
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted)).To(BeNil())
 	})
-	It("should remove the status condition from the nodeClaim if the nodeClaim is no longer drifted", func() {
+	It("should remove the status condition from the nodeClaim if the nodeClaim is no longer drifted", Label("P2.5"), func() {
 		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
 
@@ -401,7 +401,7 @@ var _ = Describe("Drift", func() {
 				true,
 			),
 		)
-		It("should return drifted only on NodeClaims that are drifted from an updated nodePool", func() {
+		It("should return drifted only on NodeClaims that are drifted from an updated nodePool", Label("P2.5"), func() {
 			nodePool.Spec.Template.Spec.Requirements = []v1.NodeSelectorRequirementWithMinValues{
 				{Key: v1.CapacityTypeLabelKey, Operator: corev1.NodeSelectorOpIn, Values: []string{v1.CapacityTypeOnDemand}},
 				{Key: corev1.LabelOSStable, Operator: corev1.NodeSelectorOpIn, Values: []string{string(corev1.Linux), string(corev1.Windows)}},
@@ -500,7 +500,7 @@ var _ = Describe("Drift", func() {
 		})
 		// We need to test each all the fields on the NodePool when we expect the field to be drifted
 		// This will also test that the NodePool fields can be hashed.
-		DescribeTable("should detect drift on changes to the static fields",
+		DescribeTable("should detect drift on changes to the static fields", Label("P2.4"),
 			func(changes v1.NodePool) {
 				ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
 				ExpectObjectReconciled(ctx, env.Client, nodePoolController, nodePool)
@@ -541,7 +541,7 @@ var _ = Describe("Drift", func() {
 			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted)).To(BeNil())
 		})
-		It("should not return drifted if the NodeClaim's karpenter.sh/nodepool-hash-version annotation does not match the NodePool's", func() {
+		It("should not return drifted if the NodeClaim's karpenter.sh/nodepool-hash-version annotation does not match the NodePool's", Label("P2.3"), func() {
 			nodePool.Annotations = map[string]string{
 				v1.NodePoolHashAnnotationKey:        "test-hash-1",
 				v1.NodePoolHashVersionAnnotationKey: "test-version-1",
@@ -565,7 +565,7 @@ var _ = Describe("Drift", func() {
 			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted)).To(BeNil())
 		})
 	})
-	Context("Reserved Capacity", func() {
+	Context("Reserved Capacity", Label("P2.2"), func() {
 		const labelCapacityReservationType = "karpenter.test.sh/capacity-reservation-type"
 		BeforeEach(func() {
 			cloudprovider.ReservedCapacityLabels.Insert(labelCapacityReservationType)

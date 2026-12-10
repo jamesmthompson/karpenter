@@ -100,7 +100,7 @@ var _ = Describe("SingleNodeConsolidation", func() {
 	})
 
 	Context("Candidate Shuffling", func() {
-		It("should sort candidates by savings ratio descending", func() {
+		It("should sort candidates by savings ratio descending", Label("P4.6"), func() {
 			candidates, err := createCandidates(1.0, 3)
 			Expect(err).To(BeNil())
 
@@ -115,7 +115,7 @@ var _ = Describe("SingleNodeConsolidation", func() {
 			}
 		})
 
-		It("should prioritize nodepools that timed out in previous runs", func() {
+		It("should prioritize nodepools that timed out in previous runs", Label("P4.6"), func() {
 			candidates, err := createCandidates(1.0, 3)
 			Expect(err).To(BeNil())
 
@@ -126,7 +126,7 @@ var _ = Describe("SingleNodeConsolidation", func() {
 			Expect(sortedCandidates[0].NodePool.Name).To(Equal(nodePool2.Name))
 		})
 
-		It("should sort candidates by savings ratio with different disruption costs", func() {
+		It("should sort candidates by savings ratio with different disruption costs", Label("P4.6"), func() {
 			// Create candidates and assign different RescheduleDisruptionCost values
 			// to verify savings ratio ordering (price/RescheduleDisruptionCost descending)
 			candidates1, err := createCandidates(1.0, 1)

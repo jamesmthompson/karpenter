@@ -468,7 +468,7 @@ var _ = Describe("Command.LogValues", func() {
 })
 
 var _ = Describe("ConsolidationCandidate event", func() {
-	It("publishes one event for the Node and one for the NodeClaim", func() {
+	It("publishes one event for the Node and one for the NodeClaim", Label("P0.7"), func() {
 		recorder := test.NewEventRecorder()
 
 		// Create a mock candidate with Node and NodeClaim

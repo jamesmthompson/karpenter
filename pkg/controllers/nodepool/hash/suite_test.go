@@ -106,7 +106,7 @@ var _ = Describe("Static Drift Hash", func() {
 		Expect(ok).To(BeFalse())
 	})
 	// TODO we should split this out into a DescribeTable
-	It("should update the drift hash when NodePool static field is updated", func() {
+	It("should update the drift hash when NodePool static field is updated", Label("P0.16"), func() {
 		ExpectApplied(ctx, env.Client, nodePool)
 		ExpectObjectReconciled(ctx, env.Client, nodePoolController, nodePool)
 		nodePool = ExpectExists(ctx, env.Client, nodePool)
@@ -123,7 +123,7 @@ var _ = Describe("Static Drift Hash", func() {
 		expectedHashTwo := nodePool.Hash()
 		Expect(nodePool.Annotations).To(HaveKeyWithValue(v1.NodePoolHashAnnotationKey, expectedHashTwo))
 	})
-	It("should not update the drift hash when NodePool behavior field is updated", func() {
+	It("should not update the drift hash when NodePool behavior field is updated", Label("P0.16", "P2.4"), func() {
 		ExpectApplied(ctx, env.Client, nodePool)
 		ExpectObjectReconciled(ctx, env.Client, nodePoolController, nodePool)
 		nodePool = ExpectExists(ctx, env.Client, nodePool)
@@ -146,7 +146,7 @@ var _ = Describe("Static Drift Hash", func() {
 
 		Expect(nodePool.Annotations).To(HaveKeyWithValue(v1.NodePoolHashAnnotationKey, expectedHash))
 	})
-	It("should update nodepool hash version when the nodepool hash version is out of sync with the controller hash version", func() {
+	It("should update nodepool hash version when the nodepool hash version is out of sync with the controller hash version", Label("P0.16"), func() {
 		nodePool.Annotations = map[string]string{
 			v1.NodePoolHashAnnotationKey:        "abceduefed",
 			v1.NodePoolHashVersionAnnotationKey: "test",
@@ -160,7 +160,7 @@ var _ = Describe("Static Drift Hash", func() {
 		Expect(nodePool.Annotations).To(HaveKeyWithValue(v1.NodePoolHashAnnotationKey, expectedHash))
 		Expect(nodePool.Annotations).To(HaveKeyWithValue(v1.NodePoolHashVersionAnnotationKey, v1.NodePoolHashVersion))
 	})
-	It("should update nodepool hash versions on all nodeclaims when the hash versions don't match the controller hash version", func() {
+	It("should update nodepool hash versions on all nodeclaims when the hash versions don't match the controller hash version", Label("P2.3"), func() {
 		nodePool.Annotations = map[string]string{
 			v1.NodePoolHashAnnotationKey:        "abceduefed",
 			v1.NodePoolHashVersionAnnotationKey: "test",
@@ -225,7 +225,7 @@ var _ = Describe("Static Drift Hash", func() {
 		Expect(nodeClaim.Annotations).To(HaveKeyWithValue(v1.NodePoolHashAnnotationKey, "1234564654"))
 		Expect(nodeClaim.Annotations).To(HaveKeyWithValue(v1.NodePoolHashVersionAnnotationKey, v1.NodePoolHashVersion))
 	})
-	It("should not update nodepool hash on the nodeclaim if it's drifted", func() {
+	It("should not update nodepool hash on the nodeclaim if it's drifted", Label("P2.3"), func() {
 		nodePool.Annotations = map[string]string{
 			v1.NodePoolHashAnnotationKey:        "abceduefed",
 			v1.NodePoolHashVersionAnnotationKey: "test",

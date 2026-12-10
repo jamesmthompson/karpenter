@@ -179,7 +179,7 @@ var _ = Describe("A move removes only empty nodes", func() {
 			keep = lo.Ternary(source == nodes[0], nodes[1], nodes[0])
 			Expect(source.Name).To(Equal(nodes[1].Name))
 		})
-		It("drains the source before it deletes it, and doesn't delete it while pods are on it", func() {
+		It("drains the source before it deletes it, and doesn't delete it while pods are on it", Label("P0.5", "P0.17", "P3.15", "P3.36", "P5.13"), func() {
 			env.Clock.Step(termination.MinDrainTime)
 			ExpectObjectReconciled(ctx, env.Client, queue, sourceNC)
 			// Step 2 started: the pod is queued for eviction, and the NodeClaim is not deleted.
@@ -222,7 +222,7 @@ var _ = Describe("A move removes only empty nodes", func() {
 			ExpectNotFound(ctx, env.Client, late)
 			Expect(ExpectExists(ctx, env.Client, sourceNC).DeletionTimestamp.IsZero()).To(BeFalse())
 		})
-		It("stops before step 2 when a pod on the source can no longer go anywhere, and reopens the source", func() {
+		It("stops before step 2 when a pod on the source can no longer go anywhere, and reopens the source", Label("P3.10"), func() {
 			bindPodTo(source, map[string]string{deviceLabel: "nowhere"})
 			env.Clock.Step(termination.MinDrainTime)
 			ExpectObjectReconciled(ctx, env.Client, queue, sourceNC)
@@ -231,7 +231,7 @@ var _ = Describe("A move removes only empty nodes", func() {
 			expectReopened(sourceNC, source)
 			Expect(ExpectExists(ctx, env.Client, moved).Spec.NodeName).To(Equal(source.Name))
 		})
-		It("stops partway through draining when a pod with do-not-disrupt appears, and reopens the source", func() {
+		It("stops partway through draining when a pod with do-not-disrupt appears, and reopens the source", Label("P3.8"), func() {
 			// A PDB that allows no eviction now holds the first pod on the source while the drain runs.
 			pdb := test.PodDisruptionBudget(test.PDBOptions{Labels: map[string]string{"app": "moved"}, MaxUnavailable: fromInt(1)})
 			env.Clock.Step(termination.MinDrainTime)
@@ -253,7 +253,7 @@ var _ = Describe("A move removes only empty nodes", func() {
 			// The pods still on the node keep running.
 			Expect(ExpectExists(ctx, env.Client, moved).Spec.NodeName).To(Equal(source.Name))
 		})
-		It("gives up a drain a PDB blocks after the drain timeout, reopens the source, and keeps it out of disruption", func() {
+		It("gives up a drain a PDB blocks after the drain timeout, reopens the source, and keeps it out of disruption", Label("P0.8", "P0.27", "P2.19", "P3.9", "P5.6", "P6.8"), func() {
 			pdb := test.PodDisruptionBudget(test.PDBOptions{Labels: map[string]string{"app": "moved"}, MaxUnavailable: fromInt(1)})
 			env.Clock.Step(termination.MinDrainTime)
 			ExpectObjectReconciled(ctx, env.Client, queue, sourceNC)
@@ -280,7 +280,7 @@ var _ = Describe("A move removes only empty nodes", func() {
 			env.Clock.Step(options.FromContext(ctx).DisruptionDrainTimeout + time.Second)
 			Expect(queue.HeldBack(sourceNC.Status.ProviderID)).To(BeFalse())
 		})
-		It("finishes reopening a source whose drain it gave up when the cleanup failed, and doesn't drain it again", func() {
+		It("finishes reopening a source whose drain it gave up when the cleanup failed, and doesn't drain it again", Label("P7.12"), func() {
 			pdb := test.PodDisruptionBudget(test.PDBOptions{Labels: map[string]string{"app": "moved"}, MaxUnavailable: fromInt(1)})
 			env.Clock.Step(termination.MinDrainTime)
 			ExpectObjectReconciled(ctx, env.Client, queue, sourceNC)
@@ -310,7 +310,7 @@ var _ = Describe("A move removes only empty nodes", func() {
 			expectReopened(sourceNC, source)
 			Expect(ExpectExists(ctx, env.Client, moved).Spec.NodeName).To(Equal(source.Name))
 		})
-		It("keeps counting a draining source against its NodePool's limits, so reopening it can't take the NodePool over them", func() {
+		It("keeps counting a draining source against its NodePool's limits, so reopening it can't take the NodePool over them", Label("P7.1"), func() {
 			nodePool.Spec.Limits = v1.Limits{resources.Node: resource.MustParse("2")}
 			ExpectApplied(ctx, env.Client, nodePool)
 			env.Clock.Step(termination.MinDrainTime)
@@ -322,7 +322,7 @@ var _ = Describe("A move removes only empty nodes", func() {
 			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, other)
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(2))
 		})
-		It("removes a source whose instance is gone without draining it", func() {
+		It("removes a source whose instance is gone without draining it", Label("P3.15", "P6.12"), func() {
 			// The node is NotReady and the cloud provider no longer has its instance (the fake has no record of it).
 			source = ExpectExists(ctx, env.Client, source)
 			source.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
@@ -333,7 +333,7 @@ var _ = Describe("A move removes only empty nodes", func() {
 			Expect(evictionQueue.Has(moved)).To(BeFalse())
 			Expect(ExpectExists(ctx, env.Client, sourceNC).DeletionTimestamp.IsZero()).To(BeFalse())
 		})
-		It("leaves a source that another controller deleted mid-drain to that controller", func() {
+		It("leaves a source that another controller deleted mid-drain to that controller", Label("P2.10", "P2.32", "P5.8"), func() {
 			env.Clock.Step(termination.MinDrainTime)
 			ExpectObjectReconciled(ctx, env.Client, queue, sourceNC)
 			Expect(evictionQueue.Has(moved)).To(BeTrue())
@@ -464,7 +464,7 @@ var _ = Describe("A move removes only empty nodes", func() {
 			Expect(move.Reason()).To(Equal(v1.DisruptionReasonDrifted))
 			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, move)
 		}
-		It("stamps the drain deadline from the NodeClaim's terminationGracePeriod when the drain starts", func() {
+		It("stamps the drain deadline from the NodeClaim's terminationGracePeriod when the drain starts", Label("P0.6", "P3.9", "P3.13", "P3.33", "P5.6", "P7.16"), func() {
 			start(lo.ToPtr(time.Hour))
 			ExpectObjectReconciled(ctx, env.Client, queue, nc)
 			Expect(ExpectExists(ctx, env.Client, nc).Annotations).ToNot(HaveKey(v1.NodeClaimTerminationTimestampAnnotationKey))
@@ -477,7 +477,7 @@ var _ = Describe("A move removes only empty nodes", func() {
 			ExpectQueueReconciled(nc)
 			Expect(ExpectExists(ctx, env.Client, nc).DeletionTimestamp.IsZero()).To(BeFalse())
 		})
-		It("checks that the pods can be evicted before draining when the drain has no deadline", func() {
+		It("checks that the pods can be evicted before draining when the drain has no deadline", Label("P3.8"), func() {
 			start(nil)
 			pdb := test.PodDisruptionBudget(test.PDBOptions{Labels: map[string]string{"app": "drifted"}, MaxUnavailable: fromInt(0),
 				Status: &policyv1.PodDisruptionBudgetStatus{ObservedGeneration: 1, DisruptionsAllowed: 0, CurrentHealthy: 1, DesiredHealthy: 1, ExpectedPods: 1}})
@@ -491,7 +491,7 @@ var _ = Describe("A move removes only empty nodes", func() {
 		})
 	})
 	Context("A multi-node consolidation delete", func() {
-		It("deletes each source as soon as it is empty", func() {
+		It("deletes each source as soon as it is empty", Label("P3.15"), func() {
 			nodeClaims, nodes := consolidatableNodes(nodePool, 3)
 			// The third node takes the others' pods, and isn't a candidate itself.
 			nodes[2].Annotations = lo.Assign(nodes[2].Annotations, map[string]string{v1.DoNotDisruptAnnotationKey: "true"})

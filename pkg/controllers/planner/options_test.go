@@ -53,7 +53,7 @@ var _ = Describe("OptionsFromEnv", func() {
 		Expect(planner.OptionsFromEnv(planner.DefaultOptions())).To(Equal(planner.DefaultOptions()))
 	})
 
-	It("overrides every option that is set", func() {
+	It("overrides every option that is set", Label("P0.2"), func() {
 		setenv(planner.EnvConsolidationBudget, "5s")
 		setenv(planner.EnvParallelGeneration, "false")
 		Expect(planner.OptionsFromEnv(planner.DefaultOptions())).To(Equal(planner.Options{
@@ -69,7 +69,7 @@ var _ = Describe("OptionsFromEnv", func() {
 		Expect(planner.OptionsFromEnv(planner.DefaultOptions())).To(Equal(want))
 	})
 
-	DescribeTable("rejects an invalid value and returns the base options", func(name, value string) {
+	DescribeTable("rejects an invalid value and returns the base options", Label("P0.2"), func(name, value string) {
 		setenv(planner.EnvParallelGeneration, "false")
 		setenv(name, value)
 		base := planner.DefaultOptions()

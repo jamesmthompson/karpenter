@@ -101,7 +101,7 @@ var _ = Describe("Eviction/Queue", func() {
 		terminator.PodsDrainedTotal.Reset()
 	})
 
-	Context("Eviction API", func() {
+	Context("Eviction API", Label("P3.30"), func() {
 		It("should succeed with no event when the pod is not found", func() {
 			ExpectObjectReconciled(ctx, env.Client, queue, pod)
 			Expect(recorder.Events()).To(HaveLen(0))
@@ -112,7 +112,7 @@ var _ = Describe("Eviction/Queue", func() {
 			pod.UID = uuid.NewUUID()
 			Expect(queue.Has(pod)).To(BeFalse())
 		})
-		It("should succeed with an evicted event when there are no PDBs", func() {
+		It("should succeed with an evicted event when there are no PDBs", Label("P0.22", "P0.25"), func() {
 			ExpectApplied(ctx, env.Client, pod, node)
 			queue.Add(nil, pod)
 			ExpectObjectReconciled(ctx, env.Client, queue, pod)
@@ -129,7 +129,7 @@ var _ = Describe("Eviction/Queue", func() {
 			ExpectObjectReconciled(ctx, env.Client, queue, pod)
 			Expect(recorder.Calls(events.Evicted)).To(Equal(1))
 		})
-		It("should return a NodeDrainError event when a PDB is blocking", func() {
+		It("should return a NodeDrainError event when a PDB is blocking", Label("P0.23", "P5.16"), func() {
 			ExpectApplied(ctx, env.Client, pdb, pod, node)
 			ExpectManualBinding(ctx, env.Client, pod, node)
 			queue.Add(nil, pod)
@@ -189,7 +189,7 @@ var _ = Describe("Eviction/Queue", func() {
 			ExpectMetricCounterValue(terminator.PodsEvictionRequestsTotal, 1, map[string]string{terminator.CodeLabel: "200"})
 			Expect(recorder.Calls(events.Evicted)).To(Equal(1))
 		})
-		It("should increment PodsDrainedTotal metric with specific reason when a pod is evicted", func() {
+		It("should increment PodsDrainedTotal metric with specific reason when a pod is evicted", Label("P0.25"), func() {
 			nodeClaim := test.NodeClaim(v1.NodeClaim{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "test-nodeclaim",
@@ -217,7 +217,7 @@ var _ = Describe("Eviction/Queue", func() {
 		})
 	})
 
-	Context("Pod Force-Delete via Queue", func() {
+	Context("Pod Force-Delete via Queue", Label("P3.32"), func() {
 		It("should force-delete a pod via the queue, bypassing PDBs", func() {
 			pod.Spec.TerminationGracePeriodSeconds = lo.ToPtr[int64](120)
 			ExpectApplied(ctx, env.Client, pdb, pod, node)
@@ -272,7 +272,7 @@ var _ = Describe("Eviction/Queue", func() {
 			Expect(pod.DeletionTimestamp.IsZero()).To(BeFalse())
 			Expect(recorder.Calls(events.Disrupted)).To(Equal(1))
 		})
-		It("should never force-delete a pod queued with a timeout", func() {
+		It("should never force-delete a pod queued with a timeout", Label("P5.17"), func() {
 			pod.Spec.TerminationGracePeriodSeconds = lo.ToPtr[int64](120)
 			ExpectApplied(ctx, env.Client, pdb, pod, node)
 			ExpectManualBinding(ctx, env.Client, pod, node)
@@ -282,7 +282,7 @@ var _ = Describe("Eviction/Queue", func() {
 			Expect(ExpectExists(ctx, env.Client, pod).DeletionTimestamp.IsZero()).To(BeTrue())
 			Expect(queue.Has(pod)).To(BeTrue())
 		})
-		It("should drop a pod queued with a timeout once the timeout passes, leaving it in place", func() {
+		It("should drop a pod queued with a timeout once the timeout passes, leaving it in place", Label("P5.17"), func() {
 			ExpectApplied(ctx, env.Client, pdb, pod, node)
 			ExpectManualBinding(ctx, env.Client, pod, node)
 
@@ -305,7 +305,7 @@ var _ = Describe("Eviction/Queue", func() {
 			Expect(ExpectExists(ctx, env.Client, pod).DeletionTimestamp.IsZero()).To(BeFalse())
 			Expect(recorder.Calls(events.Disrupted)).To(Equal(1))
 		})
-		It("should not downgrade a force-delete deadline to a timeout", func() {
+		It("should not downgrade a force-delete deadline to a timeout", Label("P5.17"), func() {
 			pod.Spec.TerminationGracePeriodSeconds = lo.ToPtr[int64](120)
 			ExpectApplied(ctx, env.Client, pdb, pod, node)
 			ExpectManualBinding(ctx, env.Client, pod, node)
@@ -326,7 +326,7 @@ var _ = Describe("Eviction/Queue", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(queue.Has(pod)).To(BeFalse())
 		})
-		It("should clamp gracePeriodSeconds to >= 1 when nodeTerminationTime is in the past", func() {
+		It("should clamp gracePeriodSeconds to >= 1 when nodeTerminationTime is in the past", Label("P6.11"), func() {
 			// Use a finalizer so envtest does not immediately garbage-collect the pod after the
 			// delete call. Without a finalizer, the pod disappears before we can read back the
 			// DeletionTimestamp that the API server stamped on it, making it impossible to
@@ -365,7 +365,7 @@ var _ = Describe("Eviction/Queue", func() {
 		})
 	})
 	Context("Remove", func() {
-		It("should take a pod off the queue so that it is not evicted", func() {
+		It("should take a pod off the queue so that it is not evicted", Label("P7.19"), func() {
 			ExpectApplied(ctx, env.Client, pod, node)
 			ExpectManualBinding(ctx, env.Client, pod, node)
 			queue.Add(nil, pod)
@@ -375,7 +375,7 @@ var _ = Describe("Eviction/Queue", func() {
 			Expect(ExpectExists(ctx, env.Client, pod).DeletionTimestamp.IsZero()).To(BeTrue())
 			Expect(recorder.Calls(events.Evicted)).To(Equal(0))
 		})
-		It("should take a pod with a deadline off the queue so that it is not deleted", func() {
+		It("should take a pod with a deadline off the queue so that it is not deleted", Label("P7.19"), func() {
 			pod.Spec.TerminationGracePeriodSeconds = lo.ToPtr[int64](120)
 			ExpectApplied(ctx, env.Client, pdb, pod, node)
 			ExpectManualBinding(ctx, env.Client, pod, node)
@@ -408,7 +408,7 @@ var _ = Describe("Eviction/Queue", func() {
 			Expect(lo.Map(waiting, func(p *corev1.Pod, _ int) string { return p.Name })).To(ConsistOf(pod.Name))
 			Expect(queue.Has(pod)).To(BeFalse())
 		})
-		It("should leave out DaemonSet pods with SkipDaemonSets, and pods that tolerate the disruption taint", func() {
+		It("should leave out DaemonSet pods with SkipDaemonSets, and pods that tolerate the disruption taint", Label("P3.14", "P3.27"), func() {
 			ds := test.DaemonSet()
 			ExpectApplied(ctx, env.Client, ds)
 			dsPod := test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{{

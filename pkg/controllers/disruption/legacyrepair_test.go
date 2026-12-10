@@ -87,11 +87,11 @@ var _ = Describe("Legacy repair", func() {
 			disruption.NewLegacyRepair(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)))
 	})
 
-	It("is the repair method --legacy-node-repair registers", func() {
+	It("is the repair method --legacy-node-repair registers", Label("P3.17"), func() {
 		methods := disruption.NewMethods(ctx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost)
 		Expect(methods[0]).To(BeAssignableToTypeOf(&disruption.LegacyRepair{}))
 	})
-	It("deletes a node unhealthy past its toleration as a move, draining it at once", func() {
+	It("deletes a node unhealthy past its toleration as a move, draining it at once", Label("P2.30", "P3.17"), func() {
 		nc, n := node(true)
 		bindPodTo(n, nil)
 		env.Clock.Step(31 * time.Minute)
@@ -110,13 +110,13 @@ var _ = Describe("Legacy repair", func() {
 			"condition": "bad_node", metrics.NodePoolLabel: nodePool.Name, metrics.TerminationModeLabel: metrics.TerminationModeForceful,
 		})
 	})
-	It("doesn't act before the toleration passes", func() {
+	It("doesn't act before the toleration passes", Label("P2.30"), func() {
 		nc, _ := node(true)
 		env.Clock.Step(29 * time.Minute)
 		Expect(run()).To(BeEmpty())
 		Expect(deleting(nc)).To(BeFalse())
 	})
-	It("waits for the Unhealthy budget, which the legacy controller ignored", func() {
+	It("waits for the Unhealthy budget, which the legacy controller ignored", Label("P2.30", "P3.2"), func() {
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "0", Reasons: []v1.DisruptionReason{v1.DisruptionReasonUnhealthy}}, {Nodes: "100%"}}
 		ExpectApplied(ctx, env.Client, nodePool)
 		nc, _ := node(true)
@@ -124,7 +124,7 @@ var _ = Describe("Legacy repair", func() {
 		Expect(run()).To(BeEmpty())
 		Expect(deleting(nc)).To(BeFalse())
 	})
-	It("deletes no more nodes at once than the budget allows", func() {
+	It("deletes no more nodes at once than the budget allows", Label("P4.5"), func() {
 		// A budget that names no reason doesn't apply to Unhealthy (the API defaults its reasons), so it is named.
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "1", Reasons: []v1.DisruptionReason{v1.DisruptionReasonUnhealthy}}}
 		ExpectApplied(ctx, env.Client, nodePool)
@@ -147,7 +147,7 @@ var _ = Describe("Legacy repair", func() {
 		Expect(run()).To(HaveLen(1))
 		Expect(deleting(nc)).To(BeTrue())
 	})
-	It("stops while more than 20% of the NodePool's nodes are unhealthy", func() {
+	It("stops while more than 20% of the NodePool's nodes are unhealthy", Label("P2.30"), func() {
 		for range 7 {
 			node(false)
 		}

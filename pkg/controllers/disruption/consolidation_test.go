@@ -112,7 +112,7 @@ var _ = Describe("Consolidation", func() {
 
 			Expect(recorder.Calls(events.Unconsolidatable)).To(Equal(0))
 		})
-		It("should fire an event for ConsolidationDisabled when the NodePool has consolidation set to WhenEmpty", func() {
+		It("should fire an event for ConsolidationDisabled when the NodePool has consolidation set to WhenEmpty", Label("P2.23"), func() {
 			pod := test.Pod()
 			nodePool.Spec.Disruption.ConsolidationPolicy = v1.ConsolidationPolicyWhenEmpty
 			nodePool.Spec.Disruption.ConsolidateAfter = v1.MustParseNillableDuration("1m")
@@ -135,7 +135,7 @@ var _ = Describe("Consolidation", func() {
 			// from Emptiness, MultiNodeConsolidation, and SingleNodeConsolidation
 			Expect(recorder.Calls(events.Unconsolidatable)).To(Equal(6))
 		})
-		It("should fire an event when a candidate does not have a resolvable instance type", func() {
+		It("should fire an event when a candidate does not have a resolvable instance type", Label("P2.23"), func() {
 			pod := test.Pod()
 			delete(nodeClaim.Labels, corev1.LabelInstanceTypeStable)
 			delete(node.Labels, corev1.LabelInstanceTypeStable)
@@ -148,7 +148,7 @@ var _ = Describe("Consolidation", func() {
 			// We get four calls since we only care about this since we don't emit for empty node consolidation
 			Expect(recorder.Calls(events.Unconsolidatable)).To(Equal(4))
 		})
-		It("should fire an event when a candidate does not have the capacity type label", func() {
+		It("should fire an event when a candidate does not have the capacity type label", Label("P2.23"), func() {
 			pod := test.Pod()
 			delete(nodeClaim.Labels, v1.CapacityTypeLabelKey)
 			delete(node.Labels, v1.CapacityTypeLabelKey)
@@ -207,7 +207,7 @@ var _ = Describe("Consolidation", func() {
 				metrics.ReasonLabel: "underutilized",
 			})
 		})
-		DescribeTable("should correctly report invalidated commands for emptiness disruption", func(invalidate func([]*corev1.Node, []*v1.NodeClaim, *v1.NodePool)) {
+		DescribeTable("should correctly report invalidated commands for emptiness disruption", Label("P5.7"), func(invalidate func([]*corev1.Node, []*v1.NodeClaim, *v1.NodePool)) {
 			nodes := []*corev1.Node{node}
 			nodeClaims := []*v1.NodeClaim{nodeClaim}
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
@@ -803,7 +803,7 @@ var _ = Describe("Consolidation", func() {
 
 			Expect(emptyConsolidation.IsConsolidated()).To(BeFalse())
 		})
-		It("should not mark multi node consolidated if the candidates can't be disrupted due to budgets with one nodepool", func() {
+		It("should not mark multi node consolidated if the candidates can't be disrupted due to budgets with one nodepool", Label("P2.24"), func() {
 			nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "0%"}}
 
 			ExpectApplied(ctx, env.Client, nodePool)
@@ -904,7 +904,7 @@ var _ = Describe("Consolidation", func() {
 
 			Expect(multiConsolidation.IsConsolidated()).To(BeFalse())
 		})
-		It("should not mark single node consolidated if the candidates can't be disrupted due to budgets with one nodepool", func() {
+		It("should not mark single node consolidated if the candidates can't be disrupted due to budgets with one nodepool", Label("P2.24"), func() {
 			nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "0%"}}
 
 			ExpectApplied(ctx, env.Client, nodePool)
@@ -1167,7 +1167,7 @@ var _ = Describe("Consolidation", func() {
 
 			Expect(queue.GetMoves()).To(HaveLen(1))
 		})
-		It("cannot replace spot with spot if less than minimum InstanceTypes flexibility", func() {
+		It("cannot replace spot with spot if less than minimum InstanceTypes flexibility", Label("P4.9"), func() {
 			// Forcefully shrink the possible instanceTypes to be lower than 15 to replace a nodeclaim
 			cloudProvider.InstanceTypes = lo.Slice(fake.InstanceTypesAssorted(), 0, 5)
 			// Forcefully assign lowest possible instancePrice to make sure we have atleast one instance
@@ -1242,7 +1242,7 @@ var _ = Describe("Consolidation", func() {
 			})
 			Expect(ok).To(BeTrue())
 		})
-		It("cannot replace spot with spot if the spotToSpotConsolidation is disabled", func() {
+		It("cannot replace spot with spot if the spotToSpotConsolidation is disabled", Label("P4.9"), func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{SpotToSpotConsolidation: new(false)}}))
 			// create our RS so we can link a pod to it
 			rs := test.ReplicaSet()
@@ -1283,7 +1283,7 @@ var _ = Describe("Consolidation", func() {
 			})
 			Expect(ok).To(BeTrue())
 		})
-		It("cannot replace spot with spot if it is part of the 15 cheapest instance types.", func() {
+		It("cannot replace spot with spot if it is part of the 15 cheapest instance types.", Label("P0.3", "P4.9"), func() {
 			cloudProvider.InstanceTypes = lo.Slice(fake.InstanceTypesAssorted(), 0, 20)
 			// Forcefully assign lowest possible instancePrice to make sure we have atleast one instance
 			// that is lower than the current node.
@@ -2330,7 +2330,7 @@ var _ = Describe("Consolidation", func() {
 			Entry("if the candidate is on-demand node", false),
 			Entry("if the candidate is spot node", true),
 		)
-		It("won't replace node if any spot replacement is more expensive", func() {
+		It("won't replace node if any spot replacement is more expensive", Label("P4.8"), func() {
 			currentInstance := fake.NewInstanceType("current-on-demand",
 				fake.WithOfferings(cloudprovider.Offering{
 					Available:    false,
@@ -2413,7 +2413,7 @@ var _ = Describe("Consolidation", func() {
 			ExpectExists(ctx, env.Client, nodeClaim)
 			ExpectExists(ctx, env.Client, node)
 		})
-		It("won't replace on-demand node if on-demand replacement is more expensive", func() {
+		It("won't replace on-demand node if on-demand replacement is more expensive", Label("P4.8"), func() {
 			currentInstance := fake.NewInstanceType("current-on-demand",
 				fake.WithOfferings(cloudprovider.Offering{
 					Available:    false,
@@ -3024,7 +3024,7 @@ var _ = Describe("Consolidation", func() {
 			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(1))
 			ExpectNotFound(ctx, env.Client, nodeClaims[0], nodes[0])
 		})
-		It("can consolidate nodes after duration-based do-not-disrupt annotation expires", func() {
+		It("can consolidate nodes after duration-based do-not-disrupt annotation expires", Label("P0.19"), func() {
 			rs := test.ReplicaSet()
 			ExpectApplied(ctx, env.Client, rs)
 			Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(rs), rs)).To(Succeed())
@@ -3726,7 +3726,7 @@ var _ = Describe("Consolidation", func() {
 				nc.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
 			}
 		})
-		It("should wait for the node TTL for non-empty nodes before consolidating", func() {
+		It("should wait for the node TTL for non-empty nodes before consolidating", Label("P0.3", "P5.1"), func() {
 			// create our RS so we can link a pod to it
 			rs := test.ReplicaSet()
 			ExpectApplied(ctx, env.Client, rs)
@@ -3813,7 +3813,7 @@ var _ = Describe("Consolidation", func() {
 			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(1))
 			ExpectNotFound(ctx, env.Client, nodeClaims[1], nodes[1])
 		})
-		It("should not consolidate if the action picks different instance types after the node TTL wait", func() {
+		It("should not consolidate if the action picks different instance types after the node TTL wait", Label("P3.10"), func() {
 			// create our RS so we can link a pod to it
 			rs := test.ReplicaSet()
 			ExpectApplied(ctx, env.Client, rs)
@@ -3941,7 +3941,7 @@ var _ = Describe("Consolidation", func() {
 			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(1))
 			ExpectExists(ctx, env.Client, nodeClaims[0])
 		})
-		It("should not replace node if a pod schedules with karpenter.sh/do-not-disrupt set to true during the TTL wait", func() {
+		It("should not replace node if a pod schedules with karpenter.sh/do-not-disrupt set to true during the TTL wait", Label("P3.8"), func() {
 			pod := test.Pod()
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, pod)
 
@@ -4057,7 +4057,7 @@ var _ = Describe("Consolidation", func() {
 				},
 			)
 		})
-		It("should not delete node if pods schedule with a blocking PDB during the TTL wait", func() {
+		It("should not delete node if pods schedule with a blocking PDB during the TTL wait", Label("P3.8"), func() {
 			pods := test.Pods(2, test.PodOptions{})
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaims[0], nodes[0], nodeClaims[1], nodes[1], pods[0], pods[1])
 
@@ -4146,7 +4146,7 @@ var _ = Describe("Consolidation", func() {
 				spotNodeClaims[i].StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
 			}
 		})
-		DescribeTable("can merge 3 nodes into 1", func(spotToSpot bool) {
+		DescribeTable("can merge 3 nodes into 1", Label("P4.7"), func(spotToSpot bool) {
 			// Single-node consolidation's delete of one of these nodes scores higher than the merge, and the plan is now
 			// ranked by score across methods, so the spec runs multi-node consolidation alone to test the merge.
 			disruptionController = newController(env.Client, prov, queue, false, plannerMethod[*disruption.MultiNodeConsolidation]())
@@ -4355,7 +4355,7 @@ var _ = Describe("Consolidation", func() {
 			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(1))
 			ExpectNotFound(ctx, env.Client, nodeClaims[0], nodes[0], nodeClaims[1], nodes[1], nodeClaims[2], nodes[2])
 		})
-		DescribeTable("won't merge 2 nodes into 1 of the same type",
+		DescribeTable("won't merge 2 nodes into 1 of the same type", Label("P4.7"),
 			func(spotToSpot bool) {
 				leastExpInstance := lo.Ternary(spotToSpot, leastExpensiveInstance, leastExpensiveSpotInstance)
 				leastExpOffering := lo.Ternary(spotToSpot, leastExpensiveOffering, leastExpensiveSpotOffering)
@@ -4706,7 +4706,7 @@ var _ = Describe("Consolidation", func() {
 			Entry("generating one after the other, only the multi-nodeclaim move runs", true),
 			Entry("generating at once, only the multi-nodeclaim move runs", false),
 		)
-		It("returns the largest move found when the generation budget stops the search", func() {
+		It("returns the largest move found when the generation budget stops the search", Label("P4.7"), func() {
 			// Without a budget the search merges all 3 nodes (previous spec). The budget allows one step of the binary
 			// search (the deadline, the check before the method and one check per step, one second each): the first
 			// 2 nodes consolidate, and the budget stops the search before it tries all 3.

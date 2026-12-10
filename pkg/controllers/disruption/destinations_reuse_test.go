@@ -154,7 +154,7 @@ var _ = Describe("Destinations before each step", func() {
 		}
 		expectCounter("check-runs/destinations", 31)
 	})
-	It("runs the simulation again when the destination's taints change", func() {
+	It("runs the simulation again when the destination's taints change", Label("P3.10"), func() {
 		dest = ExpectExists(ctx, env.Client, dest)
 		dest.Spec.Taints = append(dest.Spec.Taints, corev1.Taint{Key: "example.com/dedicated", Value: "x", Effect: corev1.TaintEffectNoSchedule})
 		ExpectApplied(ctx, env.Client, dest)
@@ -239,7 +239,7 @@ var _ = Describe("Checks against changes to the move's nodes", func() {
 		expectCounter("check-runs/sources", 2)
 		expectCounter("check-runs/balanced", 2)
 	})
-	It("scores the move with current prices: a source that became nearly free fails the balanced check", func() {
+	It("scores the move with current prices: a source that became nearly free fails the balanced check", Label("P4.10"), func() {
 		setup(v1.ConsolidationPolicyBalanced, test.PodOptions{})
 		// The move as the controller builds it, whose NodePool totals come from the cluster's cost tracking.
 		single := plannerMethod[*disruption.SingleNodeConsolidation]()

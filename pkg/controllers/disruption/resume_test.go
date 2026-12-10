@@ -33,7 +33,7 @@ import (
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
 
-var _ = Describe("A drain interrupted by a restart", func() {
+var _ = Describe("A drain interrupted by a restart", Label("P5.18"), func() {
 	var nc *v1.NodeClaim
 	var node *corev1.Node
 	var pod *corev1.Pod
@@ -69,7 +69,7 @@ var _ = Describe("A drain interrupted by a restart", func() {
 			ExpectFinalizersRemoved(ctx, env.Client, n)
 		}
 	})
-	It("resumes the drain while the node is still closed, and removes the node once it is empty", func() {
+	It("resumes the drain while the node is still closed, and removes the node once it is empty", Label("P5.11"), func() {
 		ExpectSingletonReconciled(ctx, disruptionController)
 		m := queue.MoveFor(nc.Status.ProviderID)
 		Expect(m).ToNot(BeNil())
@@ -92,7 +92,7 @@ var _ = Describe("A drain interrupted by a restart", func() {
 			Expect(ExpectExists(ctx, env.Client, p).DeletionTimestamp.IsZero()).To(BeTrue())
 		}
 	})
-	It("reopens the node and clears the drain's record when its taint is gone", func() {
+	It("reopens the node and clears the drain's record when its taint is gone", Label("P5.11"), func() {
 		node = ExpectExists(ctx, env.Client, node)
 		node.Spec.Taints = lo.Reject(node.Spec.Taints, func(t corev1.Taint, _ int) bool { return t.MatchTaint(&v1.DisruptedNoScheduleTaint) })
 		// So that the pass doesn't plan the drifted node again at once.

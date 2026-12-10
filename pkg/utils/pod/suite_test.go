@@ -70,7 +70,7 @@ var _ = Describe("IsDoNotDisruptActive", func() {
 		Expect(pod.IsDoNotDisruptActive(p, fakeClock, nil)).To(BeTrue())
 	})
 
-	It("should return false and emit event for invalid duration format", func() {
+	It("should return false and emit event for invalid duration format", Label("P2.13"), func() {
 		p := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:        "test-pod",
@@ -219,7 +219,7 @@ var _ = Describe("IsDisruptable", func() {
 		Expect(recorder.DetectedEvent("Invalid karpenter.sh/do-not-disrupt annotation")).To(BeFalse())
 	})
 
-	It("should not be disruptable for active pod with non-expired duration", func() {
+	It("should not be disruptable for active pod with non-expired duration", Label("P2.13"), func() {
 		p := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Annotations: map[string]string{v1.DoNotDisruptAnnotationKey: "15m"},

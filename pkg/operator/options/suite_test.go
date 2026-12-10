@@ -100,7 +100,7 @@ var _ = Describe("Options", func() {
 	})
 
 	Context("Parse", func() {
-		It("should use the correct default values", func() {
+		It("should use the correct default values", Label("P0.29", "P0.30", "P0.31"), func() {
 			err := opts.Parse(fs)
 			Expect(err).To(BeNil())
 			expectOptionsMatch(opts, test.Options(test.OptionsFields{
@@ -137,7 +137,7 @@ var _ = Describe("Options", func() {
 			}))
 		})
 
-		It("shouldn't overwrite CLI flags with environment variables", func() {
+		It("shouldn't overwrite CLI flags with environment variables", Label("P0.27"), func() {
 			os.Setenv("LOG_OUTPUT_PATHS", "stdout")
 			os.Setenv("LOG_ERROR_OUTPUT_PATHS", "stderr")
 			err := opts.Parse(
@@ -209,7 +209,7 @@ var _ = Describe("Options", func() {
 			}))
 		})
 
-		It("should use environment variables when CLI flags aren't set", func() {
+		It("should use environment variables when CLI flags aren't set", Label("P0.31"), func() {
 			os.Setenv("KARPENTER_SERVICE", "env")
 			os.Setenv("METRICS_PORT", "0")
 			os.Setenv("HEALTH_PROBE_PORT", "0")
@@ -385,7 +385,7 @@ var _ = Describe("Options", func() {
 		Entry("implicit false", "", false),
 	)
 
-	Context("LegacyNodeRepair", func() {
+	Context("LegacyNodeRepair", Label("P0.2", "P0.28"), func() {
 		It("should default to false", func() {
 			Expect(opts.Parse(fs)).To(Succeed())
 			Expect(opts.LegacyNodeRepair).To(BeFalse())
@@ -433,7 +433,7 @@ var _ = Describe("Options", func() {
 
 })
 
-var _ = Describe("SchedulerConfiguration", func() {
+var _ = Describe("SchedulerConfiguration", Label("P0.31"), func() {
 	Context("ParseSchedulerConfiguration", func() {
 		It("should return a nil configuration for an empty value", func() {
 			cfg, err := options.ParseSchedulerConfiguration("")

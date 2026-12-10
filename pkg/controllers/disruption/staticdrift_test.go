@@ -139,7 +139,7 @@ var _ = Describe("StaticDrift", func() {
 			Expect(moves).To(HaveLen(2))
 			return moves
 		}
-		It("stops a move whose NodePool started scaling down since it was generated", func() {
+		It("stops a move whose NodePool started scaling down since it was generated", Label("P2.27"), func() {
 			moves := generate()
 			nodePool.Spec.Replicas = new(int64(1))
 			ExpectApplied(ctx, env.Client, nodePool)
@@ -449,7 +449,7 @@ var _ = Describe("StaticDrift", func() {
 		var nodeClaims []*v1.NodeClaim
 		var nodes []*corev1.Node
 
-		It("should not drift nodes when we cannot acquire limits", func() {
+		It("should not drift nodes when we cannot acquire limits", Label("P3.6"), func() {
 			nodePool.Spec.Replicas = new(int64(5))
 			nodePool.Spec.Limits = v1.Limits{
 				resources.Node: resource.MustParse(strconv.Itoa(5)),
@@ -489,7 +489,7 @@ var _ = Describe("StaticDrift", func() {
 			// The budget-allowed candidate is reported Blocked rather than silently skipped
 			Expect(recorder.Calls(events.DisruptionBlocked)).To(BeNumerically(">", 0))
 		})
-		It("should drift nodes when we can acquire limits", func() {
+		It("should drift nodes when we can acquire limits", Label("P2.6"), func() {
 			nodePool.Spec.Replicas = new(int64(5))
 			nodePool.Spec.Limits = v1.Limits{
 				resources.Node: resource.MustParse(strconv.Itoa(5)),
@@ -665,7 +665,7 @@ var _ = Describe("StaticDrift", func() {
 				})
 			}
 		})
-		It("should wait until nodes are deprovisioned when we are overscaled", func() {
+		It("should wait until nodes are deprovisioned when we are overscaled", Label("P2.27"), func() {
 			nodePool.Spec.Replicas = new(int64(1)) // Target 1, but have 2
 			numNodes = 2
 			nodeClaims, nodes = test.NodeClaimsAndNodes(numNodes, v1.NodeClaim{
@@ -965,7 +965,7 @@ var _ = Describe("StaticDrift", func() {
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(5))
 		})
-		It("should ignore nodes without the drifted status condition", func() {
+		It("should ignore nodes without the drifted status condition", Label("P2.6"), func() {
 			_ = nodeClaim.StatusConditions().Clear(v1.ConditionTypeDrifted)
 			nodePool.Spec.Replicas = new(int64(1))
 			ExpectApplied(ctx, env.Client, nodeClaim, node, nodePool)
@@ -981,7 +981,7 @@ var _ = Describe("StaticDrift", func() {
 			cmds := queue.GetMoves()
 			Expect(cmds).To(HaveLen(0))
 		})
-		It("should ignore nodes with the drifted status condition set to false", func() {
+		It("should ignore nodes with the drifted status condition set to false", Label("P2.6"), func() {
 			nodePool.Spec.Replicas = new(int64(1))
 			nodeClaim.StatusConditions().SetFalse(v1.ConditionTypeDrifted, "NotDrifted", "NotDrifted")
 			ExpectApplied(ctx, env.Client, nodeClaim, node, nodePool)

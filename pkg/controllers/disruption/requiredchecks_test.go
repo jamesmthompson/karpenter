@@ -132,12 +132,12 @@ var _ = Describe("The checks a move's actions require", func() {
 		// It deletes without a replacement, so it drains its source itself: the empty check replaces the pods check.
 		Expect(names(m)).To(Equal([]string{disruption.CheckSources, disruption.CheckBudget, disruption.CheckEmpty, disruption.CheckDestinations, disruption.CheckBalanced}))
 	})
-	It("can't be declared again, or left out, by the method", func() {
+	It("can't be declared again, or left out, by the method", Label("P3.18"), func() {
 		Expect(func() {
 			checks.NewMove(drift, drift.ShouldDisrupt, []disruption.Check{checks.Budget()}, []*disruption.Candidate{candidate()}, nil, pscheduling.Results{}, "")
 		}).To(Panic())
 	})
-	It("keep the executor from running a move that lacks one", func() {
+	It("keep the executor from running a move that lacks one", Label("P3.18"), func() {
 		bindPodTo(node, nil)
 		m := disruption.NewHandBuiltMove(drift, []disruption.Check{checks.Sources(drift.ShouldDisrupt), checks.Budget()}, []*disruption.Candidate{candidate()}, nil, pscheduling.Results{})
 		Expect(disruption.MissingChecks(m)).To(ConsistOf(disruption.CheckDestinations, disruption.CheckEmpty))

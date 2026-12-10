@@ -65,7 +65,7 @@ var _ = Describe("Budget counts", func() {
 		update()
 	})
 
-	It("counts an initialized node, and follows marks for deletion and readiness", func() {
+	It("counts an initialized node, and follows marks for deletion and readiness", Label("P3.23"), func() {
 		expectCount(nodePool.Name, state.BudgetCount{Nodes: 1})
 
 		cluster.MarkForDeletion(node.Spec.ProviderID)
@@ -112,7 +112,7 @@ var _ = Describe("Budget counts", func() {
 	})
 	// Each change below updates only one of the two objects, and reconciles only its controller, so a change path that
 	// recounted the wrong node would not be hidden by the other object's reconcile.
-	It("matches a recount after changes to only the Node or only the NodeClaim", func() {
+	It("matches a recount after changes to only the Node or only the NodeClaim", Label("P3.25"), func() {
 		reconcileNode := func() {
 			GinkgoHelper()
 			ExpectApplied(ctx, env.Client, node)
@@ -202,7 +202,7 @@ var _ = Describe("Budget counts", func() {
 	// The budget check reads the kept counts (Reader.Budgets) instead of recounting the NodePool's nodes, which costs
 	// too much at 5,000 nodes. The counts are right only if every change to cluster state recounts the nodes it touched;
 	// this spec makes each kind of change in turn and compares the kept counts with a recount after each one.
-	It("matches a recount after every kind of cluster state change", func() {
+	It("matches a recount after every kind of cluster state change", Label("P3.23"), func() {
 		pod := test.Pod(test.PodOptions{ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}}})
 		inflight := test.NodeClaim(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: nodePool.Name}},

@@ -485,7 +485,7 @@ var _ = Describe("Dynamic Resource Allocation", func() {
 	})
 
 	Context("Enablement gating (N)", func() {
-		It("should reject DRA pods with a DRAError when IgnoreDRARequests is enabled (N1)", func() {
+		It("should reject DRA pods with a DRAError when IgnoreDRARequests is enabled (N1)", Label("P1.8"), func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{IgnoreDRARequests: new(true)}))
 			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{gpuInstanceType("gpu-it", 1)}
 			ExpectApplied(ctx, env.Client, nodePool, test.DeviceClassWithSelector("gpu", gpuDriver))

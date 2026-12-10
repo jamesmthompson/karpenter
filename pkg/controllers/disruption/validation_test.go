@@ -179,7 +179,7 @@ func nominated(nodes []*corev1.Node, nodeClaims []*v1.NodeClaim) {
 }
 
 var _ = Describe("Priority between methods", func() {
-	It("ranks the same plan whatever the order of NewMethods: drift beats emptiness on a drifted empty node", func() {
+	It("ranks the same plan whatever the order of NewMethods: drift beats emptiness on a drifted empty node", Label("P4.1"), func() {
 		it := fake.InstanceTypesAssorted()[0]
 		nodePool := test.NodePool(v1.NodePool{Spec: v1.NodePoolSpec{Disruption: v1.Disruption{
 			ConsolidationPolicy: v1.ConsolidationPolicyWhenEmptyOrUnderutilized,

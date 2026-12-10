@@ -124,7 +124,7 @@ var _ = Describe("Churn", func() {
 		ExpectApplied(ctx, env.Client, podP)
 	})
 
-	It("launches N for P at once, and consolidation leaves N alone while it is in flight", func() {
+	It("launches N for P at once, and consolidation leaves N alone while it is in flight", Label("P1.6", "P6.2"), func() {
 		// Provisioning first: the batch's provisioning move launches N for P, exactly as today.
 		planProvisioning()
 		Expect(queue.GetMoves()).To(BeEmpty())
@@ -175,7 +175,7 @@ var _ = Describe("Missed plans", func() {
 		ExpectApplied(ctx, env.Client, podP)
 	})
 
-	It("binds P to E, as today", func() {
+	It("binds P to E, as today", Label("P1.14"), func() {
 		// Provisioning acts first, so P is nominated to E, and E is no longer a candidate for any move. Once P binds,
 		// single-node consolidation may replace E with a small node and evict P, as today.
 		planProvisioning()
@@ -297,13 +297,13 @@ var _ = Describe("Invalidation", func() {
 		expectDeleteOfNode1(cmds)
 		Expect(rejections).To(BeEmpty())
 	})
-	It("stops the delete when a pod that doesn't fit on the destination binds to the source during the wait", func() {
+	It("stops the delete when a pod that doesn't fit on the destination binds to the source during the wait", Label("P3.10"), func() {
 		cmds, rejections := run(func() { bindLate("33") })
 		Expect(cmds).To(BeEmpty())
 		Expect(rejections).To(ContainElement(disruption.CheckDestinations))
 		Expect(ExpectStateNodeExists(cluster, nodes[1]).Taints()).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
 	})
-	It("stops the delete when the budget drops to zero during the wait", func() {
+	It("stops the delete when the budget drops to zero during the wait", Label("P3.1"), func() {
 		cmds, rejections := run(func() {
 			mainPool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "0"}}
 			ExpectApplied(ctx, env.Client, mainPool)

@@ -100,7 +100,7 @@ var _ = Describe("Budgets", func() {
 		}
 	})
 
-	Context("GetAllowedDisruptionsByReason", func() {
+	Context("GetAllowedDisruptionsByReason", Label("P3.19"), func() {
 		It("should return 0 for all reasons if a budget is active for all reasons", func() {
 			budgets[5].Schedule = new("* * * * *")
 			budgets[5].Duration = new(metav1.Duration{Duration: lo.Must(time.ParseDuration("1h"))})
@@ -137,7 +137,7 @@ var _ = Describe("Budgets", func() {
 			}
 		})
 
-		It("should return the budget for all disruption reasons when undefined", func() {
+		It("should return the budget for all disruption reasons when undefined", Label("P7.13"), func() {
 			nodePool.Spec.Disruption.Budgets = budgets[:1]
 			Expect(len(nodePool.Spec.Disruption.Budgets)).To(Equal(1))
 			Expect(len(budgets[0].Reasons)).To(Equal(0))
@@ -178,13 +178,13 @@ var _ = Describe("Budgets", func() {
 	})
 
 	Context("AllowedDisruptions", func() {
-		It("should return zero values if a schedule is invalid", func() {
+		It("should return zero values if a schedule is invalid", Label("P3.22", "P7.14"), func() {
 			budgets[0].Schedule = new("@wrongly")
 			val, err := budgets[0].GetAllowedDisruptions(fakeClock, 100)
 			Expect(err).ToNot(Succeed())
 			Expect(val).To(BeNumerically("==", 0))
 		})
-		It("should return zero values if a nodes value is invalid", func() {
+		It("should return zero values if a nodes value is invalid", Label("P3.22"), func() {
 			budgets[0].Nodes = "1000a%"
 			val, err := budgets[0].GetAllowedDisruptions(fakeClock, 100)
 			Expect(err).ToNot(Succeed())
@@ -202,14 +202,14 @@ var _ = Describe("Budgets", func() {
 			Expect(err).To(Succeed())
 			Expect(val).To(BeNumerically("==", 10))
 		})
-		It("should return the string value when a budget is active", func() {
+		It("should return the string value when a budget is active", Label("P3.19"), func() {
 			val, err := budgets[2].GetAllowedDisruptions(fakeClock, 100)
 			Expect(err).To(Succeed())
 			Expect(val).To(BeNumerically("==", 100))
 		})
 	})
 
-	Context("IsActive", func() {
+	Context("IsActive", Label("P3.21"), func() {
 		It("should always consider a schedule and time in UTC", func() {
 			// Set the time to start of June 2000 in a time zone 1 hour ahead of UTC
 			fakeClock = clock.NewFakeClock(time.Date(2000, time.June, 0, 0, 0, 0, 0, time.FixedZone("fake-zone", 3600)))

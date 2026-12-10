@@ -80,7 +80,7 @@ var _ = Describe("NodePool limits at generation", func() {
 		Expect(moves).To(HaveLen(1))
 		Expect(moves[0].Launches()).To(HaveLen(1))
 	})
-	It("proposes no replacement in a NodePool whose usage already exceeds its limits", func() {
+	It("proposes no replacement in a NodePool whose usage already exceeds its limits", Label("P3.7"), func() {
 		nodePool.Spec.Limits = v1.Limits(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")})
 		ExpectApplied(ctx, env.Client, nodePool)
 		Expect(generate()).To(BeEmpty())

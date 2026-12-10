@@ -151,7 +151,7 @@ var _ = Describe("Topology", func() {
 	})
 
 	Context("Zonal", func() {
-		It("should balance pods across zones (match labels)", func() {
+		It("should balance pods across zones (match labels)", Label("P1.22"), func() {
 			topology := []corev1.TopologySpreadConstraint{{
 				TopologyKey:       corev1.LabelTopologyZone,
 				WhenUnsatisfiable: corev1.DoNotSchedule,
@@ -525,7 +525,7 @@ var _ = Describe("Topology", func() {
 			}
 			Expect(nodeNames).To(HaveLen(1))
 		})
-		It("should respect minDomains constraints", func() {
+		It("should respect minDomains constraints", Label("P1.22"), func() {
 			if env.Version.Minor() < 24 {
 				Skip("MinDomains TopologySpreadConstraint is only available starting in K8s >= 1.24.x")
 			}
@@ -2517,7 +2517,7 @@ var _ = Describe("Topology", func() {
 				Expect(n1.Name).ToNot(Equal(n2.Name))
 			}
 		})
-		It("should not violate pod anti-affinity on zone", func() {
+		It("should not violate pod anti-affinity on zone", Label("P1.22"), func() {
 			affLabels := map[string]string{"security": "s2"}
 			zone1Pod := test.UnschedulablePod(test.PodOptions{
 				ObjectMeta: metav1.ObjectMeta{Labels: affLabels},
@@ -3298,7 +3298,7 @@ var _ = Describe("Topology", func() {
 			}
 			Expect(scheduled).To(Equal(1))
 		})
-		It("should relax a synthesized ScheduleAnyway default when it can't be satisfied", func() {
+		It("should relax a synthesized ScheduleAnyway default when it can't be satisfied", Label("P1.23"), func() {
 			if env.Version.Minor() < 24 {
 				Skip("MinDomains TopologySpreadConstraint is only available starting in K8s >= 1.24.x")
 			}

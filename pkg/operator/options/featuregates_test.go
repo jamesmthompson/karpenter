@@ -41,13 +41,13 @@ var _ = Describe("KarpenterFeatureGates", func() {
 		})
 		Expect(lo.Map(options.KarpenterFeatureGates, func(g options.FeatureGate, _ int) string { return g.Name })).To(ConsistOf(fields))
 	})
-	It("should default every feature gate to its documented default", func() {
+	It("should default every feature gate to its documented default", Label("P0.30"), func() {
 		defaults := reflect.ValueOf(options.DefaultFeatureGates())
 		for _, gate := range options.KarpenterFeatureGates {
 			Expect(defaults.FieldByName(gate.Name).Bool()).To(Equal(gate.Default), gate.Name)
 		}
 	})
-	It("should parse every feature gate by its documented name", func() {
+	It("should parse every feature gate by its documented name", Label("P0.2"), func() {
 		for _, gate := range options.KarpenterFeatureGates {
 			gates, err := options.ParseFeatureGates(gate.Name + "=" + lo.Ternary(gate.Default, "false", "true"))
 			Expect(err).ToNot(HaveOccurred())
