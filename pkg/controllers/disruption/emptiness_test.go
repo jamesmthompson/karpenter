@@ -33,6 +33,8 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/termination"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
@@ -82,6 +84,88 @@ var _ = Describe("Emptiness", func() {
 		nodeClaim2.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
 		disruption.EligibleNodes.Reset()
 	})
+	Context("Checks before each step", func() {
+		It("runs the sources check in full before each step: the move's own taint keeps it a candidate, a pod binding doesn't", func() {
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+			reader := disruptionController.Executor().Reader()
+			p, err := planner.NewPass(reader, recorder, planner.NewMemory()).Generate(ctx, disruption.NewEmptiness(cluster), nil)
+			Expect(err).ToNot(HaveOccurred())
+			moves := p.Moves()
+			Expect(moves).To(HaveLen(1))
+			sources, ok := lo.Find(moves[0].Checks(), func(c planner.Check) bool { return c.Name == planner.CheckSources })
+			Expect(ok).To(BeTrue())
+			resetCounters()
+			Expect(sources.Run(ctx, reader, moves[0])).To(Succeed())
+
+			// The move's own step 1: the disruption taint. The node is still a candidate of the move's class.
+			node = ExpectExists(ctx, env.Client, node)
+			node.Spec.Taints = append(node.Spec.Taints, v1.DisruptedNoScheduleTaint)
+			ExpectApplied(ctx, env.Client, node)
+			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
+			Expect(sources.Run(ctx, reader, moves[0])).To(Succeed())
+
+			// A pod binds: the node is no longer empty.
+			pod := test.Pod()
+			ExpectApplied(ctx, env.Client, pod)
+			ExpectManualBinding(ctx, env.Client, pod, node)
+			ExpectPodsStateUpdated(pod)
+			Expect(planner.IsFailure(sources.Run(ctx, reader, moves[0]))).To(BeTrue())
+		})
+	})
+	Context("Steps 2 and 3", func() {
+		BeforeEach(func() {
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+			ExpectSingletonReconciled(ctx, disruptionController)
+			Expect(steps().Moves()).To(HaveLen(1))
+			ExpectTaintedNodeCount(ctx, env.Client, 1)
+		})
+		It("waits MinDrainTime after closing the node, then deletes it once it is empty", Label("P5.4", "P5.14", "P6.6"), func() {
+			// A finalizer keeps the deleted NodeClaim readable, as the termination finalizer does.
+			stored := ExpectExists(ctx, env.Client, nodeClaim)
+			stored.Finalizers = append(stored.Finalizers, "test/keep")
+			ExpectApplied(ctx, env.Client, stored)
+			DeferCleanup(func() { ExpectFinalizersRemoved(ctx, env.Client, stored) })
+			ExpectStepReconciled(nodeClaim)
+			Expect(ExpectExists(ctx, env.Client, nodeClaim).DeletionTimestamp.IsZero()).To(BeTrue())
+			env.Clock.Step(termination.MinDrainTime)
+			ExpectStepReconciled(nodeClaim)
+			Expect(steps().Moves()).To(BeEmpty())
+			stored = ExpectExists(ctx, env.Client, nodeClaim)
+			Expect(stored.DeletionTimestamp.IsZero()).To(BeFalse())
+			// The queue records that the node is drained, so the termination controller doesn't wait MinDrainTime again.
+			Expect(stored.StatusConditions().IsTrue(v1.ConditionTypeDrained)).To(BeTrue())
+		})
+		It("reopens the node when a pod bound to it after it was closed and before it was empty", Label("P3.15"), func() {
+			// kube-scheduler bound the pod before it saw the taint.
+			pod := test.Pod()
+			ExpectApplied(ctx, env.Client, pod)
+			ExpectManualBinding(ctx, env.Client, pod, node)
+			ExpectPodsStateUpdated(pod)
+			env.Clock.Step(termination.MinDrainTime)
+			ExpectStepReconciled(nodeClaim)
+
+			Expect(steps().Moves()).To(BeEmpty())
+			stored := ExpectExists(ctx, env.Client, nodeClaim)
+			Expect(stored.DeletionTimestamp.IsZero()).To(BeTrue())
+			Expect(stored.StatusConditions().Get(v1.ConditionTypeDisruptionReason)).To(BeNil())
+			ExpectTaintedNodeCount(ctx, env.Client, 0)
+			Expect(cluster.Node(nodeClaim.Status.ProviderID).MarkedForDeletion()).To(BeFalse())
+			// The move evicts nothing, so the pod stays where it bound.
+			Expect(ExpectExists(ctx, env.Client, pod).Spec.NodeName).To(Equal(node.Name))
+			Expect(evictionQueue.Has(pod)).To(BeFalse())
+		})
+		It("leaves a node that another controller deleted to that controller", Label("P2.32", "P5.8"), func() {
+			ExpectApplied(ctx, env.Client, test.Pod()) // unrelated
+			Expect(env.Client.Delete(ctx, ExpectExists(ctx, env.Client, nodeClaim))).To(Succeed())
+			env.Clock.Step(termination.MinDrainTime)
+			ExpectStepReconciled(nodeClaim)
+			Expect(steps().Moves()).To(BeEmpty())
+			// The taint stays: the node is still being deleted.
+			ExpectTaintedNodeCount(ctx, env.Client, 1)
+		})
+	})
 	Context("Metrics", func() {
 		It("should correctly report eligible nodes", func() {
 			pod := test.Pod()
@@ -96,7 +180,10 @@ var _ = Describe("Emptiness", func() {
 				metrics.ReasonLabel: "empty",
 			})
 
+			// Emptiness skips while the cluster is unchanged since it found nothing: cluster state learns of the
+			// deletion, as the pod informer tells it.
 			ExpectDeleted(ctx, env.Client, pod)
+			ExpectPodsStateUpdated(pod)
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 			ExpectSingletonReconciled(ctx, disruptionController)
 
@@ -144,9 +231,8 @@ var _ = Describe("Emptiness", func() {
 			Expect(metric.GetGauge().GetValue()).To(BeNumerically("==", 10))
 
 			// Execute command, thus deleting 10 nodes
-			cmds := queue.GetCommands()
-			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			// Emptiness makes one move per empty node.
+			expectEachMoveReconciled(10)
 
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(0))
 		})
@@ -186,12 +272,12 @@ var _ = Describe("Emptiness", func() {
 			Expect(metric.GetGauge().GetValue()).To(BeNumerically("==", 0))
 
 			// There should be no commands in the queue
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(0))
 
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(numNodes))
 		})
-		It("should only allow 3 empty nodes to be disrupted", func() {
+		It("should only allow 3 empty nodes to be disrupted", Label("P4.5"), func() {
 			nodeClaims, nodes = test.NodeClaimsAndNodes(numNodes, v1.NodeClaim{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{
@@ -227,9 +313,8 @@ var _ = Describe("Emptiness", func() {
 			Expect(metric.GetGauge().GetValue()).To(BeNumerically("==", 3))
 
 			// Execute command, thus deleting 3 nodes
-			cmds := queue.GetCommands()
-			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			// Emptiness makes one move per empty node.
+			expectEachMoveReconciled(3)
 
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(7))
 		})
@@ -293,9 +378,8 @@ var _ = Describe("Emptiness", func() {
 			}
 
 			// Execute the command in the queue, only deleting 20 nodes
-			cmds := queue.GetCommands()
-			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			// Emptiness makes one move per empty node.
+			expectEachMoveReconciled(20)
 
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(10))
 		})
@@ -358,21 +442,20 @@ var _ = Describe("Emptiness", func() {
 			}
 
 			// Execute the command in the queue, deleting all nodes
-			cmds := queue.GetCommands()
-			Expect(cmds).To(HaveLen(1))
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			// Emptiness makes one move per empty node.
+			expectEachMoveReconciled(30)
 
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(0))
 		})
 	})
 	Context("Emptiness", func() {
-		It("can delete empty nodes", func() {
+		It("can delete empty nodes", Label("P6.6"), func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
 
 			// inform cluster state about nodes and nodeclaims
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 			ExpectSingletonReconciled(ctx, disruptionController)
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+			ExpectStepsReconciled(nodeClaim)
 
 			// Cascade any deletion of the nodeClaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
@@ -381,26 +464,6 @@ var _ = Describe("Emptiness", func() {
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(0))
 			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(0))
 			ExpectNotFound(ctx, env.Client, nodeClaim, node)
-		})
-		It("can delete empty and drifted nodes", func() {
-			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
-			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
-
-			// inform cluster state about nodes and nodeclaims
-			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
-			ExpectSingletonReconciled(ctx, disruptionController)
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
-
-			// The node is both empty and drifted. Drift runs before Emptiness in
-			// the method list, so it claims the node. Verify deletion succeeds and
-			// the metric reflects "drifted" as the reason.
-			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
-			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(0))
-			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(0))
-			ExpectNotFound(ctx, env.Client, nodeClaim, node)
-			ExpectMetricGaugeValue(disruption.EligibleNodes, 1, map[string]string{
-				metrics.ReasonLabel: "drifted",
-			})
 		})
 		It("should ignore nodes without the consolidatable status condition", func() {
 			_ = nodeClaim.StatusConditions().Clear(v1.ConditionTypeConsolidatable)
@@ -416,7 +479,7 @@ var _ = Describe("Emptiness", func() {
 			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(1))
 			ExpectExists(ctx, env.Client, nodeClaim)
 		})
-		It("should ignore nodes with the karpenter.sh/do-not-disrupt annotation", func() {
+		It("should ignore nodes with the karpenter.sh/do-not-disrupt annotation", Label("P2.12"), func() {
 			node.Annotations = lo.Assign(node.Annotations, map[string]string{v1.DoNotDisruptAnnotationKey: "true"})
 			ExpectApplied(ctx, env.Client, nodeClaim, node, nodePool)
 
@@ -437,7 +500,7 @@ var _ = Describe("Emptiness", func() {
 			// inform cluster state about nodes and nodeclaims
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 			ExpectSingletonReconciled(ctx, disruptionController)
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+			ExpectStepsReconciled(nodeClaim)
 
 			// Cascade any deletion of the nodeClaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
@@ -472,7 +535,7 @@ var _ = Describe("Emptiness", func() {
 
 				ExpectSingletonReconciled(ctx, disruptionController)
 
-				Expect(queue.GetCommands()).To(BeEmpty())
+				Expect(steps().Moves()).To(BeEmpty())
 				Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
 				ExpectExists(ctx, env.Client, nodeClaim)
 			},
@@ -500,9 +563,8 @@ var _ = Describe("Emptiness", func() {
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node, node2}, []*v1.NodeClaim{nodeClaim, nodeClaim2})
 		ExpectSingletonReconciled(ctx, disruptionController)
 
-		cmds := queue.GetCommands()
-		Expect(cmds).To(HaveLen(1))
-		ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+		// Emptiness makes one move per empty node.
+		expectEachMoveReconciled(2)
 
 		// Cascade any deletion of the nodeclaim to the node
 		ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim, nodeClaim2)
@@ -571,7 +633,7 @@ var _ = Describe("Emptiness", func() {
 		Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(1))
 		ExpectExists(ctx, env.Client, nodeClaim)
 	})
-	It("will consider a node with a DaemonSet pod as empty", func() {
+	It("will consider a node with a DaemonSet pod as empty", Label("P3.14"), func() {
 		// assign the nodeclaims to the least expensive offering so we don't get a replacement
 		nodeClaim.Labels = lo.Assign(nodeClaim.Labels, map[string]string{
 			corev1.LabelInstanceTypeStable: leastExpensiveInstance.Name,
@@ -610,7 +672,7 @@ var _ = Describe("Emptiness", func() {
 		// inform cluster state about nodes and nodeclaims
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 		ExpectSingletonReconciled(ctx, disruptionController)
-		ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+		ExpectStepsReconciled(nodeClaim)
 
 		// Cascade any deletion of the nodeclaim to the node
 		ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
@@ -620,7 +682,7 @@ var _ = Describe("Emptiness", func() {
 		Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(0))
 		ExpectNotFound(ctx, env.Client, nodeClaim, node)
 	})
-	It("will consider a node with terminating Deployment pods as empty", func() {
+	It("will consider a node with terminating Deployment pods as empty", Label("P2.22", "P3.14"), func() {
 		// assign the nodeclaims to the least expensive offering so we don't get a replacement
 		nodeClaim.Labels = lo.Assign(nodeClaim.Labels, map[string]string{
 			corev1.LabelInstanceTypeStable: leastExpensiveInstance.Name,
@@ -668,7 +730,14 @@ var _ = Describe("Emptiness", func() {
 		// inform cluster state about nodes and nodeclaims
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 		ExpectSingletonReconciled(ctx, disruptionController)
-		ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+		// The move evicts nothing, so it waits for the terminating pods to leave before it deletes the node: the drain
+		// would wait for them too.
+		env.Clock.Step(termination.MinDrainTime)
+		ExpectStepReconciled(nodeClaim)
+		ExpectStepReconciled(nodeClaim)
+		Expect(ExpectExists(ctx, env.Client, nodeClaim).DeletionTimestamp.IsZero()).To(BeTrue())
+		ExpectDeleted(ctx, env.Client, lo.Map(pods, func(p *corev1.Pod, _ int) client.Object { return p })...)
+		ExpectStepsReconciled(nodeClaim)
 
 		// Cascade any deletion of the nodeclaim to the node
 		ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
@@ -722,7 +791,7 @@ var _ = Describe("Emptiness", func() {
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 
 		ExpectSingletonReconciled(ctx, disruptionController)
-		cmds := queue.GetCommands()
+		cmds := steps().Moves()
 		Expect(cmds).To(HaveLen(0))
 
 		// Cascade any deletion of the nodeclaim to the node
@@ -734,8 +803,8 @@ var _ = Describe("Emptiness", func() {
 		ExpectExists(ctx, env.Client, nodeClaim)
 		ExpectExists(ctx, env.Client, node)
 	})
-	It("should wait for the node TTL for empty nodes before consolidating", func() {
-		disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost, disruption.WithMethods(NewMethodsWithRealValidator()...))
+	It("should wait for the node TTL for empty nodes before consolidating", Label("P2.22", "P5.1"), func() {
+		disruptionController = newRealController()
 		ExpectApplied(ctx, env.Client, nodeClaims[0], nodes[0], nodePool)
 
 		// inform cluster state about nodes and nodeclaims
@@ -761,7 +830,7 @@ var _ = Describe("Emptiness", func() {
 			},
 		)
 		// Process the item so that the nodes can be deleted
-		ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+		ExpectStepsReconciled(nodeClaim)
 
 		// Cascade any deletion of the nodeclaim to the node
 		ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaims[0])
@@ -772,7 +841,7 @@ var _ = Describe("Emptiness", func() {
 		ExpectNotFound(ctx, env.Client, nodeClaims[0], nodes[0])
 	})
 	Context("Static NodePool", func() {
-		It("should not consolidate static NodePool nodes", func() {
+		It("should not consolidate static NodePool nodes", Label("P2.22"), func() {
 			staticNp := test.StaticNodePool(v1.NodePool{
 				Spec: v1.NodePoolSpec{
 					Replicas:   new(int64(2)), // Static nodepool with 2 desired replica
@@ -799,7 +868,7 @@ var _ = Describe("Emptiness", func() {
 				nc.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
 			}
 			c := disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
-			emptyConsolidation := disruption.NewEmptiness(c)
+			emptiness := disruption.NewEmptiness(cluster)
 			singleNodeConsolidation := disruption.NewSingleNodeConsolidation(c)
 			multiNodeConsolidation := disruption.NewMultiNodeConsolidation(c)
 
@@ -808,11 +877,11 @@ var _ = Describe("Emptiness", func() {
 			// inform cluster state about nodes and nodeClaims
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{nodes[0], nodes[1]}, []*v1.NodeClaim{nodeClaims[0], nodeClaims[1]})
 
-			candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, emptyConsolidation.ShouldDisrupt, emptyConsolidation.Class(), queue)
+			graceful, err := disruptionController.Executor().Reader().Candidates(ctx, planner.Graceful)
 			Expect(err).To(Succeed())
-			Expect(candidates).To(HaveLen(0))
+			Expect(lo.Filter(graceful, func(c *planner.Candidate, _ int) bool { ok, _ := emptiness.ShouldDisrupt(ctx, c); return ok })).To(BeEmpty())
 
-			candidates, err = disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, singleNodeConsolidation.ShouldDisrupt, singleNodeConsolidation.Class(), queue)
+			candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, singleNodeConsolidation.ShouldDisrupt, singleNodeConsolidation.Class(), queue)
 			Expect(err).To(Succeed())
 			Expect(candidates).To(HaveLen(0))
 
@@ -855,7 +924,7 @@ var _ = Describe("Emptiness", func() {
 			cluster.UpdateBufferPodCounts(map[string]int{})
 
 			ExpectSingletonReconciled(ctx, disruptionController)
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+			ExpectStepsReconciled(nodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 
 			// Node should now be deleted
@@ -873,7 +942,7 @@ var _ = Describe("Emptiness", func() {
 			})
 
 			ExpectSingletonReconciled(ctx, disruptionController)
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim2)
+			ExpectStepsReconciled(nodeClaim2)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim2)
 
 			// node2 should be deleted (no buffer), node1 should remain
@@ -882,7 +951,7 @@ var _ = Describe("Emptiness", func() {
 			ExpectNotFound(ctx, env.Client, nodeClaim2)
 		})
 
-		It("should not consider a node with real pods AND buffer pods as empty", func() {
+		It("should not consider a node with real pods AND buffer pods as empty", Label("P2.22"), func() {
 			pod := test.Pod()
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, pod)
 			ExpectManualBinding(ctx, env.Client, pod, node)
@@ -928,7 +997,7 @@ var _ = Describe("Emptiness", func() {
 			})
 
 			ExpectSingletonReconciled(ctx, disruptionController)
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+			ExpectStepsReconciled(nodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 
 			// Node should be deleted — zero buffer pods means it's empty

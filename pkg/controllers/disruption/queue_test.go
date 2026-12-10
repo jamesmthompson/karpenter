@@ -492,8 +492,9 @@ var _ = Describe("Queue", func() {
 			driftMethod := func() disruption.Method {
 				return disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff)
 			}
-			emptinessMethod := func() disruption.Method {
-				return disruption.NewEmptiness(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
+			// Emptiness runs on the planner; single-node consolidation is a consolidation method still on this queue.
+			consolidationMethod := func() disruption.Method {
+				return disruption.NewSingleNodeConsolidation(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
 			}
 			withReplacement := func(nodePool *v1.NodePool) []*disruption.Replacement {
 				nct := scheduling.NewNodeClaimTemplate(nodePool)
@@ -574,7 +575,7 @@ var _ = Describe("Queue", func() {
 				Entry("resets back-off when a drift replacement succeeds",
 					driftMethod, withReplacement, true, completeViaSuccess, false),
 				Entry("leaves back-off untouched for a successful non-drift (consolidation) command",
-					emptinessMethod, nil, true, completeViaSuccess, true),
+					consolidationMethod, nil, true, completeViaSuccess, true),
 			)
 			It("does not back off the NodePool when NodePoolDriftBackoff is disabled", func() {
 				ExpectApplied(ctx, env.Client, nodeClaim1, node1, nodePool)

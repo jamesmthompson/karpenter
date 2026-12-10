@@ -109,3 +109,18 @@ func resumedFacts(reason v1.DisruptionReason) Facts {
 	}
 	return Facts{Reason: reason, Class: class, Priority: lo.Ternary(class == Graceful, PriorityCost, 0)}
 }
+
+// ClearDrainRecords removes the record of a drain, the termination-timestamp annotation and the Drained condition, from
+// nodes that are reopened after a restart: a later deletion of the node would otherwise read a deadline already past.
+func (s *Steps) ClearDrainRecords(ctx context.Context, nodes ...*state.StateNode) error {
+	return clearDrain(ctx, s.KubeClient, s.Clock, lo.Filter(nodes, func(n *state.StateNode, _ int) bool { return drainRecorded(n) })...)
+}
+
+// drainRecorded reports whether a node's NodeClaim, not being deleted, carries a drain's record.
+func drainRecorded(n *state.StateNode) bool {
+	if n.NodeClaim == nil || !n.NodeClaim.DeletionTimestamp.IsZero() {
+		return false
+	}
+	_, annotated := n.NodeClaim.Annotations[v1.NodeClaimTerminationTimestampAnnotationKey]
+	return annotated || lo.ContainsBy(n.NodeClaim.Status.Conditions, func(c status.Condition) bool { return c.Type == v1.ConditionTypeDrained })
+}

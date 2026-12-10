@@ -36,6 +36,7 @@ import (
 
 	"sigs.k8s.io/karpenter/pkg/test/v1alpha1"
 
+	"github.com/awslabs/operatorpkg/option"
 	"github.com/awslabs/operatorpkg/status"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -57,6 +58,9 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/dynamicresources/deviceallocation"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/health"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/termination"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/controllers/state/informer"
@@ -73,6 +77,92 @@ import (
 
 var ctx context.Context
 var env *test.Environment
+
+// evictionQueue is the eviction queue the planner's steps drain sources through.
+var evictionQueue *terminator.Queue
+
+// newController builds the disruption controller as the operator does: the planner pass's moves, which don't wait
+// here, run on an executor the provisioner shares; the methods not yet ported run with the no-op validator.
+func newController(methods ...disruption.Method) *disruption.Controller {
+	if len(methods) == 0 {
+		methods = NewMethodsWithNopValidator()
+	}
+	return disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
+		disruption.WithMethods(methods...), disruption.WithExecutor(newExecutor()), noWait())
+}
+
+// newExecutor installs a planner in the provisioner and returns its executor, which drains through evictionQueue.
+func newExecutor() *planner.Executor {
+	evictionQueue = terminator.NewQueue(env.Clock, env.Client, recorder)
+	return planner.Install(planner.Clients{Cluster: cluster, KubeClient: env.Client, CloudProvider: cloudProvider, ClusterCost: clusterCost,
+		Terminator: terminator.NewTerminator(env.Clock, env.Client, evictionQueue, recorder), Provisioner: prov, Clock: env.Clock}, recorder)
+}
+
+// noWait runs the planner pass's methods with moves that don't wait.
+func noWait() option.Function[disruption.ControllerOptions] {
+	return disruption.WithRounds(disruption.NewRounds(cluster, disruption.WithDelay(0)))
+}
+
+// newRealController is newController with the methods' real validators, and planner moves that wait as the operator's.
+func newRealController() *disruption.Controller {
+	return disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
+		disruption.WithMethods(NewMethodsWithRealValidator()...), disruption.WithExecutor(newExecutor()))
+}
+
+// ExpectPodsStateUpdated tells cluster state about pods, as the operator's pod informer does when a pod changes. The
+// checks see a change only once cluster state records it.
+func ExpectPodsStateUpdated(pods ...*corev1.Pod) {
+	GinkgoHelper()
+	podStateController := informer.NewPodController(env.Client, cluster)
+	for _, p := range pods {
+		ExpectReconcileSucceeded(ctx, podStateController, client.ObjectKeyFromObject(p))
+	}
+}
+
+// moveFor is the planner move in flight that has nodeClaim as a source, or nil.
+func moveFor(nodeClaim *v1.NodeClaim) *planner.Move {
+	m, _ := lo.Find(steps().Moves(), func(m *planner.Move) bool {
+		return lo.SomeBy(m.Sources(), func(c *planner.Candidate) bool { return c.NodeClaim.Name == nodeClaim.Name })
+	})
+	return m
+}
+
+// ExpectStepReconciled reconciles, once, the planner move in flight that has nodeClaim as a source, if there is one.
+func ExpectStepReconciled(nodeClaim *v1.NodeClaim) {
+	GinkgoHelper()
+	if m := moveFor(nodeClaim); m != nil {
+		_, err := steps().Reconcile(ctx, m)
+		Expect(err).ToNot(HaveOccurred())
+	}
+}
+
+// ExpectStepsReconciled carries the planner move in flight that has nodeClaim as a source through steps 2 and 3,
+// stepping the clock past MinDrainTime, until it is done.
+func ExpectStepsReconciled(nodeClaim *v1.NodeClaim) {
+	GinkgoHelper()
+	for range 20 {
+		ExpectStepReconciled(nodeClaim)
+		if moveFor(nodeClaim) == nil {
+			return
+		}
+		env.Clock.Step(termination.MinDrainTime)
+	}
+	Fail(fmt.Sprintf("the move of NodeClaim %s didn't finish", nodeClaim.Name))
+}
+
+// expectEachMoveReconciled expects n planner moves in flight, and carries each through steps 2 and 3.
+func expectEachMoveReconciled(n int) {
+	GinkgoHelper()
+	moves := steps().Moves()
+	Expect(moves).To(HaveLen(n))
+	for _, m := range moves {
+		ExpectStepsReconciled(m.Sources()[0].NodeClaim)
+	}
+}
+
+// steps carries out the planner's moves in flight.
+func steps() *planner.Steps { return disruptionController.Executor().Steps() }
+
 var clusterCost *cost.ClusterCost
 var cluster *state.Cluster
 var disruptionController *disruption.Controller
@@ -159,7 +249,7 @@ var _ = BeforeEach(func() {
 	cluster.Reset()
 	nodePoolBackoff = nodepoolbackoff.NewState(env.Clock)
 	*queue = lo.FromPtr(disruption.NewQueue(env.Client, recorder, cluster, env.Clock, prov, nodePoolBackoff))
-	disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost, disruption.WithMethods(NewMethodsWithNopValidator()...))
+	disruptionController = newController()
 	cluster.MarkUnconsolidated()
 
 	// Reset Feature Flags to test defaults
@@ -505,7 +595,7 @@ var _ = Describe("Simulate Scheduling", func() {
 
 		p := provisioning.NewProvisioner(hangCreateClient, recorder, cloudProvider, cluster, env.Clock, deviceallocation.NewController(hangCreateClient), virtualpods.NewVirtualPodCache(hangCreateClient), store)
 		q := disruption.NewQueue(hangCreateClient, recorder, cluster, env.Clock, p, nodepoolbackoff.NewState(env.Clock))
-		dc := disruption.NewController(ctx, env.Clock, hangCreateClient, p, cloudProvider, recorder, cluster, q, clusterCost)
+		dc := disruption.NewController(ctx, env.Clock, hangCreateClient, p, cloudProvider, recorder, cluster, q, clusterCost, noWait())
 
 		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{
@@ -2240,13 +2330,13 @@ var _ = Describe("Metrics", func() {
 		// inform cluster state about nodes and nodeclaims
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{nodes[0], nodes[1], nodes[2]}, []*v1.NodeClaim{nodeClaims[0], nodeClaims[1], nodeClaims[2]})
 		ExpectSingletonReconciled(ctx, disruptionController)
-		// Empty nodes are handled by the Emptiness method with reason "empty"
-		ExpectMetricCounterValue(disruption.DecisionsPerformedTotal, 1, map[string]string{
+		// Empty nodes are handled by the Emptiness method with reason "empty", one move, so one decision, per node
+		ExpectMetricCounterValue(disruption.DecisionsPerformedTotal, 3, map[string]string{
 			"decision":           "delete",
 			metrics.ReasonLabel:  "empty",
 			"consolidation_type": "empty",
 		})
-		ExpectMetricCounterValue(disruption.NodepoolDecisionsPerformed, 1, map[string]string{
+		ExpectMetricCounterValue(disruption.NodepoolDecisionsPerformed, 3, map[string]string{
 			metrics.NodePoolLabel: nodePool.Name,
 			"decision":            "delete",
 			metrics.ReasonLabel:   "empty",

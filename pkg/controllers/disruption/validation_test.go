@@ -108,72 +108,14 @@ func (n NopValidator) Validate(_ context.Context, command disruption.Command, _ 
 
 func NewMethodsWithNopValidator() []disruption.Method {
 	c := disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
-	emptiness := disruption.NewEmptiness(c, disruption.WithValidator(NopValidator{}))
 	multiNodeConsolidation := disruption.NewMultiNodeConsolidation(c, disruption.WithValidator(NopValidator{}))
 	singleNodeConsolidation := disruption.NewSingleNodeConsolidation(c, disruption.WithValidator(NopValidator{}))
 	return []disruption.Method{
 		disruption.NewStaticDrift(cluster, prov, cloudProvider, recorder, nodePoolBackoff),
 		disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
-		emptiness,
 		multiNodeConsolidation,
 		singleNodeConsolidation,
 	}
-}
-
-type TestEmptinessValidator struct {
-	blocked    bool
-	churn      bool
-	nominated  bool
-	nodes      []*corev1.Node
-	nodeClaims []*v1.NodeClaim
-	nodePool   *v1.NodePool
-	emptiness  *disruption.EmptinessValidator
-}
-
-type TestEmptinessValidatorOption func(*TestEmptinessValidator)
-
-func WithEmptinessChurn() TestEmptinessValidatorOption {
-	return func(v *TestEmptinessValidator) {
-		v.churn = true
-	}
-}
-
-func WithEmptinessBlockingBudget() TestEmptinessValidatorOption {
-	return func(v *TestEmptinessValidator) {
-		v.blocked = true
-	}
-}
-
-func WithEmptinessNodeNomination() TestEmptinessValidatorOption {
-	return func(v *TestEmptinessValidator) {
-		v.nominated = true
-	}
-}
-
-func NewTestEmptinessValidator(nodes []*corev1.Node, nodeClaims []*v1.NodeClaim, nodePool *v1.NodePool, opts ...TestEmptinessValidatorOption) disruption.Validator {
-	v := &TestEmptinessValidator{
-		nodes:      nodes,
-		nodeClaims: nodeClaims,
-		nodePool:   nodePool,
-		emptiness:  disruption.NewEmptinessValidator(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)),
-	}
-	for _, opt := range opts {
-		opt(v)
-	}
-	return v
-}
-
-func (t *TestEmptinessValidator) Validate(ctx context.Context, cmd disruption.Command, _ time.Duration) (disruption.Command, error) {
-	if t.blocked {
-		blockingBudget(t.nodes, t.nodeClaims, t.nodePool)
-	}
-	if t.churn {
-		churn(t.nodes, t.nodeClaims)
-	}
-	if t.nominated {
-		nominated(t.nodes, t.nodeClaims)
-	}
-	return t.emptiness.Validate(ctx, cmd, 0)
 }
 
 type TestConsolidationValidator struct {

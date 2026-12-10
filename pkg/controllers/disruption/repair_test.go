@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/dynamicresources/deviceallocation"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	karpenterevents "sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
@@ -161,7 +162,7 @@ var _ = Describe("Repair", func() {
 	newRepairController := func() {
 		repair = disruption.NewRepair(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
 		repairController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-			disruption.WithMethods(repair))
+			disruption.WithMethods(repair), disruption.WithRounds(planner.Rounds{}))
 	}
 
 	BeforeEach(func() {
@@ -943,7 +944,7 @@ var _ = Describe("Repair", func() {
 		failingQueue := disruption.NewQueue(failingClient, recorder, cluster, env.Clock, prov, nodePoolBackoff)
 		failingRepair := disruption.NewRepair(disruption.MakeConsolidation(env.Clock, cluster, failingClient, prov, cloudProvider, recorder, failingQueue))
 		failingController := disruption.NewController(ctx, env.Clock, failingClient, prov, cloudProvider, recorder, cluster, failingQueue, clusterCost,
-			disruption.WithMethods(failingRepair))
+			disruption.WithMethods(failingRepair), disruption.WithRounds(planner.Rounds{}))
 
 		nodeClaim.Finalizers = append(nodeClaim.Finalizers, "karpenter.sh/test-finalizer")
 		initNode(nodeClaim, node)

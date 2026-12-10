@@ -366,10 +366,16 @@ func (c *Cluster) NominateNodeForPod(ctx context.Context, providerID string) {
 // entry that carries the fake-pod annotation is counted. When buffer capacity
 // is consumed (real pods take the space), virtual pods move to other nodes or
 // new NodeClaims, and this map updates accordingly on the next pass.
+//
+// A change in the counts changes which nodes emptiness may delete, so it marks the cluster unconsolidated.
 func (c *Cluster) UpdateBufferPodCounts(counts map[string]int) {
 	c.bufferPodCountsMu.Lock()
-	defer c.bufferPodCountsMu.Unlock()
+	changed := !maps.Equal(c.bufferPodCounts, counts)
 	c.bufferPodCounts = counts
+	c.bufferPodCountsMu.Unlock()
+	if changed {
+		c.MarkUnconsolidated()
+	}
 }
 
 // HasBufferPods returns true if the node with the given providerID has at least
@@ -685,6 +691,11 @@ func (c *Cluster) ClearPodSchedulingMappings(podKey types.NamespacedName) {
 func (c *Cluster) MarkUnconsolidated() time.Time {
 	newState := c.clock.Now()
 	c.clusterStateMu.Lock()
+	// Each change gives a later state, even when the clock hasn't moved (a fake clock), so a watcher that compares
+	// states sees every change.
+	if !newState.After(c.clusterState) {
+		newState = c.clusterState.Add(time.Nanosecond)
+	}
 	c.clusterState = newState
 	c.clusterStateMu.Unlock()
 	return newState

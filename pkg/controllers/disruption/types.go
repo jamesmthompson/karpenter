@@ -59,6 +59,18 @@ const (
 
 type MethodOptions struct {
 	validator Validator
+	delay     *time.Duration
+}
+
+// WithDelay sets how long a planner method's moves wait from generation to their first check (consolidationDelay by
+// default).
+func WithDelay(d time.Duration) option.Function[MethodOptions] {
+	return func(o *MethodOptions) { o.delay = &d }
+}
+
+// moveDelay is the delay opts set, or consolidationDelay.
+func moveDelay(opts ...option.Function[MethodOptions]) time.Duration {
+	return lo.FromPtrOr(option.Resolve(opts...).delay, consolidationDelay)
 }
 
 func WithValidator(v Validator) option.Function[MethodOptions] {

@@ -310,3 +310,25 @@ var _ = Describe("Plan", func() {
 		Expect(planner.IsFailure(err)).To(BeTrue())
 	})
 })
+
+var _ = Describe("Pass.Run", func() {
+	It("generates the second round against the budget and nodes the first round leaves, counting the first round once", Label("P3.3"), func() {
+		nodePool := test.NodePool()
+		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "3"}}
+		ExpectApplied(ctx, env.Client, nodePool)
+		nodesOf(nodePool, 5, nil)
+		exec := planner.NewExecutor(clients(), planner.NewSteps(clients(), recorder))
+		first := &testMethod{facts: emptyFacts(), generate: func(ctx context.Context, p *planner.Plan, cs []*planner.Candidate) error {
+			for _, c := range cs[:2] {
+				p.Add(ctx, planner.Delete(c))
+			}
+			return nil
+		}}
+		second := &testMethod{facts: emptyFacts(), generate: deleteEach(nil)}
+		res, err := planner.NewPass(exec.Reader(), recorder, planner.NewMemory()).Run(ctx, exec,
+			planner.Rounds{First: []planner.Method{first}, Second: []planner.Method{second}}, planner.DefaultOptions())
+		Expect(err).ToNot(HaveOccurred())
+		Expect(res.Started).To(HaveLen(3), "the budget of 3: two from the first round, one from the second")
+		Expect(res.Stopped).To(BeEmpty())
+	})
+})

@@ -29,6 +29,7 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/test"
@@ -377,11 +378,13 @@ var _ = Describe("Balanced Consolidation", func() {
 				[]*v1.NodeClaim{emptyNodeClaim, underutilizedNodeClaim})
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			cmds := queue.GetCommands()
-			Expect(cmds).To(HaveLen(1), "expected exactly 1 disruption command due to budget of 1")
+			// Emptiness, on the planner, takes the budget of 1 for the empty node, and consolidation doesn't run.
+			Expect(queue.GetCommands()).To(BeEmpty())
+			moves := steps().Moves()
+			Expect(moves).To(HaveLen(1), "expected exactly 1 disruption move due to budget of 1")
 
 			// The empty node should be selected (higher score: minimal disruption fraction)
-			candidateNodeClaimNames := lo.Map(cmds[0].Candidates, func(c *disruption.Candidate, _ int) string { return c.NodeClaim.Name })
+			candidateNodeClaimNames := lo.Map(moves[0].Sources(), func(c *planner.Candidate, _ int) string { return c.NodeClaim.Name })
 			Expect(candidateNodeClaimNames).To(ContainElement(emptyNodeClaim.Name), "expected empty node to be disrupted first")
 			Expect(candidateNodeClaimNames).NotTo(ContainElement(underutilizedNodeClaim.Name), "expected underutilized node to NOT be disrupted")
 		})

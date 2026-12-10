@@ -19,102 +19,85 @@ package disruption
 import (
 	"context"
 	"fmt"
+	"sort"
+	"time"
 
 	"github.com/awslabs/operatorpkg/option"
-	"sigs.k8s.io/controller-runtime/pkg/log"
+	"github.com/awslabs/operatorpkg/status"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
-	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
+	"sigs.k8s.io/karpenter/pkg/controllers/state"
+	disruptionutils "sigs.k8s.io/karpenter/pkg/utils/disruption"
 )
 
-// Emptiness is a subreconciler that deletes empty candidates.
+// consolidationDelay is how long a consolidation move waits from generation to its first check, so that a cluster
+// still settling (pods arriving, nodes initializing) can stop it first.
+const consolidationDelay = 15 * time.Second
+
+// Emptiness deletes empty nodes, one move per node, as many as the Empty budgets allow. Each node is checked and
+// deleted on its own, so one that changes during the wait drops out alone.
 type Emptiness struct {
-	consolidation
-	validator Validator
+	cluster *state.Cluster
+	delay   time.Duration
 }
 
-func NewEmptiness(c consolidation, opts ...option.Function[MethodOptions]) *Emptiness {
-	o := option.Resolve(append([]option.Function[MethodOptions]{WithValidator(NewEmptinessValidator(c))}, opts...)...)
-	return &Emptiness{consolidation: c, validator: o.validator}
+func NewEmptiness(cluster *state.Cluster, opts ...option.Function[MethodOptions]) *Emptiness {
+	return &Emptiness{cluster: cluster, delay: moveDelay(opts...)}
 }
 
-// ShouldDisrupt is a predicate used to filter candidates
-func (e *Emptiness) ShouldDisrupt(_ context.Context, c *Candidate) bool {
-	if c.OwnedByStaticNodePool() {
-		return false
+func (e *Emptiness) Facts() planner.Facts {
+	return planner.Facts{Reason: v1.DisruptionReasonEmpty, Class: planner.Graceful, Priority: planner.PriorityCost,
+		Delay: e.delay, Search: true, Metric: "empty"}
+}
+
+// ShouldDisrupt: an empty node, Consolidatable past its NodePool's consolidateAfter, of a dynamic NodePool with
+// consolidation enabled, for every consolidation policy. A node hosting virtual buffer pods is not empty: the
+// provisioner placed buffer capacity there, and deleting it would provision it again.
+func (e *Emptiness) ShouldDisrupt(_ context.Context, c *planner.Candidate) (bool, string) {
+	if ok, why := consolidationAllowed(c.NodePool); !ok {
+		return false, why
 	}
-	// If consolidation is disabled, don't do anything. This emptiness should run for both WhenEmpty and WhenEmptyOrUnderutilized
-	if c.NodePool.Spec.Disruption.ConsolidateAfter.Duration == nil {
-		e.recorder.Publish(disruptionevents.Unconsolidatable(c.Node, c.NodeClaim, fmt.Sprintf("NodePool %q has consolidation disabled", c.NodePool.Name))...)
-		return false
-	}
-	// A node hosting virtual buffer pods is not empty — the provisioner placed
-	// buffer capacity here intentionally. Deleting it would trigger immediate
-	// re-provisioning (pointless churn).
 	if e.cluster.HasBufferPods(c.ProviderID()) {
-		e.recorder.Publish(disruptionevents.Unconsolidatable(c.Node, c.NodeClaim, fmt.Sprintf("Node %q has buffer pods", c.Node.Name))...)
-		return false
+		return false, fmt.Sprintf("Node %q has buffer pods", c.Node.Name)
 	}
-	return c.IsEmpty() && c.NodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable).IsTrue()
+	return c.IsEmpty() && pastConsolidateAfter(c), ""
 }
 
-// ComputeCommand generates a disruption command given candidates
-func (e *Emptiness) ComputeCommands(ctx context.Context, disruptionBudgetMapping map[string]int, candidates ...*Candidate) ([]Command, error) {
-	if e.IsConsolidated() {
-		return []Command{}, nil
-	}
-	candidates = e.sortCandidates(ctx, candidates)
-
-	empty := make([]*Candidate, 0, len(candidates))
-	constrainedByBudgets := false
-	for _, candidate := range candidates {
-		if !candidate.IsEmpty() {
-			continue
+// Generate deletes each empty candidate the budget allows, those that save the most per unit of disruption first.
+func (e *Emptiness) Generate(ctx context.Context, p *planner.Plan, candidates []*planner.Candidate) error {
+	for c := range planner.Each(p, bySavingsRatio(candidates), (*planner.Candidate).Key) {
+		if p.Allows(ctx, c) {
+			p.Add(ctx, planner.Delete(c))
 		}
-		if disruptionBudgetMapping[candidate.NodePool.Name] == 0 {
-			// set constrainedByBudgets to true if any node was a candidate but was constrained by a budget
-			constrainedByBudgets = true
-			continue
-		}
-		// If there's disruptions allowed for the candidate's nodepool,
-		// add it to the list of candidates, and decrement the budget.
-		empty = append(empty, candidate)
-		disruptionBudgetMapping[candidate.NodePool.Name]--
 	}
-	// none empty, so do nothing
-	if len(empty) == 0 {
-		// if there are no candidates, but a nodepool had a fully blocking budget,
-		// don't mark the cluster as consolidated, as it's possible this nodepool
-		// should be consolidated the next time we try to disrupt.
-		if !constrainedByBudgets {
-			e.markConsolidated()
-		}
-		return []Command{}, nil
-	}
-
-	cmd := Command{
-		Candidates:          empty,
-		PoolDisruptionCosts: computePoolDisruptionCosts(empty),
-	}
-	validCmd, err := e.validator.Validate(ctx, cmd, commandValidationDelay)
-	if err != nil {
-		if IsValidationError(err) {
-			log.FromContext(ctx).V(1).WithValues(cmd.LogValues()...).Info("abandoning empty node consolidation attempt due to pod churn, command is no longer valid")
-			return []Command{}, nil
-		}
-		return []Command{}, err
-	}
-	return []Command{validCmd}, nil
+	return nil
 }
 
-func (e *Emptiness) Reason() v1.DisruptionReason {
-	return v1.DisruptionReasonEmpty
+// consolidationAllowed is the rule shared by emptiness and consolidation: the NodePool is dynamic and has
+// consolidateAfter set. If not, it says why, for the Unconsolidatable event ("" for a static NodePool, which gets
+// none).
+func consolidationAllowed(np *v1.NodePool) (bool, string) {
+	if np.Spec.Replicas != nil {
+		return false, ""
+	}
+	if np.Spec.Disruption.ConsolidateAfter.Duration == nil {
+		return false, fmt.Sprintf("NodePool %q has consolidation disabled", np.Name)
+	}
+	return true, ""
 }
 
-func (e *Emptiness) Class() string {
-	return GracefulDisruptionClass
+// pastConsolidateAfter reports whether the NodeClaim has been Consolidatable, past its NodePool's consolidateAfter.
+func pastConsolidateAfter(c *planner.Candidate) bool {
+	return c.NodeClaim.StatusConditions(status.WithObservedOnly()).Get(v1.ConditionTypeConsolidatable).IsTrue()
 }
 
-func (e *Emptiness) ConsolidationType() string {
-	return EmptyConsolidationType.Name
+// bySavingsRatio orders candidates by cost per unit of disruption, highest first.
+func bySavingsRatio(candidates []*planner.Candidate) []*planner.Candidate {
+	out := append([]*planner.Candidate(nil), candidates...)
+	sort.SliceStable(out, func(i, j int) bool {
+		return disruptionutils.SavingsRatio(out[i].Price, out[i].RescheduleDisruptionCost) >
+			disruptionutils.SavingsRatio(out[j].Price, out[j].RescheduleDisruptionCost)
+	})
+	return out
 }

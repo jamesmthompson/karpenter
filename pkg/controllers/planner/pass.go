@@ -18,14 +18,18 @@ package planner
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
-	"strings"
-
 	"github.com/samber/lo"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 
 	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
 	"sigs.k8s.io/karpenter/pkg/events"
@@ -61,6 +65,9 @@ type Pass struct {
 	mu       sync.Mutex
 	deadline time.Time
 	listings map[Class]*classListing
+	// pools are each budget reason's NodePool budgets, read once in the pass: before the first round executes, so
+	// cluster state doesn't count the first round's sources as disrupting when the second round charges them again.
+	pools map[v1.DisruptionReason]map[string]PoolBudget
 	// stoppedIn are the Search methods (Facts.Metric) the time budget stopped partway, and notReached those it ran
 	// out before, in order.
 	stoppedIn, notReached []string
@@ -74,7 +81,8 @@ type classListing struct {
 
 // NewPass starts a pass. reader reads as checks do; recorder publishes planning's events.
 func NewPass(reader *Reader, recorder events.Recorder, memory *Memory) *Pass {
-	return &Pass{reader: reader, planning: reader.Planning(recorder), recorder: recorder, memory: memory, listings: map[Class]*classListing{}}
+	return &Pass{reader: reader, planning: reader.Planning(recorder), recorder: recorder, memory: memory, listings: map[Class]*classListing{},
+		pools: map[v1.DisruptionReason]map[string]PoolBudget{}}
 }
 
 // StartTimeBudget starts the time budget the Search methods share: they generate for at most d from now, on the
@@ -171,6 +179,7 @@ func (ps *Pass) Generate(ctx context.Context, m Method, before []*Move) (*Plan, 
 		}
 		return ok
 	})
+	EligibleNodes.Set(float64(len(candidates)), map[string]string{metrics.ReasonLabel: strings.ToLower(string(facts.Reason))})
 	if err := m.Generate(ctx, p, candidates); err != nil {
 		return p, fmt.Errorf("generating %s moves, %w", facts.Reason, err)
 	}
@@ -192,20 +201,147 @@ func (ps *Pass) candidates(ctx context.Context, class Class) ([]*Candidate, erro
 	return l.candidates, l.err
 }
 
-// planningBudgets are the budgets for the method's budget reason, publishing a NodePoolBlockedForDisruptionReason
-// event for each NodePool with nodes whose budget allows no disruption.
+// planningBudgets are what the budgets for the method's budget reason have left. Each reason's are read once in the
+// pass, publishing a NodePoolBlockedForDisruptionReason event for each NodePool with nodes whose budget allows no
+// disruption.
 func (ps *Pass) planningBudgets(ctx context.Context, f Facts) (Budgets, error) {
-	pools, err := ps.reader.PoolBudgets(ctx, f.Budget())
-	if err != nil {
-		return nil, fmt.Errorf("building disruption budgets, %w", err)
-	}
-	for name, b := range pools {
-		labels := map[string]string{metrics.NodePoolLabel: name, metrics.ReasonLabel: strings.ToLower(string(f.Budget()))}
-		NodePoolAllowedDisruptions.Set(float64(b.Allowed), labels)
-		NodePoolNodesConsumingBudgets.Set(float64(b.Busy), labels)
-		if b.Nodes != 0 && b.Allowed == 0 {
-			ps.recorder.Publish(disruptionevents.NodePoolBlockedForDisruptionReason(b.NodePool, f.Budget()))
+	ps.mu.Lock()
+	pools, ok := ps.pools[f.Budget()]
+	ps.mu.Unlock()
+	if !ok {
+		var err error
+		if pools, err = ps.reader.PoolBudgets(ctx, f.Budget()); err != nil {
+			return nil, fmt.Errorf("building disruption budgets, %w", err)
 		}
+		for name, b := range pools {
+			labels := map[string]string{metrics.NodePoolLabel: name, metrics.ReasonLabel: strings.ToLower(string(f.Budget()))}
+			NodePoolAllowedDisruptions.Set(float64(b.Allowed), labels)
+			NodePoolNodesConsumingBudgets.Set(float64(b.Busy), labels)
+			if b.Nodes != 0 && b.Allowed == 0 {
+				ps.recorder.Publish(disruptionevents.NodePoolBlockedForDisruptionReason(b.NodePool, f.Budget()))
+			}
+		}
+		ps.mu.Lock()
+		ps.pools[f.Budget()] = pools
+		ps.mu.Unlock()
 	}
 	return lo.MapValues(pools, func(b PoolBudget, _ string) int { return b.Left() }), nil
+}
+
+// Rounds are a pass's methods, in the order they generate. The first round's moves start executing as soon as the
+// round is generated; the second round generates meanwhile, against the budget and nodes the first round leaves.
+type Rounds struct {
+	First, Second []Method
+}
+
+// Run runs a pass: it generates the first round, has exec execute it, generates the second round meanwhile (its
+// methods at once if opts.ParallelGeneration) and executes it once the first round's moves have started. The Search
+// methods share opts.ConsolidationTimeBudget, from when the first of them starts. A move of the second round that
+// shares a node or pod with one of the first is deferred. It logs the pass and returns what became of every move.
+func (ps *Pass) Run(ctx context.Context, exec *Executor, rounds Rounds, opts Options) (Result, error) {
+	start := ps.reader.Clock.Now()
+	var counts []string
+	add := func(p *Plan, plan []*Move) []*Move {
+		if n := len(p.Moves()); n > 0 {
+			counts = append(counts, fmt.Sprintf("%s%s:%d", p.facts.Metric, p.facts.Reason, n))
+		}
+		return append(plan, p.Moves()...)
+	}
+	var first []*Move
+	for _, m := range rounds.First {
+		ps.startTimeBudgetFor(m, opts)
+		p, err := ps.Generate(ctx, m, first)
+		if err != nil {
+			return Result{}, err
+		}
+		first = add(p, first)
+	}
+	// What the first round takes is read before it executes, since executing a move rewrites it: its sources (for the
+	// second round's budget and candidates) and footprints. So are the second round's budgets.
+	before := lo.Map(first, func(m *Move, _ int) *Move { return &Move{Facts: m.Facts, Actions: slices.Clone(m.Actions)} })
+	footprints := lo.Map(first, func(m *Move, _ int) Footprint { return m.Footprint() })
+	for _, m := range rounds.Second {
+		if _, err := ps.planningBudgets(ctx, m.Facts()); err != nil {
+			return Result{}, err
+		}
+	}
+	ranked := exec.Ranked(first)
+	executed := make(chan Result, 1)
+	go func() { executed <- ranked.Execute(ctx) }()
+	second, err := ps.generateTogether(ctx, rounds.Second, before, opts)
+	if err != nil {
+		<-executed
+		return Result{}, err
+	}
+	var all []*Move
+	all = append(all, first...)
+	for _, p := range second {
+		all = add(p, all)
+	}
+	res := Result{}
+	if moves := all[len(first):]; len(moves) > 0 {
+		res = exec.Execute(ctx, moves, footprints...)
+	}
+	res = res.Merge(<-executed)
+	if len(all) > 0 {
+		ps.log(ctx, counts, len(all), res, start)
+	}
+	return res, nil
+}
+
+// startTimeBudgetFor starts the Search methods' time budget as the first of them starts.
+func (ps *Pass) startTimeBudgetFor(m Method, opts Options) {
+	if !m.Facts().Search || opts.ConsolidationTimeBudget <= 0 {
+		return
+	}
+	ps.mu.Lock()
+	started := !ps.deadline.IsZero()
+	ps.mu.Unlock()
+	if !started {
+		ps.StartTimeBudget(opts.ConsolidationTimeBudget)
+	}
+}
+
+// generateTogether generates the second round's plans, each against the moves before. The methods start together, so
+// they share one fresh listing of each class's candidates, taken by the first that needs it.
+func (ps *Pass) generateTogether(ctx context.Context, methods []Method, before []*Move, opts Options) ([]*Plan, error) {
+	ps.mu.Lock()
+	ps.listings = map[Class]*classListing{}
+	ps.mu.Unlock()
+	for _, m := range methods {
+		ps.startTimeBudgetFor(m, opts)
+	}
+	plans, errs := make([]*Plan, len(methods)), make([]error, len(methods))
+	var wg sync.WaitGroup
+	for i, m := range methods {
+		if !opts.ParallelGeneration {
+			plans[i], errs[i] = ps.Generate(ctx, m, before)
+			continue
+		}
+		wg.Go(func() { plans[i], errs[i] = ps.Generate(ctx, m, before) })
+	}
+	wg.Wait()
+	return plans, errors.Join(errs...)
+}
+
+// log logs what the pass generated and what became of its moves.
+func (ps *Pass) log(ctx context.Context, counts []string, moves int, res Result, start time.Time) {
+	stoppedBy := map[string]int{}
+	for _, err := range res.Stopped {
+		stoppedBy[StoppedBy(err)]++
+	}
+	stoppedIn, notReached := ps.StoppedIn(), ps.NotReached()
+	log.FromContext(ctx).Info("planner consolidation pass",
+		"methods", counts,
+		"generation-budget-hit", len(stoppedIn) > 0 || len(notReached) > 0,
+		"generation-stopped-in", stoppedIn,
+		"generation-not-reached", notReached,
+		"moves", moves,
+		"deferred", len(res.Deferred),
+		"started", len(res.Started),
+		"started-kinds", lo.CountValuesBy(res.Started, func(m *Move) string { return m.Facts.Metric + string(m.Facts.Reason) }),
+		"stopped", len(res.Stopped),
+		"stopped-by", stoppedBy,
+		"failed", len(res.Failed),
+		"duration-ms", ps.reader.Clock.Since(start).Milliseconds())
 }

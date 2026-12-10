@@ -27,6 +27,7 @@ import (
 	"github.com/samber/lo"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	"sigs.k8s.io/karpenter/pkg/state/virtualpods"
@@ -126,14 +127,19 @@ func NewControllers(
 	disruptionQueue := disruption.NewQueue(kubeClient, recorder, cluster, clock, p, driftBackoff)
 	npState := nodepoolhealth.NewState()
 	clusterCost := cost.NewClusterCost(ctx, cloudProvider, kubeClient)
-	// The provisioner acts on each batch's simulation through the planner's executor, as a move with no sources: the
-	// executor starts it at once.
+	// Provisioning and disruption are two copies of one planner, sharing its executor: the provisioner acts on each
+	// batch's simulation as a move with no sources, which the executor starts at once, and the disruption controller's
+	// pass runs the ported methods' moves. The pass's options can be overridden with PLANNER_* environment variables
+	// (planner.OptionsFromEnv); an invalid value stops startup, as other invalid configuration does.
+	plannerOpts := lo.Must(planner.OptionsFromEnv(planner.DefaultOptions()))
+	log.FromContext(ctx).Info("starting the planner", plannerOpts.LogValues()...)
 	plannerClients := planner.Clients{Cluster: cluster, KubeClient: kubeClient, CloudProvider: cloudProvider, ClusterCost: clusterCost,
 		Terminator: terminator.NewTerminator(clock, kubeClient, evictionQueue, recorder), Provisioner: p, Clock: clock}
-	planner.Install(plannerClients, recorder)
+	executor := planner.Install(plannerClients, recorder)
 	controllers := []controller.Controller{
-		p, evictionQueue, disruptionQueue,
-		disruption.NewController(ctx, clock, kubeClient, p, cloudProvider, recorder, cluster, disruptionQueue, clusterCost),
+		p, evictionQueue, disruptionQueue, executor.Steps(),
+		disruption.NewController(ctx, clock, kubeClient, p, cloudProvider, recorder, cluster, disruptionQueue, clusterCost,
+			disruption.WithExecutor(executor), disruption.WithPlannerOptions(plannerOpts)),
 		provisioning.NewPodController(kubeClient, p, cluster),
 		provisioning.NewNodeController(kubeClient, p),
 		nodepoolhash.NewController(kubeClient, cloudProvider),

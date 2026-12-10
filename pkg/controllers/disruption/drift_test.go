@@ -946,27 +946,6 @@ var _ = Describe("Drift", func() {
 				metrics.ReasonLabel: strings.ToLower(string(v1.DisruptionReasonDrifted)),
 			})
 		})
-		It("should delete drifted nodes when they are empty and consolidatable", func() {
-			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
-			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
-			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
-
-			// inform cluster state about nodes and nodeclaims
-			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
-			ExpectSingletonReconciled(ctx, disruptionController)
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
-
-			// Cascade any deletion of the nodeClaim to the node
-			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
-
-			// we should delete the empty node via drift (drift runs before consolidation)
-			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(0))
-			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(0))
-			ExpectNotFound(ctx, env.Client, nodeClaim, node)
-			ExpectMetricGaugeValue(disruption.EligibleNodes, 1, map[string]string{
-				metrics.ReasonLabel: strings.ToLower(string(v1.DisruptionReasonDrifted)),
-			})
-		})
 		It("should untaint nodes when drift replacement fails", func() {
 			labels := map[string]string{
 				"app": "test",
