@@ -296,4 +296,37 @@ var _ = Describe("Drift back-off", func() {
 			Expect(nodePoolBackoff.IsBackedOff(np)).To(BeFalse())
 		})
 	})
+	// U-G1: upstream's deferred timeout also turned a move that had just succeeded into a failure. The timeout bounds
+	// only the wait for the replacements.
+	Context("Replacement timeout", func() {
+		It("doesn't fail a move whose replacement initialized just before the timeout", func() {
+			rs := test.ReplicaSet()
+			ExpectApplied(ctx, env.Client, rs)
+			np := backoffNodePool()
+			nc, node, pod := driftedNodeClaimAndNode(np.Name, -time.Hour, rs)
+			// A finalizer keeps the deleted NodeClaim readable, as the termination finalizer does.
+			nc.Finalizers = append(nc.Finalizers, "test/keep")
+			ExpectApplied(ctx, env.Client, np, nc, node, pod)
+			DeferCleanup(func() { ExpectFinalizersRemoved(ctx, env.Client, nc) })
+			ExpectManualBinding(ctx, env.Client, pod, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nc})
+			ExpectSingletonReconciled(ctx, disruptionController)
+			cmds := queue.GetMoves()
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].Launches()).To(HaveLen(1))
+
+			// The replacement initializes half a second before the timeout; the queue sees it just after.
+			env.Clock.Step(queue.GetMaxRetryDuration() - 500*time.Millisecond)
+			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
+			env.Clock.Step(time.Second)
+			ExpectQueueReconciledOnce(nc)
+			Expect(cmds[0].DrainStarted()).To(BeTrue())
+			Expect(queue.GetMoves()).To(HaveLen(1))
+
+			ExpectQueueReconciled(nc)
+			Expect(queue.GetMoves()).To(BeEmpty())
+			Expect(ExpectExists(ctx, env.Client, nc).DeletionTimestamp.IsZero()).To(BeFalse())
+			Expect(nodePoolBackoff.IsBackedOff(np)).To(BeFalse())
+		})
+	})
 })
