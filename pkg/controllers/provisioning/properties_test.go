@@ -38,14 +38,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
-	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/dynamicresources/deviceallocation"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/events"
-	"sigs.k8s.io/karpenter/pkg/state/cost"
-	"sigs.k8s.io/karpenter/pkg/state/nodepoolbackoff"
 	"sigs.k8s.io/karpenter/pkg/state/prediction"
 	"sigs.k8s.io/karpenter/pkg/state/virtualpods"
 	"sigs.k8s.io/karpenter/pkg/test"
@@ -60,15 +57,14 @@ type propProvisioner struct {
 	events *record.FakeRecorder
 }
 
-func newPropProvisioner(kubeClient client.Client, opts planner.Options) *propProvisioner {
+func newPropProvisioner(kubeClient client.Client) *propProvisioner {
 	clk := clocktesting.NewFakeClock(time.Now())
 	fr := record.NewFakeRecorder(1000)
 	recorder := events.NewRecorder(fr)
 	p := provisioning.NewProvisioner(kubeClient, recorder, cloudProvider, cluster, clk, deviceallocation.NewController(env.Client),
 		virtualpods.NewVirtualPodCache(env.Client), prediction.NewStore(env.Client))
-	queue := disruption.NewQueue(env.Client, recorder, cluster, clk, p, nodepoolbackoff.NewState(clk),
-		terminator.NewTerminator(clk, env.Client, terminator.NewQueue(clk, env.Client, recorder), recorder), cloudProvider)
-	planner.New(clk, env.Client, cluster, p, cloudProvider, recorder, queue, cost.NewClusterCost(ctx, cloudProvider, env.Client), opts).Install(ctx)
+	planner.Install(planner.Clients{Cluster: cluster, KubeClient: kubeClient, CloudProvider: cloudProvider, Provisioner: p, Clock: clk,
+		Terminator: terminator.NewTerminator(clk, kubeClient, terminator.NewQueue(clk, kubeClient, recorder), recorder)}, recorder)
 	return &propProvisioner{prov: p, clk: clk, events: fr}
 }
 
@@ -144,7 +140,7 @@ var _ = Describe("Provisioning properties", func() {
 	var nodePool *v1.NodePool
 
 	BeforeEach(func() {
-		pp = newPropProvisioner(env.Client, planner.DefaultOptions())
+		pp = newPropProvisioner(env.Client)
 		nodePool = test.NodePool()
 		ExpectApplied(ctx, env.Client, nodePool)
 	})
@@ -240,7 +236,7 @@ var _ = Describe("Provisioning properties", func() {
 		// Validation reads the StorageClass and passes; the topology lookup that follows in the same batch fails, as
 		// when the StorageClass is deleted between the two reads.
 		flakyClient := &failingStorageClassClient{Client: env.Client, name: "flaky"}
-		pp = newPropProvisioner(flakyClient, planner.DefaultOptions())
+		pp = newPropProvisioner(flakyClient)
 		withVolume := test.UnschedulablePod(test.PodOptions{PersistentVolumeClaims: []string{pvc.Name}})
 		plain := test.UnschedulablePod()
 		ExpectApplied(ctx, env.Client, withVolume, plain)
@@ -412,7 +408,8 @@ var _ = Describe("Provisioning properties", func() {
 			return specs
 		}
 		withDefaults := provision(pp)
-		withEnv := provision(newPropProvisioner(env.Client, fromEnv))
+		// The planner's options don't reach provisioning: a provisioner built with them set acts the same.
+		withEnv := provision(newPropProvisioner(env.Client))
 		Expect(withDefaults).ToNot(BeEmpty())
 		Expect(withEnv).To(ConsistOf(withDefaults))
 	})

@@ -587,7 +587,7 @@ func (s *Steps) markDraining(ctx context.Context, src *Candidate) error {
 		if err := s.KubeClient.Get(ctx, client.ObjectKeyFromObject(src.NodeClaim), nc); err != nil {
 			return client.IgnoreNotFound(err)
 		}
-		if !nc.DeletionTimestamp.IsZero() || nc.StatusConditions().Get(v1.ConditionTypeDrained) != nil {
+		if !nc.DeletionTimestamp.IsZero() || nc.StatusConditions().Get(v1.ConditionTypeDrained) != nil { // owned: read just now
 			return nil
 		}
 		stored := nc.DeepCopy()
@@ -712,7 +712,7 @@ func (s *Steps) onlyLeaving(ctx context.Context, src *Candidate) (bool, error) {
 
 // removeSource is a remove-node action: it records that the source is drained and deletes its NodeClaim.
 func (s *Steps) removeSource(ctx context.Context, nc *v1.NodeClaim) error {
-	if !nc.StatusConditions().IsTrue(v1.ConditionTypeDrained) {
+	if !nc.StatusConditions().IsTrue(v1.ConditionTypeDrained) { // owned: read just now (drainSource)
 		stored := nc.DeepCopy()
 		nc.StatusConditions(status.WithClock(s.Clock)).SetTrue(v1.ConditionTypeDrained)
 		if err := s.KubeClient.Status().Patch(ctx, nc, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil {

@@ -94,6 +94,7 @@ type Provisioner struct {
 	deviceAllocationController *deviceallocation.Controller
 	virtualPodCache            *virtualpods.Cache
 	predictionStore            *prediction.Store
+	planner                    Planner
 }
 
 func NewProvisioner(kubeClient client.Client, recorder events.Recorder,
@@ -147,8 +148,23 @@ func (p *Provisioner) Register(_ context.Context, m manager.Manager) error {
 		Complete(singleton.AsReconciler(p))
 }
 
+// Planner acts on a provisioning simulation. The planner's provisioning copy implements it: it executes the batch's
+// move at once, as the provisioner did before.
+type Planner interface {
+	// PlanProvisioning receives the simulation of the current batch, which has not been recorded, and acts on it.
+	PlanProvisioning(ctx context.Context, results scheduler.Results) error
+}
+
+// SetPlanner installs the planner. It must be called before the provisioner starts reconciling.
+func (p *Provisioner) SetPlanner(planner Planner) { p.planner = planner }
+
 func (p *Provisioner) Reconcile(ctx context.Context) (result reconciler.Result, err error) {
 	ctx = injection.WithControllerName(ctx, p.Name())
+
+	// The provisioner acts on its simulations only through a planner; without one it has no way to act.
+	if p.planner == nil {
+		return reconciler.Result{}, fmt.Errorf("provisioner has no planner, SetPlanner must be called before it reconciles")
+	}
 
 	// Batch pods
 	if triggered := p.batcher.Wait(ctx); !triggered {
@@ -164,8 +180,8 @@ func (p *Provisioner) Reconcile(ctx context.Context) (result reconciler.Result, 
 		return reconciler.Result{RequeueAfter: singleton.RequeueImmediately}, nil
 	}
 
-	// Schedule pods to potential nodes, exit if nothing to do
-	results, err := p.Schedule(ctx)
+	// Simulate scheduling pods to potential nodes. The decision isn't recorded until the planner acts on it.
+	results, err := p.Simulate(ctx)
 	if err != nil {
 		return reconciler.Result{}, err
 	}
@@ -181,10 +197,7 @@ func (p *Provisioner) Reconcile(ctx context.Context) (result reconciler.Result, 
 		}
 		p.cluster.UpdateBufferPodCounts(bufferPodCountsFromResults(results))
 	}
-	if len(results.NewNodeClaims) == 0 {
-		return reconciler.Result{RequeueAfter: singleton.RequeueImmediately}, nil
-	}
-	if _, err = p.CreateNodeClaims(ctx, results.NewNodeClaims, WithReason(metrics.ProvisionedReason), RecordPodNomination); err != nil {
+	if err := p.planner.PlanProvisioning(ctx, results); err != nil {
 		return reconciler.Result{}, err
 	}
 	return reconciler.Result{RequeueAfter: singleton.RequeueImmediately}, nil

@@ -20,10 +20,6 @@ package planner_test
 // untested, including where that behavior is a known gap.
 
 import (
-	"context"
-	"sync/atomic"
-	"time"
-
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
@@ -31,7 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
-	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
@@ -43,8 +39,7 @@ var _ = Describe("Behavior comparison", func() {
 	It("creates a NodeClaim provisioning simulated before a consolidation move launched in the same NodePool, taking the NodePool over limits.nodes", Label("P1.6", "P1.21", "P7.2"), func() {
 		general4x16 := instanceType("general-4x16", "4", "16Gi", 0.192)
 		general8x32 := instanceType("general-8x32", "8", "32Gi", 0.384)
-		cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{general4x16, general8x32}
-		ExpectSingletonReconciled(ctx, pricingController)
+		pricesFor(general4x16, general8x32)
 		nodePool := test.NodePool(v1.NodePool{
 			ObjectMeta: metav1.ObjectMeta{Name: "default"},
 			Spec: v1.NodePoolSpec{
@@ -76,37 +71,29 @@ var _ = Describe("Behavior comparison", func() {
 			ResourceRequirements: requests("1", "30Gi"),
 		})
 
-		// The consolidation move waits 15 s before step 1. P arrives meanwhile, and provisioning simulates its batch
+		// The consolidation move (the test method consolidating) waits 15 s before step 1. P arrives meanwhile, and provisioning simulates its batch
 		// while the NodePool has one node of two: room for P's NodeClaim. The destinations check before step 1 judges
 		// only the move's pods, so P doesn't stop the move, which then launches A's replacement. A counts until it is
 		// deleted, so the NodePool is at its limit.
 		var results pscheduling.Results
-		finished := atomic.Bool{}
-		passCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		defer cancel()
-		ExpectParallelized(
-			func() { defer finished.Store(true); ExpectSingletonReconciled(passCtx, disruptionController) },
-			func() {
-				Eventually(env.Clock.HasWaiters, 10*time.Second).Should(BeTrue())
-				Expect(finished.Load()).To(BeFalse())
-				ExpectApplied(ctx, env.Client, podP)
-				var err error
-				results, err = prov.Simulate(ctx)
-				Expect(err).ToNot(HaveOccurred())
-				env.Clock.Step(31 * time.Second)
-				Eventually(finished.Load, 10*time.Second).Should(BeTrue())
-			},
-		)
+		exec := newExecutor()
+		res := consolidationPass(exec, consolidating(), func() {
+			ExpectApplied(ctx, env.Client, podP)
+			var err error
+			results, err = prov.Simulate(ctx)
+			Expect(err).ToNot(HaveOccurred())
+		})
 		Expect(results.NewNodeClaims).To(HaveLen(1))
-		moves := queue.GetMoves()
+		Expect(res.Started).To(HaveLen(1))
+		moves := exec.Steps().Moves()
 		Expect(moves).To(HaveLen(1))
-		Expect(moves[0].Reason()).To(Equal(v1.DisruptionReasonUnderutilized))
+		Expect(moves[0].Facts.Reason).To(Equal(v1.DisruptionReasonUnderutilized))
 		Expect(moves[0].Launches()).To(HaveLen(1))
 		Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(2))
 
 		// Provisioning acts on its simulation without rechecking it. Its create-time check only refuses a NodePool
 		// already over its limits, so it creates P's NodeClaim: three against a limit of two.
-		Expect(pl.Provisioning().PlanProvisioning(ctx, results)).To(Succeed())
+		Expect(planner.NewProvisioning(exec).PlanProvisioning(ctx, results)).To(Succeed())
 		Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(3))
 	})
 })
