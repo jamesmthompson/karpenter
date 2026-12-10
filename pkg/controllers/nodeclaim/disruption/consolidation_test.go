@@ -19,8 +19,10 @@ package disruption_test
 import (
 	"time"
 
+	"github.com/awslabs/operatorpkg/status"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -144,6 +146,23 @@ var _ = Describe("Underutilized", func() {
 		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
 		nodeClaim.StatusConditions().SetFalse(v1.ConditionTypeInitialized, "NotInitialized", "NotInitialized")
 		ExpectApplied(ctx, env.Client, nodeClaim)
+
+		ExpectObjectReconciled(ctx, env.Client, nodeClaimDisruptionController, nodeClaim)
+		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
+		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable)).To(BeNil())
+	})
+	// The consolidateAfter rule and this controller read the same Initialized condition: WithObservedOnly only leaves
+	// missing conditions unfilled, and neither read filters by observed generation (F-P7.18).
+	It("doesn't mark a NodeClaim consolidatable after a recent pod event when its Initialized condition is from an older generation", func() {
+		nodeClaim.Status.LastPodEventTime.Time = env.Clock.Now()
+		nodeClaim.Status.Conditions = lo.Map(nodeClaim.Status.Conditions, func(c status.Condition, _ int) status.Condition {
+			if c.Type == v1.ConditionTypeInitialized {
+				c.ObservedGeneration = nodeClaim.Generation - 1
+			}
+			return c
+		})
+		ExpectApplied(ctx, env.Client, nodeClaim)
+		Expect(ExpectExists(ctx, env.Client, nodeClaim).StatusConditions().Get(v1.ConditionTypeInitialized).ObservedGeneration).ToNot(Equal(nodeClaim.Generation))
 
 		ExpectObjectReconciled(ctx, env.Client, nodeClaimDisruptionController, nodeClaim)
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
