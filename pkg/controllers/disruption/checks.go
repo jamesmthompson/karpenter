@@ -32,7 +32,6 @@ import (
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/state/cost"
 	"sigs.k8s.io/karpenter/pkg/state/nodepoolbackoff"
-	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
 // Names of the checks a predicate is built from. They label FailedValidationsTotal and ConsolidationRejected events.
@@ -226,9 +225,6 @@ func launchesWithinLimits(ctx context.Context, s *Reader, m *Move) error {
 			return fail("NodePool %s was deleted", pool)
 		}
 		usage, used := s.poolUsage(pool)
-		usage = resources.Merge(usage, s.exec.launchedUsage(pool, func(nc string) bool {
-			return s.ch.cluster.NodeClaimExists(nc) && !s.ch.cluster.UnlaunchedNodeClaimExists(nc)
-		}))
 		static := int64(len(lo.Filter(launches, func(r *Replacement, _ int) bool { return r.IsStaticNodeClaim })))
 		if err := provisioning.LimitsAllow(np, usage, used, static); err != nil {
 			return fail("NodePool %s, %w", pool, err)

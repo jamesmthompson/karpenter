@@ -23,6 +23,7 @@ import (
 
 	"github.com/samber/lo"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -65,6 +66,12 @@ func (e *Executor) Awaiting(m *Move) bool {
 	return e.awaiting[m]
 }
 func (e *Executor) Release(m *Move) { e.release(m) }
+
+// LimitsUsage is the usage of pool that the executor's limits checks judge (launchesWithinLimits).
+func (e *Executor) LimitsUsage(pool string) corev1.ResourceList {
+	usage, _ := e.reader().poolUsage(pool)
+	return usage
+}
 
 // RequiredChecks are the names of the checks a move's actions require.
 func RequiredChecks(m *Move) []string { return requiredChecks(m) }

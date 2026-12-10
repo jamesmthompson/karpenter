@@ -90,8 +90,10 @@ func (s *Reader) nodes() state.StateNodes {
 }
 
 // poolUsage returns a NodePool's resources and the nodes counting against its node limit, read from cluster state.
+// Under the executor, the resources include the NodeClaims its moves created that cluster state doesn't count yet
+// (Executor.launchedUsage).
 func (s *Reader) poolUsage(pool string) (corev1.ResourceList, int64) {
-	return s.ch.cluster.NodePoolResourcesFor(pool), s.ch.cluster.NodePoolState.UsedNodeCount(pool)
+	return s.exec.launchedUsage(s.ch.cluster, pool), s.ch.cluster.NodePoolState.UsedNodeCount(pool)
 }
 
 // nodePools returns the managed NodePools and their instance types.

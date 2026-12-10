@@ -717,6 +717,21 @@ func (c *Cluster) NodePoolResourcesFor(nodePoolName string) corev1.ResourceList 
 	return maps.Clone(c.nodePoolResources[nodePoolName])
 }
 
+// NodePoolResourcesAndUnlaunched returns NodePoolResourcesFor(nodePoolName) and, read under the same lock, those of
+// nodeClaims that cluster state knows but hasn't launched, so counts in no NodePool's resources.
+func (c *Cluster) NodePoolResourcesAndUnlaunched(nodePoolName string, nodeClaims []string) (corev1.ResourceList, sets.Set[string]) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	unlaunched := sets.New[string]()
+	for _, name := range nodeClaims {
+		if providerID, ok := c.nodeClaimNameToProviderID[name]; ok && providerID == "" {
+			unlaunched.Insert(name)
+		}
+	}
+	return maps.Clone(c.nodePoolResources[nodePoolName]), unlaunched
+}
+
 // Reset the cluster state for unit testing
 func (c *Cluster) Reset() {
 	c.unsyncedTimeMu.Lock()
