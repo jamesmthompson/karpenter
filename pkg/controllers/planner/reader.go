@@ -34,6 +34,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
+	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/state/cost"
@@ -120,7 +121,9 @@ type Clients struct {
 	ClusterCost *cost.ClusterCost
 	// Terminator is the termination controller's drain, whose WaitingPods says what a drain waits for.
 	Terminator *terminator.Terminator
-	Clock      clock.Clock
+	// Provisioner lists the pending pods and builds the scheduler simulations use.
+	Provisioner *provisioning.Provisioner
+	Clock       clock.Clock
 }
 
 // Reader is how checks and planning read the cluster. It keeps nothing: each method reads cluster state, the API
@@ -140,6 +143,8 @@ type Reader struct {
 	// step 3 is about to remove.
 	step     Step
 	removing *Candidate
+	// claims serializes destinations checks' claims (the executor); nil outside it.
+	claims Claims
 }
 
 // Busy names the nodes that are not candidates of any method: the sources of moves in flight, and nodes held back

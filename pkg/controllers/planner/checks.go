@@ -70,6 +70,9 @@ func (c Check) RunsBefore(s Step) bool {
 type Failure struct {
 	msg    string
 	events []events.Event
+	// claim marks a destinations failure that comes from the claim, not from the cluster: another move holds the
+	// nodes. A check run again without claiming (shadow mode) doesn't see it.
+	claim bool
 }
 
 // Fail is a failed check, with its reason in plain words.
@@ -117,6 +120,7 @@ func (m *Move) Checks() []Check {
 // section 1):
 //   - a source: sources and budget;
 //   - add-node and a source: limits;
+//   - unbind-pod: destinations, before steps 1 and 2;
 //   - unbind-pod under the Underutilized budget: balanced;
 //   - remove-node: empty, before steps 2 and 3.
 //
@@ -128,6 +132,9 @@ func requiredChecks(m *Move) []Check {
 		if len(m.Launches()) > 0 {
 			out = append(out, limitsCheck)
 		}
+	}
+	if len(m.Of(UnbindPod)) > 0 {
+		out = append(out, destinationsCheck)
 	}
 	if isBalanced(m) {
 		out = append(out, balancedCheck)

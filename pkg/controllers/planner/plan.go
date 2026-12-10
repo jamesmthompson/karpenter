@@ -44,6 +44,8 @@ type Plan struct {
 	moves  []*Move
 	// refused: the budget refused a source (Allows, Covered or Add), so finding nothing doesn't mean there is nothing.
 	refused bool
+	// interrupted: the time budget ran out during a simulation, so Each stops before the item it was on.
+	interrupted bool
 	// swept: the method's search reached the end, so finding nothing means there is nothing. A method that doesn't use
 	// Each or StopAt searched everything.
 	swept bool
@@ -138,9 +140,9 @@ func (p *Plan) Add(ctx context.Context, m *Move) bool {
 	return true
 }
 
-// Blocked publishes why a candidate the method considered can't be disrupted.
+// Blocked publishes why a candidate the method considered can't be disrupted; an empty why publishes nothing.
 func (p *Plan) Blocked(c *Candidate, why string) {
-	if c.NodeClaim != nil {
+	if c.NodeClaim != nil && why != "" {
 		p.pass.recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim, why)...)
 	}
 }
@@ -204,10 +206,15 @@ func Each[T any](p *Plan, items []T, key func(T) string, opts ...EachOption) ite
 				st.resume = eachResume(key(it))
 				return
 			}
-			seen.Insert(key(it))
 			if !yield(it) {
 				return
 			}
+			if p.interrupted {
+				st.resume = eachResume(key(it))
+				p.pass.stopped(p.facts)
+				return
+			}
+			seen.Insert(key(it))
 		}
 	}
 }

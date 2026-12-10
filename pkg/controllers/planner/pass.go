@@ -82,6 +82,12 @@ func (ps *Pass) StartTimeBudget(d time.Duration) {
 	ps.deadline = ps.reader.Clock.Now().Add(d)
 }
 
+func (ps *Pass) timeBudgetDeadline() time.Time {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return ps.deadline
+}
+
 func (ps *Pass) outOfTime() bool {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()

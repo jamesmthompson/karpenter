@@ -153,6 +153,10 @@ type Move struct {
 	// judged.
 	Score float64
 
+	// settings are how the move's pods are simulated, kept from the simulation that planned it; nil for a move no
+	// simulation planned, which is simulated with its method's settings (settingsFor).
+	settings *settings
+
 	// method is the method that made the move; its ShouldDisrupt is the sources check's filter. Plan.Add sets it.
 	method Method
 
@@ -161,6 +165,29 @@ type Move struct {
 	claimed sets.Set[string]
 	// removed are the keys of the sources step 3 removed.
 	removed sets.Set[string]
+	// record is where the last simulation for the move placed its pods, for the next destinations check to replay.
+	record *placementRecord
+}
+
+// simulationSettings are the settings the move's pods are simulated with.
+func (m *Move) simulationSettings() settings {
+	if m.settings != nil {
+		return *m.settings
+	}
+	return settingsFor(m.Facts)
+}
+
+func (m *Move) placementRecord() *placementRecord {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.record
+}
+
+// setRecord keeps a simulation's record for the next destinations check.
+func (m *Move) setRecord(r *placementRecord) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.record = r
 }
 
 // Delete is a move that removes sources: it closes and removes each, and unbinds the pods that would move, with no

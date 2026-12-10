@@ -143,7 +143,8 @@ var _ = Describe("Plan", func() {
 			if mv.Sources()[0].IsEmpty() {
 				Expect(checkNames(mv)).To(Equal([]string{planner.CheckSources, planner.CheckBudget, "own", planner.CheckEmpty}))
 			} else {
-				Expect(checkNames(mv)).To(Equal([]string{planner.CheckSources, planner.CheckBudget, "own", planner.CheckBalanced, planner.CheckEmpty}))
+				Expect(checkNames(mv)).To(Equal([]string{planner.CheckSources, planner.CheckBudget, "own", planner.CheckDestinations,
+					planner.CheckBalanced, planner.CheckEmpty}))
 			}
 		}
 	})

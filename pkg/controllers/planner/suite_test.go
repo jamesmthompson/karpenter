@@ -26,12 +26,16 @@ import (
 
 	coreapis "sigs.k8s.io/karpenter/pkg/apis"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
+	"sigs.k8s.io/karpenter/pkg/controllers/dynamicresources/deviceallocation"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
+	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/controllers/state/informer"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/state/cost"
+	"sigs.k8s.io/karpenter/pkg/state/prediction"
+	"sigs.k8s.io/karpenter/pkg/state/virtualpods"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 	"sigs.k8s.io/karpenter/pkg/test/v1alpha1"
@@ -46,6 +50,7 @@ var recorder *test.EventRecorder
 var cluster *state.Cluster
 var nodeStateController *informer.NodeController
 var nodeClaimStateController *informer.NodeClaimController
+var prov *provisioning.Provisioner
 
 func TestPlanner(t *testing.T) {
 	ctx = TestContextWithLogger(t)
@@ -62,11 +67,14 @@ var _ = BeforeSuite(func() {
 	cluster = state.NewCluster(env.Clock, env.Client, cloudProvider)
 	nodeStateController = informer.NewNodeController(env.Client, cluster)
 	nodeClaimStateController = informer.NewNodeClaimController(env.Client, cloudProvider, cluster, clusterCost)
+	prov = provisioning.NewProvisioner(env.Client, recorder, cloudProvider, cluster, env.Clock, deviceallocation.NewController(env.Client),
+		virtualpods.NewVirtualPodCache(env.Client), prediction.NewStore(env.Client))
 })
 
 func clients() planner.Clients {
 	return planner.Clients{Cluster: cluster, KubeClient: env.Client, CloudProvider: cloudProvider, ClusterCost: clusterCost,
-		Terminator: terminator.NewTerminator(env.Clock, env.Client, terminator.NewQueue(env.Clock, env.Client, recorder), recorder), Clock: env.Clock}
+		Terminator:  terminator.NewTerminator(env.Clock, env.Client, terminator.NewQueue(env.Clock, env.Client, recorder), recorder),
+		Provisioner: prov, Clock: env.Clock}
 }
 
 var _ = AfterSuite(func() {
