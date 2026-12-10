@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/test"
@@ -37,8 +38,9 @@ import (
 )
 
 // cappedDeprecation is the test-only deprecation method with a price rule, written as a method author would: a
-// replacement costs at most 110% of the node it replaces. It checks the rule with MaxLaunchCost, the most the launches
-// can cost. pin pins the replacements to spot first, as consolidation does.
+// replacement costs at most 110% of the node it replaces. The rule is a check of the method's, so planning and the check
+// before step 1 call the same rule; it checks with MaxLaunchPrice, the most the launches can cost. pin narrows the
+// replacements to the cap first, pinning them to spot, as consolidation does (CapLaunchPrice).
 type cappedDeprecation struct {
 	deprecation
 	pin bool
@@ -46,31 +48,53 @@ type cappedDeprecation struct {
 	cheapest, most float64
 }
 
-func (d *cappedDeprecation) Generate(ctx context.Context, budgets disruption.BudgetsLeft, candidates ...*disruption.Candidate) ([]*disruption.Move, error) {
-	for _, c := range candidates {
-		if budgets.Covers([]*disruption.Candidate{c}, d.BudgetReason()) != nil {
-			continue
-		}
-		results, _, err := disruption.SimulateSchedulingWithReservedFallback(ctx, d.Reader(), c, false, disruption.SimulationOptions{})
-		if err != nil {
-			return nil, err
-		}
-		if !results.AllNonPendingPodsScheduled() || len(results.NewNodeClaims) == 0 {
-			continue
-		}
-		if d.pin {
-			lo.ForEach(results.NewNodeClaims, func(nc *pscheduling.NodeClaim, _ int) { disruption.PinToSpot(nc) })
-		}
-		d.cheapest, d.most = disruption.CheapestLaunchCost(results.NewNodeClaims), disruption.MaxLaunchCost(results.NewNodeClaims)
-		if d.most > 1.1*c.Price {
-			continue
-		}
-		launches := lo.Map(results.NewNodeClaims, func(nc *pscheduling.NodeClaim, _ int) *disruption.Replacement {
-			return &disruption.Replacement{NodeClaim: nc}
-		})
-		return []*disruption.Move{newDeprecationMove(&d.deprecation, c, launches, results)}, nil
+func (d *cappedDeprecation) Facts() planner.Facts {
+	f := d.deprecation.Facts()
+	f.Checks = []planner.Check{{Name: "price-cap", Run: func(_ context.Context, _ *planner.Reader, m *planner.Move) error {
+		return d.priceCap(m)
+	}}}
+	return f
+}
+
+// priceCap is the rule: the most the move's launches can cost is at most 110% of what its sources cost.
+func (d *cappedDeprecation) priceCap(m *planner.Move) error {
+	launches := lo.Map(m.Launches(), func(l *planner.Launch, _ int) *pscheduling.NodeClaim { return l.NodeClaim })
+	d.cheapest = lo.SumBy(launches, planner.CheapestLaunchPrice)
+	d.most = lo.SumBy(launches, planner.MaxLaunchPrice)
+	if limit := 1.1 * planner.SumPrice(m.Sources()); d.most > limit {
+		return planner.Fail("the replacement can cost %.2f, more than %.2f", d.most, limit)
 	}
-	return nil, nil
+	return nil
+}
+
+func (d *cappedDeprecation) Generate(ctx context.Context, p *planner.Plan, candidates []*planner.Candidate) error {
+	for _, c := range candidates {
+		if !p.Allows(ctx, c) {
+			continue
+		}
+		sim, err := p.Simulate(ctx, []*planner.Candidate{c})
+		if err != nil {
+			return err
+		}
+		if !sim.AllPlaced() || len(sim.NewNodeClaims()) == 0 {
+			continue
+		}
+		var opts []planner.MoveOption
+		if d.pin {
+			capped, err := lo.MapErr(sim.NewNodeClaims(), func(nc *pscheduling.NodeClaim, _ int) (*pscheduling.NodeClaim, error) {
+				return planner.CapLaunchPrice(nc, 1.1*c.Price)
+			})
+			if err != nil {
+				continue
+			}
+			opts = append(opts, planner.Launching(capped...))
+		}
+		// Add runs the method's checks, the price cap among them.
+		if p.Add(ctx, sim.Move(opts...)) {
+			return nil
+		}
+	}
+	return nil
 }
 
 var _ = Describe("A replacement price cap", func() {
@@ -123,26 +147,28 @@ var _ = Describe("A replacement price cap", func() {
 		ExpectManualBinding(ctx, env.Client, pod, node)
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nc})
 
-		method = &cappedDeprecation{deprecation: deprecation{Checks: disruption.NewChecks(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost)}}
+		method = &cappedDeprecation{}
 	})
 
 	It("refuses a replacement that is cheap on spot but over the cap on on-demand", Label("P4.8"), func() {
-		controller = newController(env.Client, prov, queue, false, method)
+		controller = newPlannerController(method)
+		disruptionController = controller
 		ExpectSingletonReconciled(ctx, controller)
-		Expect(queue.GetMoves()).To(BeEmpty())
+		Expect(steps().Moves()).To(BeEmpty())
 		// Savings see the spot price, but the launch can fall back to on-demand, so the rule sees that.
 		Expect(method.cheapest).To(BeNumerically("~", 0.4))
 		Expect(method.most).To(BeNumerically("~", 1.5))
 	})
 	It("accepts it once pinned to spot, so the price the rule checked is the most the launch can cost", Label("P4.8", "P4.9"), func() {
 		method.pin = true
-		controller = newController(env.Client, prov, queue, false, method)
+		controller = newPlannerController(method)
+		disruptionController = controller
 		ExpectSingletonReconciled(ctx, controller)
-		moves := queue.GetMoves()
+		moves := steps().Moves()
 		Expect(moves).To(HaveLen(1))
 		launch := moves[0].Launches()[0].NodeClaim
 		Expect(launch.Requirements.Get(v1.CapacityTypeLabelKey).Values()).To(ConsistOf(v1.CapacityTypeSpot))
-		Expect(disruption.MaxLaunchPrice(launch)).To(BeNumerically("~", 0.4))
+		Expect(planner.MaxLaunchPrice(launch)).To(BeNumerically("~", 0.4))
 		Expect(moves[0].Savings()).To(BeNumerically("~", 0.6))
 	})
 })

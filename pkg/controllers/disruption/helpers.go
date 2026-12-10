@@ -528,8 +528,8 @@ func awaitsTransientCapacity(ctx context.Context, cloudProvider cloudprovider.Cl
 	return false
 }
 
-// holdsOfferedReservation reports whether the candidate holds a slot in a reservation that's still offered, so
+// holdsOfferedReservation reports whether a node of the capacity type and reservation ID holds a slot in a reservation that's still offered, so
 // terminating it frees a slot its refill can launch into.
-func holdsOfferedReservation(c *Candidate, offered sets.Set[string]) bool {
-	return c.capacityType == v1.CapacityTypeReserved && offered.Has(c.Labels()[cloudprovider.ReservationIDLabel])
+func holdsOfferedReservation(capacityType, reservationID string, offered sets.Set[string]) bool {
+	return capacityType == v1.CapacityTypeReserved && offered.Has(reservationID)
 }

@@ -52,6 +52,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/state/cost"
+	"sigs.k8s.io/karpenter/pkg/state/nodepoolbackoff"
 	nodepoolutils "sigs.k8s.io/karpenter/pkg/utils/nodepool"
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 )
@@ -122,7 +123,7 @@ func NewController(ctx context.Context, clk clock.Clock, kubeClient client.Clien
 	}
 	return &Controller{
 		executor:      o.executor,
-		rounds:        lo.FromPtrOr(o.rounds, NewRounds(cluster)),
+		rounds:        lo.FromPtrOr(o.rounds, NewRounds(cluster, queue.backoff)),
 		memory:        planner.NewMemory(),
 		opts:          lo.FromPtrOr(o.opts, planner.DefaultOptions()),
 		queue:         queue,
@@ -140,9 +141,15 @@ func NewController(ctx context.Context, clk clock.Clock, kubeClient client.Clien
 
 // NewRounds are the methods ported to the planner, in the rounds they generate in. The first round's moves start
 // executing as soon as it is generated; the second round generates meanwhile, against what the first leaves.
-// methodOpts apply to the consolidation methods.
-func NewRounds(cluster *state.Cluster, methodOpts ...option.Function[MethodOptions]) planner.Rounds {
+// Drift and static drift share the NodePools' drift back-off, backoff. methodOpts apply to emptiness and the
+// consolidation methods.
+func NewRounds(cluster *state.Cluster, backoff *nodepoolbackoff.State, methodOpts ...option.Function[MethodOptions]) planner.Rounds {
+	driftBackoff := NewDriftBackoff(backoff)
 	return planner.Rounds{First: []planner.Method{
+		// Replace the drifted nodes of static NodePools,
+		NewStaticDrift(driftBackoff),
+		// and those of other NodePools.
+		NewDrift(driftBackoff),
 		// Delete empty nodes across all consolidation policies (WhenEmpty, WhenEmptyOrUnderutilized, Balanced).
 		NewEmptiness(cluster, methodOpts...),
 	}, Second: []planner.Method{
@@ -165,12 +172,7 @@ func NewMethods(ctx context.Context, clk clock.Clock, cluster *state.Cluster, ku
 	if options.FromContext(ctx).FeatureGates.NodeRepair && !options.FromContext(ctx).LegacyNodeRepair {
 		methods = append(methods, NewRepair(c))
 	}
-	return append(methods, []Method{
-		// Terminate and create replacement for drifted NodeClaims in Static NodePool
-		NewStaticDrift(cluster, provisioner, cp, recorder, queue.backoff),
-		// Terminate any NodeClaims that have drifted from provisioning specifications, allowing the pods to reschedule.
-		NewDrift(kubeClient, cluster, provisioner, recorder, clk, queue.backoff),
-	}...)
+	return methods
 }
 
 // Executor is the executor the planner pass runs its moves on.
@@ -240,7 +242,7 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 		return reconciler.Result{RequeueAfter: time.Second}, nil
 	}
 
-	clearUndriftedNodePoolBackoffs(ctx, c.cluster, c.queue.backoff)
+	NewDriftBackoff(c.queue.backoff).ClearUndrifted(ctx, c.cluster)
 
 	// The planner pass runs the ported methods' moves.
 	res, err := planner.NewPass(c.executor.Reader(), c.recorder, c.memory).Run(ctx, c.executor, c.rounds, c.opts)

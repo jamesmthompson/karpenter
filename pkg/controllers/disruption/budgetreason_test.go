@@ -28,7 +28,7 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
-	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
@@ -44,40 +44,35 @@ const deprecatedReason v1.DisruptionReason = "Deprecated"
 
 // deprecation is a test-only method that replaces nodes labelled deprecatedLabel, as drift replaces drifted nodes. It
 // reports under its own reason and counts against the Drifted budgets.
-type deprecation struct {
-	disruption.Checks
+type deprecation struct{}
+
+func (d *deprecation) Facts() planner.Facts {
+	return planner.Facts{Reason: deprecatedReason, BudgetReason: v1.DisruptionReasonDrifted, Class: planner.Eventual, Priority: planner.PriorityDrift}
 }
 
-func (d *deprecation) Reason() v1.DisruptionReason       { return deprecatedReason }
-func (d *deprecation) BudgetReason() v1.DisruptionReason { return v1.DisruptionReasonDrifted }
-func (d *deprecation) Class() string                     { return disruption.EventualDisruptionClass }
-func (d *deprecation) ConsolidationType() string         { return "" }
-func (d *deprecation) Priority() disruption.Priority     { return disruption.PriorityDrift }
-func (d *deprecation) Delay() time.Duration              { return 0 }
-
-func (d *deprecation) ShouldDisrupt(_ context.Context, c *disruption.Candidate) bool {
-	return c.Labels()[deprecatedLabel] == "true"
+func (d *deprecation) ShouldDisrupt(_ context.Context, c *planner.Candidate) (bool, string) {
+	return c.Labels()[deprecatedLabel] == "true", ""
 }
 
-func (d *deprecation) Generate(ctx context.Context, budgets disruption.BudgetsLeft, candidates ...*disruption.Candidate) ([]*disruption.Move, error) {
+// Generate adds a move for the first deprecated node the budget covers whose pods all fit: the move has only the
+// checks its actions require.
+func (d *deprecation) Generate(ctx context.Context, p *planner.Plan, candidates []*planner.Candidate) error {
 	for _, c := range candidates {
-		if budgets.Covers([]*disruption.Candidate{c}, d.BudgetReason()) != nil {
+		if !p.Allows(ctx, c) {
 			continue
 		}
-		results, _, err := disruption.SimulateSchedulingWithReservedFallback(ctx, d.Reader(), c, false, disruption.SimulationOptions{})
+		sim, err := p.Simulate(ctx, []*planner.Candidate{c})
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if !results.AllNonPendingPodsScheduled() {
+		if !sim.AllPlaced() {
 			continue
 		}
-		launches := make([]*disruption.Replacement, 0, len(results.NewNodeClaims))
-		for _, nc := range results.NewNodeClaims {
-			launches = append(launches, &disruption.Replacement{NodeClaim: nc})
+		if p.Add(ctx, sim.Move()) {
+			return nil
 		}
-		return []*disruption.Move{newDeprecationMove(d, c, launches, results)}, nil
 	}
-	return nil, nil
+	return nil
 }
 
 // deprecatedNodeClaimAndNode is a non-empty node labelled deprecated, not drifted, in nodePool.
@@ -103,8 +98,8 @@ var _ = Describe("A method that shares drift's budget under its own reason", fun
 		driftedNode.Spec.Taints = []corev1.Taint{{Key: "test.karpenter.sh/full", Effect: corev1.TaintEffectNoSchedule}}
 		ExpectApplied(ctx, env.Client, rs, nodePool, driftedNC, driftedNode)
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{driftedNode}, []*v1.NodeClaim{driftedNC})
-		checks := disruption.NewChecks(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost)
-		controller = newController(env.Client, prov, queue, false, &deprecation{Checks: checks})
+		controller = newPlannerController(&deprecation{})
+		disruptionController = controller
 	})
 	apply := func() (*v1.NodeClaim, *corev1.Node) {
 		nc, node, pod := deprecatedNodeClaimAndNode(nodePool.Name, rs)
@@ -119,15 +114,15 @@ var _ = Describe("A method that shares drift's budget under its own reason", fun
 		ExpectApplied(ctx, env.Client, nodePool)
 		apply()
 		ExpectSingletonReconciled(ctx, controller)
-		Expect(queue.GetMoves()).To(BeEmpty())
+		Expect(steps().Moves()).To(BeEmpty())
 	})
 	It("reports under its own reason, and a failed launch doesn't trip drift back-off", Label("P0.5"), func() {
 		nc, _ := apply()
 		ExpectSingletonReconciled(ctx, controller)
-		cmds := queue.GetMoves()
+		cmds := steps().Moves()
 		Expect(cmds).To(HaveLen(1))
-		Expect(cmds[0].Reason()).To(Equal(deprecatedReason))
-		Expect(cmds[0].BudgetReason()).To(Equal(v1.DisruptionReasonDrifted))
+		Expect(cmds[0].Facts.Reason).To(Equal(deprecatedReason))
+		Expect(cmds[0].Facts.Budget()).To(Equal(v1.DisruptionReasonDrifted))
 		Expect(cmds[0].Launches()).To(HaveLen(1))
 
 		// The source's DisruptionReason condition, the decision metric and the events name the method's reason.
@@ -136,7 +131,8 @@ var _ = Describe("A method that shares drift's budget under its own reason", fun
 		ExpectMetricCounterValue(disruption.DecisionsPerformedTotal, 1, map[string]string{
 			"decision": "replace", metrics.ReasonLabel: "deprecated", "consolidation_type": "",
 		})
-		ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
+		// The move waits for its replacement to initialize.
+		ExpectStepReconciled(cmds[0].Sources()[0].NodeClaim)
 		Expect(recorder.DetectedEvent("Launching NodeClaim: Deprecated")).To(BeTrue())
 
 		// The replacement fails to launch: the queue's failure doesn't arm drift's back-off.
@@ -144,8 +140,8 @@ var _ = Describe("A method that shares drift's budget under its own reason", fun
 		Expect(env.Client.Get(ctx, types.NamespacedName{Name: cmds[0].Launches()[0].Name}, replacement)).To(Succeed())
 		ExpectDeleted(ctx, env.Client, replacement)
 		cluster.DeleteNodeClaim(replacement.Name)
-		ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
-		Expect(queue.GetMoves()).To(BeEmpty())
+		ExpectStepsReconciled(cmds[0].Sources()[0].NodeClaim)
+		Expect(steps().Moves()).To(BeEmpty())
 		Expect(nodePoolBackoff.IsBackedOff(nodePool)).To(BeFalse())
 		Expect(recorder.Calls(events.DisruptionBackoff)).To(Equal(0))
 	})
@@ -153,20 +149,15 @@ var _ = Describe("A method that shares drift's budget under its own reason", fun
 		apply()
 		Expect(nodePoolBackoff.Fail(nodePool, env.Clock.Now())).To(BeTrue())
 		ExpectSingletonReconciled(ctx, controller)
-		cmds := queue.GetMoves()
+		cmds := steps().Moves()
 		Expect(cmds).To(HaveLen(1))
 		Expect(cmds[0].Launches()).To(HaveLen(1))
 
-		ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-		ExpectQueueReconciled(cmds[0].Sources()[0].NodeClaim)
-		Expect(queue.GetMoves()).To(BeEmpty())
+		ExpectMakeMoveLaunchesReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
+		ExpectStepsReconciled(cmds[0].Sources()[0].NodeClaim)
+		Expect(steps().Moves()).To(BeEmpty())
 		level, _, backedOff := nodePoolBackoff.GetBackoff(nodePool)
 		Expect(backedOff).To(BeTrue())
 		Expect(level).To(Equal(1))
 	})
 })
-
-// newDeprecationMove builds the method's move for c. It has only the checks its actions require.
-func newDeprecationMove(d *deprecation, c *disruption.Candidate, launches []*disruption.Replacement, results pscheduling.Results) *disruption.Move {
-	return d.NewMove(d, d.ShouldDisrupt, nil, []*disruption.Candidate{c}, launches, results, "")
-}

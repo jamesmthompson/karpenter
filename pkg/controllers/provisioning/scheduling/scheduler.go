@@ -994,12 +994,12 @@ func (s *Scheduler) isDaemonPodCompatibleWithNode(p *corev1.Pod, taints []corev1
 }
 
 // poolUsage is what counts against a NodePool's limits in this simulation, the one formula for it: what cluster state
-// counts against the NodePool (Cluster.NodePoolResourcesFor, the capacity of every node not marked for deletion) less
-// the nodes the simulation leaves out (LeavingOut). Provisioner.Create checks the same usage, with nothing left out.
+// counts against the NodePool (Cluster.NodePoolResourcesFor, the capacity of every node not deleted) less the nodes
+// the simulation leaves out (LeavingOut). Provisioner.Create checks the same usage, with nothing left out.
 func (s *Scheduler) poolUsage(pool string) corev1.ResourceList {
 	usage := s.cluster.NodePoolResourcesFor(pool)
 	for _, id := range s.leftOut {
-		if n := s.cluster.Node(id); n != nil && !n.MarkedForDeletion() && n.Labels()[v1.NodePoolLabelKey] == pool {
+		if n := s.cluster.Node(id); n != nil && !n.Deleted() && n.Labels()[v1.NodePoolLabelKey] == pool {
 			usage = resources.Subtract(usage, n.Capacity())
 		}
 	}

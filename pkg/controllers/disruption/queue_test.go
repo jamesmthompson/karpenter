@@ -104,7 +104,7 @@ var _ = Describe("Queue", func() {
 
 			stateNode := ExpectStateNodeExists(cluster, node1)
 			cmd := &disruption.Command{
-				Method:            disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
+				Method:            upstreamDrift{},
 				CreationTimestamp: env.Clock.Now(),
 				ID:                uuid.New(),
 				Results:           scheduling.Results{},
@@ -138,7 +138,7 @@ var _ = Describe("Queue", func() {
 			}
 
 			cmd := &disruption.Command{
-				Method:            disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
+				Method:            upstreamDrift{},
 				CreationTimestamp: env.Clock.Now(),
 				ID:                uuid.New(),
 				Results:           scheduling.Results{},
@@ -163,7 +163,7 @@ var _ = Describe("Queue", func() {
 			}
 
 			cmd := &disruption.Command{
-				Method:            disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
+				Method:            upstreamDrift{},
 				CreationTimestamp: env.Clock.Now(),
 				ID:                uuid.New(),
 				Results:           scheduling.Results{},
@@ -194,7 +194,7 @@ var _ = Describe("Queue", func() {
 			}
 
 			cmd := &disruption.Command{
-				Method:            disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
+				Method:            upstreamDrift{},
 				CreationTimestamp: env.Clock.Now(),
 				ID:                uuid.New(),
 				Results:           scheduling.Results{},
@@ -264,7 +264,7 @@ var _ = Describe("Queue", func() {
 			}
 
 			cmd := &disruption.Command{
-				Method:            disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
+				Method:            upstreamDrift{},
 				CreationTimestamp: env.Clock.Now(),
 				ID:                uuid.New(),
 				Results:           scheduling.Results{},
@@ -317,7 +317,7 @@ var _ = Describe("Queue", func() {
 			}
 
 			cmd := &disruption.Command{
-				Method:            disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
+				Method:            upstreamDrift{},
 				CreationTimestamp: env.Clock.Now(),
 				ID:                uuid.New(),
 				Results:           scheduling.Results{},
@@ -361,7 +361,7 @@ var _ = Describe("Queue", func() {
 			stateNode := ExpectStateNodeExistsForNodeClaim(cluster, nodeClaim1)
 
 			cmd := &disruption.Command{
-				Method:            disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
+				Method:            upstreamDrift{},
 				CreationTimestamp: env.Clock.Now(),
 				ID:                uuid.New(),
 				Results:           scheduling.Results{},
@@ -387,7 +387,7 @@ var _ = Describe("Queue", func() {
 				stateNode := ExpectStateNodeExistsForNodeClaim(cluster, nodeClaim1)
 
 				cmd := &disruption.Command{
-					Method:               disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
+					Method:               upstreamDrift{},
 					CreationTimestamp:    env.Clock.Now(),
 					ID:                   uuid.New(),
 					Results:              scheduling.Results{},
@@ -424,7 +424,7 @@ var _ = Describe("Queue", func() {
 			}}
 
 			cmd := &disruption.Command{
-				Method:            disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
+				Method:            upstreamDrift{},
 				CreationTimestamp: env.Clock.Now(),
 				ID:                uuid.New(),
 				Results:           scheduling.Results{},
@@ -433,7 +433,7 @@ var _ = Describe("Queue", func() {
 			}
 			Expect(queue.StartCommand(ctx, cmd)).To(BeNil())
 			cmd2 := &disruption.Command{
-				Method:            disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
+				Method:            upstreamDrift{},
 				CreationTimestamp: env.Clock.Now(),
 				ID:                uuid.New(),
 				Results:           scheduling.Results{},
@@ -491,7 +491,7 @@ var _ = Describe("Queue", func() {
 				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{NodePoolDriftBackoff: new(true)}}))
 			})
 			driftMethod := func() disruption.Method {
-				return disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff)
+				return upstreamDrift{}
 			}
 			// Consolidation runs on the planner; a method of its reason stands for it on this queue.
 			consolidationMethod := func() disruption.Method {
@@ -631,3 +631,15 @@ func (upstreamConsolidation) ComputeCommands(context.Context, map[string]int, ..
 func (upstreamConsolidation) Reason() v1.DisruptionReason { return v1.DisruptionReasonUnderutilized }
 func (upstreamConsolidation) Class() string               { return disruption.GracefulDisruptionClass }
 func (u upstreamConsolidation) ConsolidationType() string { return u.metric }
+
+// upstreamDrift is an upstream method with drift's reason and class, for this queue's specs: drift itself runs on the
+// planner. It generates nothing.
+type upstreamDrift struct{}
+
+func (upstreamDrift) ShouldDisrupt(context.Context, *disruption.Candidate) bool { return false }
+func (upstreamDrift) ComputeCommands(context.Context, map[string]int, ...*disruption.Candidate) ([]disruption.Command, error) {
+	return nil, nil
+}
+func (upstreamDrift) Reason() v1.DisruptionReason { return v1.DisruptionReasonDrifted }
+func (upstreamDrift) Class() string               { return disruption.EventualDisruptionClass }
+func (upstreamDrift) ConsolidationType() string   { return "" }

@@ -129,7 +129,7 @@ func newControllerWithoutPair() *disruption.Controller {
 
 // noWait runs the planner pass's methods with moves that don't wait.
 func noWait() option.Function[disruption.ControllerOptions] {
-	return disruption.WithRounds(disruption.NewRounds(cluster, disruption.WithDelay(0)))
+	return disruption.WithRounds(disruption.NewRounds(cluster, nodePoolBackoff, disruption.WithDelay(0)))
 }
 
 // newRealController is newController with the methods' real validators, and planner moves that wait as the operator's.
@@ -142,7 +142,7 @@ func newRealController(opts ...option.Function[disruption.ControllerOptions]) *d
 // roundsWithoutPair are the planner pass's rounds (NewRounds) without pair consolidation, for specs about how
 // multi-node and single-node consolidation share a pass: pair consolidation finds moves among the same nodes.
 func roundsWithoutPair(opts ...option.Function[disruption.MethodOptions]) planner.Rounds {
-	r := disruption.NewRounds(cluster, opts...)
+	r := disruption.NewRounds(cluster, nodePoolBackoff, opts...)
 	r.Second = lo.Reject(r.Second, func(m planner.Method, _ int) bool { _, ok := m.(*disruption.PairConsolidation); return ok })
 	return r
 }
@@ -206,7 +206,7 @@ func steps() *planner.Steps { return disruptionController.Executor().Steps() }
 
 // plannerMethod returns the planner pass's method of type T (NewRounds), whose moves don't wait.
 func plannerMethod[T planner.Method]() T {
-	rounds := disruption.NewRounds(cluster, disruption.WithDelay(0))
+	rounds := disruption.NewRounds(cluster, nodePoolBackoff, disruption.WithDelay(0))
 	m, ok := lo.Find(slices.Concat(rounds.First, rounds.Second), func(m planner.Method) bool { _, ok := m.(T); return ok })
 	Expect(ok).To(BeTrue())
 	return m.(T)
@@ -246,11 +246,7 @@ func generate(m planner.Method) ([]*planner.Move, error) {
 
 // foundNothing reports whether the planner has marked m as having found nothing: the next pass, run now, skips it.
 func foundNothing(m planner.Method) bool {
-	GinkgoHelper()
-	before := countedMethod(m).n
-	_, err := generate(m)
-	Expect(err).ToNot(HaveOccurred())
-	return countedMethod(m).n == before
+	return passMemory.FoundNothing(countedMethod(m), cluster.ConsolidationState())
 }
 
 // checkMove makes the changes during, then executes a method's move, as a disruption pass does once the move's wait
@@ -2388,7 +2384,7 @@ var _ = Describe("Candidate Filtering", func() {
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 
 		Expect(cluster.DeepCopyNodes()).To(HaveLen(1))
-		cmd := &disruption.Command{Method: disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff), Results: pscheduling.Results{}, Candidates: []*disruption.Candidate{{StateNode: cluster.DeepCopyNodes()[0], NodePool: nodePool}}, Replacements: nil}
+		cmd := &disruption.Command{Method: upstreamDrift{}, Results: pscheduling.Results{}, Candidates: []*disruption.Candidate{{StateNode: cluster.DeepCopyNodes()[0], NodePool: nodePool}}, Replacements: nil}
 		Expect(queue.StartCommand(ctx, cmd))
 
 		_, err := disruption.NewCandidate(ctx, env.Client, recorder, env.Clock, cluster.DeepCopyNodes()[0], pdbLimits, nodePoolMap, nodePoolInstanceTypeMap, queue, disruption.GracefulDisruptionClass)

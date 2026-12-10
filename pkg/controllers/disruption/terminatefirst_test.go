@@ -19,6 +19,7 @@ package disruption_test
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -31,6 +32,7 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
@@ -122,11 +124,11 @@ var _ = Describe("TerminateFirstDrift", func() {
 				},
 			})
 			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
-			staticDriftController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-				disruption.WithMethods(disruption.NewStaticDrift(cluster, prov, cloudProvider, recorder, nodePoolBackoff)), disruption.WithRounds(planner.Rounds{}))
+			staticDriftController = newPlannerController(plannerMethod[*disruption.StaticDrift]())
+			disruptionController = staticDriftController
 		})
 
-		It("issues a delete-only command for a static NodePool at its node limit when TerminateFirstDrift is enabled", func() {
+		It("issues a delete-only command for a static NodePool at its node limit when TerminateFirstDrift is enabled", Label("P4.13"), func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true)}}))
 			// At the node limit (limit == replicas == 1): the pool can't stage a replacement without bursting over the
 			// limit, so terminate-first applies.
@@ -136,14 +138,14 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 			ExpectSingletonReconciled(ctx, staticDriftController)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
-			ExpectMetricCounterValue(disruption.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "drifted", disruption.TerminateFirstReasonDim.Name: string(disruption.TerminateFirstStaticAtLimit)})
-			Expect(cmds[0].Replacements).To(HaveLen(0))
+			Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
+			ExpectMetricCounterValue(planner.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "drifted", disruption.TerminateFirstReasonDim.Name: string(disruption.TerminateFirstStaticAtLimit)})
+			Expect(cmds[0].Launches()).To(HaveLen(0))
 		})
 
-		It("blocks instead of terminating first when the static NodePool at its node limit is NotReady", func() {
+		It("blocks instead of terminating first when the static NodePool at its node limit is NotReady", Label("P3.12", "P4.13"), func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true)}}))
 			nodePool.Spec.Limits = v1.Limits{resources.Node: resource.MustParse("1")}
 			nodePool.StatusConditions().SetFalse(v1.ConditionTypeValidationSucceeded, "NotReady", "NotReady")
@@ -152,11 +154,11 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 			ExpectSingletonReconciled(ctx, staticDriftController)
 
-			Expect(queue.GetCommands()).To(HaveLen(0))
+			Expect(steps().Moves()).To(HaveLen(0))
 			Expect(recorder.DetectedEvent("static NodePool is at its node limit and cannot stage a replacement")).To(BeTrue())
 		})
 
-		It("replaces-first for a static NodePool below its node limit even when TerminateFirstDrift is enabled", func() {
+		It("replaces-first for a static NodePool below its node limit even when TerminateFirstDrift is enabled", Label("P4.13"), func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true)}}))
 			// Below the node limit (limit 2 > replicas 1): the pool can stage a replacement without bursting over the
 			// limit, so it replaces-first rather than terminating first even with the gate on.
@@ -166,10 +168,10 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 			ExpectSingletonReconciled(ctx, staticDriftController)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
-			Expect(cmds[0].Replacements).To(HaveLen(1))
+			Expect(cmds[0].Decision()).To(Equal(planner.ReplaceDecision))
+			Expect(cmds[0].Launches()).To(HaveLen(1))
 		})
 
 		It("replaces-first for a static NodePool when TerminateFirstDrift is disabled", func() {
@@ -179,10 +181,10 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 			ExpectSingletonReconciled(ctx, staticDriftController)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
-			Expect(cmds[0].Replacements).To(HaveLen(1))
+			Expect(cmds[0].Decision()).To(Equal(planner.ReplaceDecision))
+			Expect(cmds[0].Launches()).To(HaveLen(1))
 		})
 
 		// limits.nodes leaves headroom (limit 2 > replicas 1), but a reserved-only template can't launch a replacement
@@ -227,11 +229,11 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 				ExpectSingletonReconciled(ctx, staticDriftController)
 
-				cmds := queue.GetCommands()
+				cmds := steps().Moves()
 				Expect(cmds).To(HaveLen(1))
-				Expect(cmds[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
-				ExpectMetricCounterValue(disruption.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "drifted", disruption.TerminateFirstReasonDim.Name: string(disruption.TerminateFirstNoReservedCapacity)})
-				Expect(cmds[0].Replacements).To(HaveLen(0))
+				Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
+				ExpectMetricCounterValue(planner.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "drifted", disruption.TerminateFirstReasonDim.Name: string(disruption.TerminateFirstNoReservedCapacity)})
+				Expect(cmds[0].Launches()).To(HaveLen(0))
 				// The delete-only path must not hold the limits.nodes slot it never uses.
 				Expect(cluster.NodePoolState.ReserveNodeCount(nodePool.Name, 2, 1)).To(BeEquivalentTo(int64(1)))
 			})
@@ -259,15 +261,15 @@ var _ = Describe("TerminateFirstDrift", func() {
 				ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController,
 					[]*corev1.Node{node, healthyNode}, []*v1.NodeClaim{nodeClaim, healthyNodeClaim})
 				erroring := &instanceTypesErrorCloudProvider{CloudProvider: cloudProvider, nodePools: []string{nodePool.Name}}
-				staticDriftController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-					disruption.WithMethods(disruption.NewStaticDrift(cluster, prov, erroring, recorder, nodePoolBackoff)), disruption.WithRounds(planner.Rounds{}))
+				staticDriftController = newPlannerControllerOn(erroring, plannerMethod[*disruption.StaticDrift]())
+				disruptionController = staticDriftController
 
 				ExpectSingletonReconciled(ctx, staticDriftController)
 
-				cmds := queue.GetCommands()
+				cmds := steps().Moves()
 				Expect(cmds).To(HaveLen(1))
-				Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
-				Expect(cmds[0].Candidates[0].NodeClaim.Name).To(Equal(healthyNodeClaim.Name))
+				Expect(cmds[0].Decision()).To(Equal(planner.ReplaceDecision))
+				Expect(cmds[0].Sources()[0].NodeClaim.Name).To(Equal(healthyNodeClaim.Name))
 			})
 
 			// The on-demand fallback is only temporarily unavailable, so the NodePool waits for it instead of terminating first.
@@ -283,9 +285,9 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 				ExpectSingletonReconciled(ctx, staticDriftController)
 
-				cmds := queue.GetCommands()
+				cmds := steps().Moves()
 				Expect(cmds).To(HaveLen(1))
-				Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
+				Expect(cmds[0].Decision()).To(Equal(planner.ReplaceDecision))
 			})
 
 			It("issues a delete-only command when the template's on-demand offerings are not Compatible", func() {
@@ -301,10 +303,10 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 				ExpectSingletonReconciled(ctx, staticDriftController)
 
-				cmds := queue.GetCommands()
+				cmds := steps().Moves()
 				Expect(cmds).To(HaveLen(1))
-				Expect(cmds[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
-				Expect(cmds[0].Replacements).To(HaveLen(0))
+				Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
+				Expect(cmds[0].Launches()).To(HaveLen(0))
 			})
 
 			// e.g. a zone the type isn't offered in, or the NodeClass has no subnet in.
@@ -324,10 +326,10 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 				ExpectSingletonReconciled(ctx, staticDriftController)
 
-				cmds := queue.GetCommands()
+				cmds := steps().Moves()
 				Expect(cmds).To(HaveLen(1))
-				Expect(cmds[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
-				Expect(cmds[0].Replacements).To(HaveLen(0))
+				Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
+				Expect(cmds[0].Launches()).To(HaveLen(0))
 			})
 
 			// The fake's offerings carry no instance-type label, as on AWS, so only filtering instance types by the template
@@ -351,14 +353,14 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 				ExpectSingletonReconciled(ctx, staticDriftController)
 
-				cmds := queue.GetCommands()
+				cmds := steps().Moves()
 				Expect(cmds).To(HaveLen(1))
-				Expect(cmds[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
+				Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
 			})
 
 			// Candidate order is arbitrary, so with a budget of 1 the one candidate that frees a usable slot must be moved
 			// ahead of those that don't.
-			It("terminates first the candidate holding an offered reservation slot ahead of those that don't", func() {
+			It("terminates first the candidate holding an offered reservation slot ahead of those that don't", Label("P4.13"), func() {
 				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReservedCapacity: new(true), TerminateFirstDrift: new(true)}}))
 				withReservation(0)
 				const unoffered = 20
@@ -388,10 +390,10 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 				ExpectSingletonReconciled(ctx, staticDriftController)
 
-				cmds := queue.GetCommands()
+				cmds := steps().Moves()
 				Expect(cmds).To(HaveLen(1))
-				Expect(cmds[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
-				Expect(cmds[0].Candidates[0].NodeClaim.Name).To(Equal(nodeClaim.Name))
+				Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
+				Expect(cmds[0].Sources()[0].NodeClaim.Name).To(Equal(nodeClaim.Name))
 			})
 
 			// Only a reserved node holds a reservation slot, whatever reservation label it carries, so a NodePool with no
@@ -406,7 +408,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 				ExpectSingletonReconciled(ctx, staticDriftController)
 
-				Expect(queue.GetCommands()).To(HaveLen(0))
+				Expect(steps().Moves()).To(HaveLen(0))
 				Expect(recorder.DetectedEvent("static NodePool's capacity reservations are full and cannot stage a replacement")).To(BeTrue())
 			})
 
@@ -420,7 +422,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 				ExpectSingletonReconciled(ctx, staticDriftController)
 
-				Expect(queue.GetCommands()).To(HaveLen(0))
+				Expect(steps().Moves()).To(HaveLen(0))
 				Expect(recorder.DetectedEvent("static NodePool's capacity reservations are full and cannot stage a replacement")).To(BeTrue())
 			})
 
@@ -432,10 +434,10 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 				ExpectSingletonReconciled(ctx, staticDriftController)
 
-				cmds := queue.GetCommands()
+				cmds := steps().Moves()
 				Expect(cmds).To(HaveLen(1))
-				Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
-				Expect(cmds[0].Replacements).To(HaveLen(1))
+				Expect(cmds[0].Decision()).To(Equal(planner.ReplaceDecision))
+				Expect(cmds[0].Launches()).To(HaveLen(1))
 			})
 
 			It("replaces-first regardless of the reservation when TerminateFirstDrift is disabled", func() {
@@ -446,10 +448,10 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 				ExpectSingletonReconciled(ctx, staticDriftController)
 
-				cmds := queue.GetCommands()
+				cmds := steps().Moves()
 				Expect(cmds).To(HaveLen(1))
-				Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
-				Expect(cmds[0].Replacements).To(HaveLen(1))
+				Expect(cmds[0].Decision()).To(Equal(planner.ReplaceDecision))
+				Expect(cmds[0].Launches()).To(HaveLen(1))
 			})
 
 			// A non-reserved candidate frees no reservation slot, so terminating it first wouldn't let the refill launch.
@@ -473,10 +475,10 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 				ExpectSingletonReconciled(ctx, staticDriftController)
 
-				cmds := queue.GetCommands()
+				cmds := steps().Moves()
 				Expect(cmds).To(HaveLen(1))
-				Expect(cmds[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
-				Expect(cmds[0].Candidates[0].NodeClaim.Name).To(Equal(nodeClaim.Name))
+				Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
+				Expect(cmds[0].Sources()[0].NodeClaim.Name).To(Equal(nodeClaim.Name))
 				Expect(recorder.Calls(events.DisruptionBlocked)).To(BeNumerically(">", 0))
 			})
 		})
@@ -532,11 +534,11 @@ var _ = Describe("TerminateFirstDrift", func() {
 				},
 			})
 			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
-			driftController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-				disruption.WithMethods(disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff)), disruption.WithRounds(planner.Rounds{}))
+			driftController = newPlannerController(plannerMethod[*disruption.Drift]())
+			disruptionController = driftController
 		}
 
-		It("issues a delete-only command when the reservation is full and there is no fallback", func() {
+		It("issues a delete-only command when the reservation is full and there is no fallback", Label("P3.12", "P4.11"), func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true), ReservedCapacity: new(true)}}))
 			setupReservedOffering(0, true, v1.CapacityTypeReserved) // full but healthy (row 1), reserved-only pool
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
@@ -546,21 +548,51 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 			ExpectSingletonReconciled(ctx, driftController)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
-			ExpectMetricCounterValue(disruption.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "drifted", disruption.TerminateFirstReasonDim.Name: string(disruption.TerminateFirstNoReservedCapacity)})
-			Expect(cmds[0].Replacements).To(HaveLen(0))
-			// The delete-only command must carry the pass-2 (credit-back) Results — that's what Record uses to nominate
-			// existing nodes for the freed pods. Pin the payload (kills the "drop Results" / "return pass-1" mutations):
-			// pass 2 places the pod on the credited reservation as a reserved NodeClaim; pass-1/empty Results would not.
-			Expect(cmds[0].Results.NewNodeClaims).To(HaveLen(1))
-			Expect(cmds[0].Results.NewNodeClaims[0].Requirements.Get(v1.CapacityTypeLabelKey).Has(v1.CapacityTypeReserved)).To(BeTrue())
-			Expect(cmds[0].Results.NewNodeClaims[0].Requirements.Get(cloudprovider.ReservationIDLabel).Has(reservationID)).To(BeTrue())
+			Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
+			ExpectMetricCounterValue(planner.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "drifted", disruption.TerminateFirstReasonDim.Name: string(disruption.TerminateFirstNoReservedCapacity)})
+			Expect(cmds[0].Launches()).To(HaveLen(0))
+			// The delete-only move is built from the pass-2 (credit-back) simulation: pass 2 places the pod on the credited
+			// reservation, a new node, so the move binds it there; pass-1/empty results would leave it unplaced.
+			Expect(newNodeBinds(cmds[0])).ToNot(BeEmpty())
 		})
 
+		It("stops a terminate-first move when a pod on the source can no longer be placed", Label("P3.12"), func() {
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true), ReservedCapacity: new(true)}}))
+			setupReservedOffering(0, true, v1.CapacityTypeReserved) // full but healthy, reserved-only pool
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+			bindReschedulablePod(node)
+			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
+
+			moves := generateMoves(plannerMethod[*disruption.Drift]())
+			Expect(moves).To(HaveLen(1))
+			Expect(moves[0].Decision()).To(Equal(planner.TerminateFirstDecision))
+			// The move's pod is planned onto the slot its source frees, which reactive provisioning refills.
+			Expect(moves[0].Refills).To(HaveLen(1))
+
+			// After planning, a pod that no node can take binds to the source.
+			bindPodTo(node, map[string]string{deviceLabel: "nowhere"})
+			expectStoppedBy(executeMoves(moves...), planner.CheckDestinations, node)
+			ExpectExists(ctx, env.Client, nodeClaim)
+		})
+		It("starts a terminate-first move whose pods still fit the slot its source frees", func() {
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true), ReservedCapacity: new(true)}}))
+			setupReservedOffering(0, true, v1.CapacityTypeReserved) // full but healthy, reserved-only pool
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+			bindReschedulablePod(node)
+			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
+
+			moves := generateMoves(plannerMethod[*disruption.Drift]())
+			Expect(moves).To(HaveLen(1))
+			out := executeMoves(moves...)
+			Expect(out.Stopped).To(BeEmpty())
+			Expect(out.Started).To(HaveLen(1))
+		})
 		// kubectl describe node shows this event, so it should say why the node goes first.
-		It("says why the node goes before its replacement in the termination event", func() {
+		It("says why the node goes before its replacement in the termination event", Label("P0.7", "P3.12"), func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true), ReservedCapacity: new(true)}}))
 			setupReservedOffering(0, true, v1.CapacityTypeReserved) // full but healthy, reserved-only pool
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
@@ -569,16 +601,17 @@ var _ = Describe("TerminateFirstDrift", func() {
 			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
 
 			ExpectSingletonReconciled(ctx, driftController)
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
+			Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
 			recorder.Reset()
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectStepsReconciled(cmds[0].Sources()[0].NodeClaim)
 
 			// The RFC allows a distinct reason or message, so check them together.
+			// The drain publishes its own events on the node too; this is the one saying the node is disrupted.
 			nodeEvents := lo.FilterMap(recorder.Events(), func(e events.Event, _ int) (string, bool) {
 				_, onNode := e.InvolvedObject.(*corev1.Node)
-				return e.Reason + ": " + e.Message, onNode
+				return e.Reason + ": " + e.Message, onNode && strings.HasPrefix(e.Message, "Disrupting")
 			})
 			Expect(nodeEvents).To(HaveLen(1))
 			// A replace-first drift gets this event.
@@ -599,7 +632,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
 
 			ExpectSingletonReconciled(ctx, driftController)
-			Expect(queue.GetCommands()).To(HaveLen(0))
+			Expect(steps().Moves()).To(HaveLen(0))
 			Expect(recorder.Calls(events.DisruptionBlocked)).To(BeNumerically(">", 0)) // the candidate is reported Blocked, not silently skipped
 		})
 
@@ -615,7 +648,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 			// The offering is unavailable, so the simulation can't stage a reserved replacement and drift is Blocked.
 			// Freeing the candidate's slot wouldn't fix an expiring/ICE'd reservation, so we must NOT terminate-first.
-			Expect(queue.GetCommands()).To(HaveLen(0))
+			Expect(steps().Moves()).To(HaveLen(0))
 			Expect(recorder.Calls(events.DisruptionBlocked)).To(BeNumerically(">", 0)) // the candidate is reported Blocked, not silently skipped
 		})
 
@@ -633,7 +666,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 			// yields a phantom reserved-only replacement — it can't stage a replacement, so drift is Blocked and issues
 			// no command (matching upstream behavior for a full reserved-only node). Terminate-first is exactly what
 			// unblocks this case, and it's gated off here.
-			Expect(queue.GetCommands()).To(HaveLen(0))
+			Expect(steps().Moves()).To(HaveLen(0))
 			Expect(recorder.Calls(events.DisruptionBlocked)).To(BeNumerically(">", 0)) // the candidate is reported Blocked, not silently skipped
 		})
 
@@ -647,10 +680,10 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 			ExpectSingletonReconciled(ctx, driftController)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
-			Expect(cmds[0].Replacements).To(HaveLen(1))
+			Expect(cmds[0].Decision()).To(Equal(planner.ReplaceDecision))
+			Expect(cmds[0].Launches()).To(HaveLen(1))
 		})
 
 		DescribeTable("a full reservation with unavailable on-demand offerings",
@@ -675,17 +708,16 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 				ExpectSingletonReconciled(ctx, driftController)
 
-				cmds := queue.GetCommands()
+				cmds := steps().Moves()
 				if !terminateFirst {
 					Expect(cmds).To(HaveLen(0))
 					Expect(recorder.Calls(events.DisruptionBlocked)).To(BeNumerically(">", 0))
 					return
 				}
 				Expect(cmds).To(HaveLen(1))
-				Expect(cmds[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
-				Expect(cmds[0].Replacements).To(HaveLen(0))
-				Expect(cmds[0].Results.NewNodeClaims).To(HaveLen(1))
-				Expect(cmds[0].Results.NewNodeClaims[0].Requirements.Get(cloudprovider.ReservationIDLabel).Has(reservationID)).To(BeTrue())
+				Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
+				Expect(cmds[0].Launches()).To(HaveLen(0))
+				Expect(newNodeBinds(cmds[0])).ToNot(BeEmpty())
 			},
 			Entry("waits when on-demand is transiently unavailable", func() {}, nil, false),
 			Entry("terminates first when on-demand is not Compatible", func() {
@@ -727,7 +759,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 			ExpectSingletonReconciled(ctx, driftController)
 
-			Expect(queue.GetCommands()).To(HaveLen(0))
+			Expect(steps().Moves()).To(HaveLen(0))
 			Expect(recorder.Calls(events.DisruptionBlocked)).To(BeNumerically(">", 0))
 		})
 
@@ -748,9 +780,9 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 			ExpectSingletonReconciled(ctx, driftController)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
+			Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
 		})
 
 		It("replaces-first when the reservation still has a spare slot", func() {
@@ -763,9 +795,9 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 			ExpectSingletonReconciled(ctx, driftController)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
+			Expect(cmds[0].Decision()).To(Equal(planner.ReplaceDecision))
 		})
 
 		// Two weighted NodePools — reserved-only NP1 (higher weight) + on-demand NP2 (lower weight). Drift of the NP1
@@ -794,13 +826,13 @@ var _ = Describe("TerminateFirstDrift", func() {
 			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
 
 			ExpectSingletonReconciled(ctx, driftController)
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			// Pass 1 (RequireReservedCapacity): NP1's full reservation doesn't satisfy the pod, so it falls through to
 			// the lower-weight on-demand NP2 and we replace-first there — no terminate-first when the pool can grow
 			// elsewhere.
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
-			Expect(cmds[0].Replacements[0].Requirements.Get(v1.CapacityTypeLabelKey).Has(v1.CapacityTypeOnDemand)).To(BeTrue())
+			Expect(cmds[0].Decision()).To(Equal(planner.ReplaceDecision))
+			Expect(cmds[0].Launches()[0].Requirements.Get(v1.CapacityTypeLabelKey).Has(v1.CapacityTypeOnDemand)).To(BeTrue())
 		})
 
 		It("weighted: an unavailable reserved NodePool replaces-first onto a lower-weight on-demand NodePool", func() {
@@ -813,12 +845,59 @@ var _ = Describe("TerminateFirstDrift", func() {
 			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
 
 			ExpectSingletonReconciled(ctx, driftController)
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			// NP1's reserved offering is unavailable (skipped entirely), so NP1 can't host the pod and it falls through
 			// to the lower-weight OD NP2 -> replace-first with an on-demand replacement.
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
-			Expect(cmds[0].Replacements[0].Requirements.Get(v1.CapacityTypeLabelKey).Has(v1.CapacityTypeOnDemand)).To(BeTrue())
+			Expect(cmds[0].Decision()).To(Equal(planner.ReplaceDecision))
+			Expect(cmds[0].Launches()[0].Requirements.Get(v1.CapacityTypeLabelKey).Has(v1.CapacityTypeOnDemand)).To(BeTrue())
 		})
 	})
 })
+
+// newPlannerControllerOn is newPlannerController with the planner reading cp as the cloud provider.
+func newPlannerControllerOn(cp cloudprovider.CloudProvider, methods ...planner.Method) *disruption.Controller {
+	evictionQueue = terminator.NewQueue(env.Clock, env.Client, recorder)
+	clients := plannerClients(env.Clock)
+	clients.CloudProvider = cp
+	return disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
+		disruption.WithMethods(), disruption.WithExecutor(planner.Install(clients, recorder)), disruption.WithRounds(planner.Rounds{Second: methods}))
+}
+
+// deviceLabel is a node label no node has, for a pod that no node can take.
+const deviceLabel = "example.com/device"
+
+// generateMoves runs the method in a pass of its own (generate) and returns its moves.
+func generateMoves(m planner.Method) []*planner.Move {
+	GinkgoHelper()
+	moves, err := generate(m)
+	Expect(err).ToNot(HaveOccurred())
+	return moves
+}
+
+// executeMoves runs moves through the disruption controller's executor, as the planner does.
+func executeMoves(moves ...*planner.Move) planner.Result {
+	return disruptionController.Executor().Execute(ctx, moves)
+}
+
+// expectStoppedBy expects each of the result's moves stopped, by check, and its sources untainted.
+func expectStoppedBy(out planner.Result, check string, nodes ...*corev1.Node) {
+	GinkgoHelper()
+	Expect(out.Started).To(BeEmpty())
+	Expect(out.Failed).To(BeEmpty())
+	Expect(out.Stopped).ToNot(BeEmpty())
+	for m, err := range out.Stopped {
+		Expect(planner.StoppedBy(err)).To(Equal(check), "%s: %v", m, err)
+	}
+	for _, n := range nodes {
+		n = ExpectExists(ctx, env.Client, n)
+		Expect(lo.ContainsBy(n.Spec.Taints, func(t corev1.Taint) bool { return t.MatchTaint(&v1.DisruptedNoScheduleTaint) })).To(BeFalse())
+	}
+}
+
+// newNodeBinds are the names of the pods the move binds to a new node.
+func newNodeBinds(m *planner.Move) []string {
+	return lo.FilterMap(m.Of(planner.BindPod), func(a planner.Action, _ int) (string, bool) {
+		return a.Pod.Name, planner.IsNewNode(a.Node)
+	})
+}

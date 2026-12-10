@@ -31,6 +31,7 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/termination"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
@@ -107,7 +108,7 @@ var _ = Describe("Drift back-off", func() {
 		ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{NodePoolDriftBackoff: new(true)}}))
 	})
 	Context("Selection", func() {
-		It("skips a backed-off NodePool's candidates and services a healthy NodePool instead", func() {
+		It("skips a backed-off NodePool's candidates and services a healthy NodePool instead", Label("P0.7", "P2.25"), func() {
 			backedOff := backoffNodePool()
 			healthy := backoffNodePool()
 			// The backed-off pool's candidate is the oldest, so absent back-off it would be selected first.
@@ -123,10 +124,10 @@ var _ = Describe("Drift back-off", func() {
 
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Candidates).To(HaveLen(1))
-			Expect(cmds[0].Candidates[0].NodePool.Name).To(Equal(healthy.Name))
+			Expect(cmds[0].Sources()).To(HaveLen(1))
+			Expect(cmds[0].Sources()[0].NodePool.Name).To(Equal(healthy.Name))
 			// A back-off skip event should have been surfaced for the backed-off pool.
 			Expect(recorder.Calls(events.DisruptionBackoff)).To(BeNumerically(">=", 1))
 		})
@@ -145,9 +146,9 @@ var _ = Describe("Drift back-off", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{NodePoolDriftBackoff: new(false)}}))
 			ExpectSingletonReconciled(ctx, disruptionController)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Candidates[0].NodePool.Name).To(Equal(backedOff.Name))
+			Expect(cmds[0].Sources()[0].NodePool.Name).To(Equal(backedOff.Name))
 		})
 		It("registers a zero-valued back-off counter for a healthy NodePool with drift candidates", func() {
 			nodePool := backoffNodePool()
@@ -159,7 +160,7 @@ var _ = Describe("Drift back-off", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 			ExpectMetricCounterValue(disruption.DriftBackoffsTotal, 0, map[string]string{metrics.NodePoolLabel: nodePool.Name})
 		})
-		It("becomes eligible again once the back-off window elapses", func() {
+		It("becomes eligible again once the back-off window elapses", Label("P5.10", "P6.8"), func() {
 			nodePool := backoffNodePool()
 			nc, node, _ := driftedNodeClaimAndNode(nodePool.Name, -time.Hour, nil)
 			ExpectApplied(ctx, env.Client, nodePool, nc, node)
@@ -170,18 +171,18 @@ var _ = Describe("Drift back-off", func() {
 
 			// While backed off, drift produces no command for the pool.
 			ExpectSingletonReconciled(ctx, disruptionController)
-			Expect(queue.GetCommands()).To(HaveLen(0))
+			Expect(steps().Moves()).To(HaveLen(0))
 
 			// The default back-off window is <= 1m; step past it and the pool is serviceable again.
 			env.Clock.Step(2 * time.Minute)
 			Expect(nodePoolBackoff.IsBackedOff(nodePool)).To(BeFalse())
 
 			ExpectSingletonReconciled(ctx, disruptionController)
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Candidates[0].NodePool.Name).To(Equal(nodePool.Name))
+			Expect(cmds[0].Sources()[0].NodePool.Name).To(Equal(nodePool.Name))
 		})
-		It("resets back-off and level when a NodePool becomes un-drifted", func() {
+		It("resets back-off and level when a NodePool becomes un-drifted", Label("P5.10"), func() {
 			nodePool := backoffNodePool()
 			nc, node, _ := driftedNodeClaimAndNode(nodePool.Name, -time.Hour, nil)
 			ExpectApplied(ctx, env.Client, nodePool, nc, node)
@@ -207,7 +208,7 @@ var _ = Describe("Drift back-off", func() {
 		})
 	})
 	Context("Starvation regression", func() {
-		It("lets a younger NodePool progress after the oldest pool's replacement fails unrecoverably", func() {
+		It("lets a younger NodePool progress after the oldest pool's replacement fails unrecoverably", Label("P5.10", "P6.8"), func() {
 			rs := test.ReplicaSet()
 			ExpectApplied(ctx, env.Client, rs)
 
@@ -224,29 +225,134 @@ var _ = Describe("Drift back-off", func() {
 
 			// Pass 1: the oldest (stuck) pool is selected and a replacement is launched.
 			ExpectSingletonReconciled(ctx, disruptionController)
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Candidates[0].NodePool.Name).To(Equal(stuck.Name))
-			Expect(cmds[0].Replacements).To(HaveLen(1))
+			Expect(cmds[0].Sources()[0].NodePool.Name).To(Equal(stuck.Name))
+			Expect(cmds[0].Launches()).To(HaveLen(1))
 
 			// Simulate an ICE: the replacement NodeClaim is deleted before it initializes. The queue
 			// observes this as an unrecoverable failure, which arms back-off for the stuck pool and
 			// returns its candidate to the pool unchanged.
-			replacementName := cmds[0].Replacements[0].Name
+			replacementName := cmds[0].Launches()[0].Name
 			replacementNC := &v1.NodeClaim{}
 			Expect(env.Client.Get(ctx, types.NamespacedName{Name: replacementName}, replacementNC)).To(Succeed())
 			ExpectDeleted(ctx, env.Client, replacementNC)
 			cluster.DeleteNodeClaim(replacementName)
 
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectStepsReconciled(cmds[0].Sources()[0].NodeClaim)
 			Expect(nodePoolBackoff.IsBackedOff(stuck)).To(BeTrue())
 			ExpectExists(ctx, env.Client, stuckNC)
 
 			// Pass 2: the stuck pool is skipped, so the younger healthy pool finally makes progress.
 			ExpectSingletonReconciled(ctx, disruptionController)
-			cmds = queue.GetCommands()
+			cmds = steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Candidates[0].NodePool.Name).To(Equal(healthy.Name))
+			Expect(cmds[0].Sources()[0].NodePool.Name).To(Equal(healthy.Name))
+		})
+	})
+
+	// Back-off is for drift replacements that fail to launch. A move stopped for another reason doesn't arm it.
+	Context("Stops that are not launch failures", Label("P7.8"), func() {
+		It("doesn't back off when a pod with do-not-disrupt stops the drain", func() {
+			rs := test.ReplicaSet()
+			ExpectApplied(ctx, env.Client, rs)
+			np := backoffNodePool()
+			nc, node, pod := driftedNodeClaimAndNode(np.Name, -time.Hour, rs)
+			ExpectApplied(ctx, env.Client, np, nc, node, pod)
+			ExpectManualBinding(ctx, env.Client, pod, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nc})
+			ExpectSingletonReconciled(ctx, disruptionController)
+			cmds := steps().Moves()
+			Expect(cmds).To(HaveLen(1))
+			ExpectMakeMoveLaunchesReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
+			env.Clock.Step(termination.MinDrainTime)
+			ExpectStepReconciled(nc)
+			Expect(drainStarted(nc)).To(BeTrue())
+
+			blocked := test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{v1.DoNotDisruptAnnotationKey: "true"}}})
+			ExpectApplied(ctx, env.Client, blocked)
+			ExpectManualBinding(ctx, env.Client, blocked, node)
+			ExpectStepReconciled(nc)
+			Expect(steps().Moves()).To(BeEmpty())
+			Expect(nodePoolBackoff.IsBackedOff(np)).To(BeFalse())
+		})
+		It("doesn't back off when an empty drifted node gets a pod before it is removed", func() {
+			np := backoffNodePool()
+			nc, node, _ := driftedNodeClaimAndNode(np.Name, -time.Hour, nil)
+			ExpectApplied(ctx, env.Client, np, nc, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nc})
+			ExpectSingletonReconciled(ctx, disruptionController)
+			cmds := steps().Moves()
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].Launches()).To(BeEmpty())
+
+			// kube-scheduler bound a pod before it saw the taint.
+			late := bindPodTo(node, nil)
+			ExpectPodsStateUpdated(late)
+			env.Clock.Step(termination.MinDrainTime)
+			ExpectStepReconciled(nc)
+			Expect(steps().Moves()).To(BeEmpty())
+			Expect(ExpectExists(ctx, env.Client, nc).DeletionTimestamp.IsZero()).To(BeTrue())
+			Expect(nodePoolBackoff.IsBackedOff(np)).To(BeFalse())
+		})
+	})
+	// U-G1: upstream's deferred timeout also turned a move that had just succeeded into a failure. The timeout bounds
+	// only the wait for the replacements.
+	Context("Replacement timeout", func() {
+		It("doesn't fail a move whose replacement initialized just before the timeout", func() {
+			rs := test.ReplicaSet()
+			ExpectApplied(ctx, env.Client, rs)
+			np := backoffNodePool()
+			nc, node, pod := driftedNodeClaimAndNode(np.Name, -time.Hour, rs)
+			// A finalizer keeps the deleted NodeClaim readable, as the termination finalizer does.
+			nc.Finalizers = append(nc.Finalizers, "test/keep")
+			ExpectApplied(ctx, env.Client, np, nc, node, pod)
+			DeferCleanup(func() { ExpectFinalizersRemoved(ctx, env.Client, nc) })
+			ExpectManualBinding(ctx, env.Client, pod, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nc})
+			ExpectSingletonReconciled(ctx, disruptionController)
+			cmds := steps().Moves()
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].Launches()).To(HaveLen(1))
+
+			// The replacement initializes half a second before the timeout; the queue sees it just after.
+			env.Clock.Step(queue.GetMaxRetryDuration() - 500*time.Millisecond)
+			ExpectMakeMoveLaunchesReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
+			env.Clock.Step(time.Second)
+			ExpectStepReconciled(nc)
+			Expect(drainStarted(nc)).To(BeTrue())
+			Expect(steps().Moves()).To(HaveLen(1))
+
+			ExpectStepsReconciled(nc)
+			Expect(steps().Moves()).To(BeEmpty())
+			Expect(ExpectExists(ctx, env.Client, nc).DeletionTimestamp.IsZero()).To(BeFalse())
+			Expect(nodePoolBackoff.IsBackedOff(np)).To(BeFalse())
 		})
 	})
 })
+
+// drainStarted reports whether step 2 has started draining the NodeClaim: it marks it Drained=Unknown, as the
+// termination controller does when it starts a drain.
+func drainStarted(nc *v1.NodeClaim) bool {
+	GinkgoHelper()
+	stored := ExpectExists(ctx, env.Client, nc)
+	return stored.StatusConditions().Get(v1.ConditionTypeDrained) != nil
+}
+
+// bindPodTo binds a ReplicaSet-owned pod that selects nodeSelector to node, and updates cluster state.
+func bindPodTo(node *corev1.Node, nodeSelector map[string]string) *corev1.Pod {
+	rs := test.ReplicaSet()
+	ExpectApplied(ctx, env.Client, rs)
+	Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(rs), rs)).To(Succeed())
+	pod := test.Pod(test.PodOptions{
+		ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: new(true), BlockOwnerDeletion: new(true),
+		}}},
+		NodeSelector:         nodeSelector,
+		ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}},
+	})
+	ExpectApplied(ctx, env.Client, pod)
+	ExpectManualBinding(ctx, env.Client, pod, node)
+	ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
+	return pod
+}

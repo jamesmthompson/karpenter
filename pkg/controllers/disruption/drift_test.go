@@ -27,14 +27,17 @@ import (
 	"github.com/samber/lo"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/test"
@@ -77,7 +80,7 @@ var _ = Describe("Drift", func() {
 		})
 	})
 	Context("Metrics", func() {
-		It("should correctly report eligible drifted nodes", func() {
+		It("should correctly report eligible drifted nodes", Label("P0.8"), func() {
 			eligibleNodesLabels := map[string]string{
 				metrics.ReasonLabel: strings.ToLower(string(v1.DisruptionReasonDrifted)),
 			}
@@ -119,7 +122,7 @@ var _ = Describe("Drift", func() {
 			ExpectApplied(ctx, env.Client, rs)
 			Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(rs), rs)).To(Succeed())
 		})
-		It("should only consider 3 nodes allowed to be disrupted because of budgets", func() {
+		It("should only consider 3 nodes allowed to be disrupted because of budgets", Label("P0.8", "P6.7"), func() {
 			nodeClaims, nodes = test.NodeClaimsAndNodes(numNodes, v1.NodeClaim{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{
@@ -224,9 +227,9 @@ var _ = Describe("Drift", func() {
 				return lo.Contains(nc.Spec.Taints, v1.DisruptedNoScheduleTaint)
 			}))).To(Equal(3))
 			// Execute all commands in the queue, only deleting 3 nodes
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			for _, cmd := range cmds {
-				ExpectObjectReconciled(ctx, env.Client, queue, cmd.Candidates[0].NodeClaim)
+				ExpectStepsReconciled(cmd.Sources()[0].NodeClaim)
 			}
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(7))
 		})
@@ -265,7 +268,7 @@ var _ = Describe("Drift", func() {
 
 			// The reboot still holds the nodepool's only disruption, so the drifted node waits.
 			ExpectSingletonReconciled(ctx, disruptionController)
-			Expect(queue.GetCommands()).To(BeEmpty())
+			Expect(steps().Moves()).To(BeEmpty())
 			Expect(ExpectExists(ctx, env.Client, nodes[1]).Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
 
 			// Once the rebooted node re-initializes, the budget frees up and drift proceeds.
@@ -274,9 +277,9 @@ var _ = Describe("Drift", func() {
 			ExpectApplied(ctx, env.Client, nodes[0])
 			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(nodes[0]))
 			ExpectSingletonReconciled(ctx, disruptionController)
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Candidates[0].NodeClaim.Name).To(Equal(nodeClaims[1].Name))
+			Expect(cmds[0].Sources()[0].NodeClaim.Name).To(Equal(nodeClaims[1].Name))
 			Expect(ExpectExists(ctx, env.Client, nodes[1]).Spec.Taints).To(ContainElement(v1.DisruptedNoScheduleTaint))
 		})
 		It("should respect budgets for multiple nodepools", func() {
@@ -365,10 +368,10 @@ var _ = Describe("Drift", func() {
 			}
 
 			// Delete 10 nodes, 1 node per nodepool, according to their budgets
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(10))
 			for _, cmd := range cmds {
-				ExpectObjectReconciled(ctx, env.Client, queue, cmd.Candidates[0].NodeClaim)
+				ExpectStepsReconciled(cmd.Sources()[0].NodeClaim)
 			}
 			Expect(len(ExpectNodeClaims(ctx, env.Client))).To(Equal(20))
 			// These nodes will disrupt because of Drift instead of Emptiness because they are not marked consolidatable
@@ -392,7 +395,7 @@ var _ = Describe("Drift", func() {
 			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
 			Expect(nodeClaim.StatusConditions().Clear(v1.ConditionTypeConsolidatable)).To(BeNil())
 		})
-		It("should continue to the next drifted node if the first cannot reschedule all pods", func() {
+		It("should continue to the next drifted node if the first cannot reschedule all pods", Label("P2.26"), func() {
 			pod := test.Pod(test.PodOptions{
 				ResourceRequirements: corev1.ResourceRequirements{
 					Requests: corev1.ResourceList{
@@ -439,10 +442,10 @@ var _ = Describe("Drift", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectMakeMoveLaunchesReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
+			ExpectStepsReconciled(cmds[0].Sources()[0].NodeClaim)
 
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim, nodeClaim2)
 
@@ -489,7 +492,7 @@ var _ = Describe("Drift", func() {
 			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(1))
 			ExpectExists(ctx, env.Client, nodeClaim)
 		})
-		It("should delete drifted nodes with the karpenter.sh/do-not-disrupt annotation set to false", func() {
+		It("should delete drifted nodes with the karpenter.sh/do-not-disrupt annotation set to false", Label("P2.12"), func() {
 			node.Annotations = lo.Assign(node.Annotations, map[string]string{v1.DoNotDisruptAnnotationKey: "false"})
 			labels := map[string]string{
 				"app": "test",
@@ -538,7 +541,7 @@ var _ = Describe("Drift", func() {
 			// Process candidates
 			ExpectSingletonReconciled(ctx, disruptionController)
 			// Process the eligible candidate so that the node can be deleted.
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+			ExpectStepsReconciled(nodeClaim)
 			// Cascade any deletion of the nodeClaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 
@@ -615,6 +618,115 @@ var _ = Describe("Drift", func() {
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
 			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(1))
 			ExpectExists(ctx, env.Client, nodeClaim)
+		})
+		Context("Pods whose eviction is blocked", Label("P7.6"), func() {
+			// A drifted NodeClaim with a terminationGracePeriod drains to its deadline, when the pods whose eviction is
+			// blocked are deleted. Drift plans room for those a controller will recreate, and only for those.
+			var rs *appsv1.ReplicaSet
+			var podLabels map[string]string
+			BeforeEach(func() {
+				nodeClaim.Spec.TerminationGracePeriod = &metav1.Duration{Duration: 5 * time.Minute}
+				rs = test.ReplicaSet()
+				ExpectApplied(ctx, env.Client, rs)
+				Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(rs), rs)).To(Succeed())
+				podLabels = map[string]string{"blocked": "true"}
+			})
+			ownedBy := func(apiVersion, kind, name string, uid types.UID) []metav1.OwnerReference {
+				return []metav1.OwnerReference{{APIVersion: apiVersion, Kind: kind, Name: name, UID: uid, Controller: new(true), BlockOwnerDeletion: new(true)}}
+			}
+			// pdbBlocked is a Deployment's pod (through its ReplicaSet) under a PDB that allows no disruptions.
+			pdbBlocked := func() *corev1.Pod {
+				return test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: podLabels,
+					OwnerReferences: ownedBy("apps/v1", "ReplicaSet", rs.Name, rs.UID)}})
+			}
+			budget := func() *policyv1.PodDisruptionBudget {
+				return test.PodDisruptionBudget(test.PDBOptions{Labels: podLabels, MaxUnavailable: fromInt(0)})
+			}
+			// binds are the pods the planned move binds, by UID, to the name of the existing node they are placed on, or ""
+			// on a NodeClaim the move launches.
+			binds := func() map[types.UID]string {
+				moves := steps().Moves()
+				Expect(moves).To(HaveLen(1))
+				out := map[types.UID]string{}
+				for _, a := range moves[0].Of(planner.BindPod) {
+					out[a.Pod.UID] = lo.TernaryF(a.Dest == nil, func() string { return "" }, func() string { return a.Dest.Name() })
+				}
+				return out
+			}
+			It("should size the replacement for a PDB-blocked Deployment pod", func() {
+				pod := pdbBlocked()
+				ExpectApplied(ctx, env.Client, nodeClaim, node, nodePool, pod, budget())
+				ExpectManualBinding(ctx, env.Client, pod, node)
+				ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+
+				ExpectSingletonReconciled(ctx, disruptionController)
+
+				// The pod is deleted at the deadline and recreated: the move launches a replacement with room for it.
+				Expect(binds()).To(HaveKeyWithValue(pod.UID, ""))
+				Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(2))
+			})
+			It("should not plan room for a do-not-disrupt pod owned by a Job", func() {
+				blocked := pdbBlocked()
+				jobPod := test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{
+					Annotations:     map[string]string{v1.DoNotDisruptAnnotationKey: "true"},
+					OwnerReferences: ownedBy("batch/v1", "Job", "job", "job-uid"),
+				}})
+				ExpectApplied(ctx, env.Client, nodeClaim, node, nodePool, blocked, jobPod, budget())
+				ExpectManualBinding(ctx, env.Client, blocked, node)
+				ExpectManualBinding(ctx, env.Client, jobPod, node)
+				ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+
+				ExpectSingletonReconciled(ctx, disruptionController)
+
+				// The Job's pod finishes on its own; only the Deployment's pod gets room.
+				b := binds()
+				Expect(b).To(HaveKeyWithValue(blocked.UID, ""))
+				Expect(b).ToNot(HaveKey(jobPod.UID))
+			})
+			It("should not plan room for a blocked pod with no owner", Label("P7.6"), func() {
+				blocked := pdbBlocked()
+				orphan := test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: podLabels}})
+				ExpectApplied(ctx, env.Client, nodeClaim, node, nodePool, blocked, orphan, budget())
+				ExpectManualBinding(ctx, env.Client, blocked, node)
+				ExpectManualBinding(ctx, env.Client, orphan, node)
+				ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+
+				ExpectSingletonReconciled(ctx, disruptionController)
+
+				// Nothing recreates the pod with no owner, so it needs no new home.
+				b := binds()
+				Expect(b).To(HaveKeyWithValue(blocked.UID, ""))
+				Expect(b).ToNot(HaveKey(orphan.UID))
+			})
+			It("should place a blocked Deployment pod on an existing node with room without launching", func() {
+				nodeClaim2, node2 := test.NodeClaimAndNode(v1.NodeClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							v1.NodePoolLabelKey:            nodePool.Name,
+							corev1.LabelInstanceTypeStable: mostExpensiveInstance.Name,
+							v1.CapacityTypeLabelKey:        mostExpensiveOffering.Requirements.Get(v1.CapacityTypeLabelKey).Any(),
+							corev1.LabelTopologyZone:       mostExpensiveOffering.Requirements.Get(corev1.LabelTopologyZone).Any(),
+						},
+					},
+					Status: v1.NodeClaimStatus{
+						ProviderID: test.RandomProviderID(),
+						Allocatable: map[corev1.ResourceName]resource.Quantity{
+							corev1.ResourceCPU:  resource.MustParse("32"),
+							corev1.ResourcePods: resource.MustParse("100"),
+						},
+					},
+				})
+				pod := pdbBlocked()
+				ExpectApplied(ctx, env.Client, nodeClaim, node, nodeClaim2, node2, nodePool, pod, budget())
+				ExpectManualBinding(ctx, env.Client, pod, node)
+				ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node, node2}, []*v1.NodeClaim{nodeClaim, nodeClaim2})
+
+				ExpectSingletonReconciled(ctx, disruptionController)
+
+				// The move counts the room on node2 for the pod and launches nothing.
+				Expect(binds()).To(HaveKeyWithValue(pod.UID, node2.Name))
+				Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(2))
+			})
 		})
 		It("should not drift nodes with pods that have a duration-based do-not-disrupt annotation that is still active", func() {
 			pod := test.Pod(test.PodOptions{
@@ -695,7 +807,7 @@ var _ = Describe("Drift", func() {
 
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node, node2}, []*v1.NodeClaim{nodeClaim, nodeClaim2})
 			ExpectSingletonReconciled(ctx, disruptionController)
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+			ExpectStepsReconciled(nodeClaim)
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 
 			// Invalid annotation format should not block drift
@@ -750,7 +862,7 @@ var _ = Describe("Drift", func() {
 			// All grace periods expired, drift should now proceed
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(2))
 		})
-		It("should replace drifted nodes", func() {
+		It("should replace drifted nodes", Label("P6.7"), func() {
 			labels := map[string]string{
 				"app": "test",
 			}
@@ -782,10 +894,10 @@ var _ = Describe("Drift", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+			ExpectMakeMoveLaunchesReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
+			ExpectStepsReconciled(nodeClaim)
 
 			// Cascade any deletion of the nodeClaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
@@ -799,7 +911,7 @@ var _ = Describe("Drift", func() {
 			Expect(nodeclaims[0].Name).ToNot(Equal(nodeClaim.Name))
 			Expect(nodes[0].Name).ToNot(Equal(node.Name))
 		})
-		It("should delete drifted nodes", func() {
+		It("should delete drifted nodes", Label("P4.11"), func() {
 			labels := map[string]string{
 				"app": "test",
 			}
@@ -847,7 +959,7 @@ var _ = Describe("Drift", func() {
 			// Process candidates
 			ExpectSingletonReconciled(ctx, disruptionController)
 			// Process the eligible candidate so that the node can be deleted.
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+			ExpectStepsReconciled(nodeClaim)
 			// Cascade any deletion of the nodeClaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 
@@ -864,7 +976,7 @@ var _ = Describe("Drift", func() {
 			// inform cluster state about nodes and nodeclaims
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 			ExpectSingletonReconciled(ctx, disruptionController)
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+			ExpectStepsReconciled(nodeClaim)
 
 			// Cascade any deletion of the nodeClaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
@@ -877,7 +989,7 @@ var _ = Describe("Drift", func() {
 				metrics.ReasonLabel: strings.ToLower(string(v1.DisruptionReasonDrifted)),
 			})
 		})
-		It("should drift empty nodes before non-empty nodes", func() {
+		It("should drift empty nodes before non-empty nodes", Label("P2.26"), func() {
 			nodePool.Spec.Disruption.ConsolidateAfter = v1.MustParseNillableDuration("Never")
 			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
 
@@ -926,8 +1038,8 @@ var _ = Describe("Drift", func() {
 			// inform cluster state about nodes and nodeclaims
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node, node2}, []*v1.NodeClaim{nodeClaim, nodeClaim2})
 			ExpectSingletonReconciled(ctx, disruptionController)
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim2)
+			ExpectStepsReconciled(nodeClaim)
+			ExpectStepsReconciled(nodeClaim2)
 
 			// Cascade any deletion of the nodeClaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
@@ -943,6 +1055,27 @@ var _ = Describe("Drift", func() {
 				metrics.ReasonLabel: strings.ToLower(string(v1.DisruptionReasonDrifted)),
 			})
 			ExpectMetricCounterValue(disruption.DecisionsPerformedTotal, 1, map[string]string{
+				metrics.ReasonLabel: strings.ToLower(string(v1.DisruptionReasonDrifted)),
+			})
+		})
+		It("should delete drifted nodes when they are empty and consolidatable", func() {
+			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
+			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+
+			// inform cluster state about nodes and nodeclaims
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+			ExpectSingletonReconciled(ctx, disruptionController)
+			ExpectStepsReconciled(nodeClaim)
+
+			// Cascade any deletion of the nodeClaim to the node
+			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
+
+			// we should delete the empty node via drift (drift runs before consolidation)
+			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(0))
+			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(0))
+			ExpectNotFound(ctx, env.Client, nodeClaim, node)
+			ExpectMetricGaugeValue(disruption.EligibleNodes, 1, map[string]string{
 				metrics.ReasonLabel: strings.ToLower(string(v1.DisruptionReasonDrifted)),
 			})
 		})
@@ -989,12 +1122,12 @@ var _ = Describe("Drift", func() {
 			ExpectDeleted(ctx, env.Client, newNodeClaim)
 			cluster.DeleteNodeClaim(newNodeClaim.Name)
 
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+			ExpectStepsReconciled(nodeClaim)
 			// We should have tried to create a new nodeClaim but failed to do so; therefore, we untainted the existing node
 			node = ExpectExists(ctx, env.Client, node)
 			Expect(node.Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
 		})
-		It("can replace drifted nodes with multiple nodes", func() {
+		It("can replace drifted nodes with multiple nodes", Label("P4.11"), func() {
 			currentInstance := fake.NewInstanceType("current-on-demand",
 				fake.WithOfferings(cloudprovider.Offering{
 					Available:    false,
@@ -1068,10 +1201,10 @@ var _ = Describe("Drift", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, nodeClaim)
+			ExpectMakeMoveLaunchesReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
+			ExpectStepsReconciled(nodeClaim)
 			// Cascade any deletion of the nodeClaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 
@@ -1080,7 +1213,7 @@ var _ = Describe("Drift", func() {
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(3))
 			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(3))
 		})
-		It("should drift one non-empty node at a time, starting with the earliest drift", func() {
+		It("should drift one non-empty node at a time, starting with the earliest drift", Label("P2.26", "P4.5", "P6.7"), func() {
 			labels := map[string]string{
 				"app": "test",
 			}
@@ -1141,10 +1274,10 @@ var _ = Describe("Drift", func() {
 			ExpectSingletonReconciled(ctx, disruptionController)
 
 			// Process the item so that the nodes can be deleted.
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
-			ExpectObjectReconciled(ctx, env.Client, queue, cmds[0].Candidates[0].NodeClaim)
+			ExpectMakeMoveLaunchesReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
+			ExpectStepsReconciled(cmds[0].Sources()[0].NodeClaim)
 			// Cascade any deletion of the nodeClaim to the node
 			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim, nodeClaim2)
 
@@ -1157,7 +1290,7 @@ var _ = Describe("Drift", func() {
 	})
 
 	Context("Static NodePool", func() {
-		It("should not consider static nodepool for drift", func() {
+		It("should not consider static nodepool for drift", Label("P2.25"), func() {
 			staticNp := test.StaticNodePool(v1.NodePool{
 				Spec: v1.NodePoolSpec{
 					Replicas:   new(int64(2)), // Static nodepool with 2 desired replica
@@ -1183,16 +1316,14 @@ var _ = Describe("Drift", func() {
 			for _, nc := range nodeClaims {
 				nc.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
 			}
-			drift := disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff)
+			drift := plannerMethod[*disruption.Drift]()
 
 			ExpectApplied(ctx, env.Client, staticNp, nodeClaims[0], nodeClaims[1], nodes[0], nodes[1])
 
 			// inform cluster state about nodes and nodeClaims
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{nodes[0], nodes[1]}, []*v1.NodeClaim{nodeClaims[0], nodeClaims[1]})
 
-			candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, drift.ShouldDisrupt, drift.Class(), queue)
-			Expect(err).To(Succeed())
-			Expect(candidates).To(HaveLen(0))
+			Expect(candidatesOf(drift)).To(HaveLen(0))
 		})
 	})
 })

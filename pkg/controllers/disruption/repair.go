@@ -195,7 +195,7 @@ func (r *Repair) computeCommands(ctx context.Context, disruptionBudgetMapping ma
 					log.FromContext(ctx).Error(err, "skipping repair candidate, failed checking capacity reservations")
 					continue
 				}
-				if full && !holdsOfferedReservation(candidate, offered) {
+				if full && !holdsOfferedReservation(candidate.capacityType, candidate.Labels()[cloudprovider.ReservationIDLabel], offered) {
 					r.recorder.Publish(disruptionevents.Blocked(candidate.Node, candidate.NodeClaim, "static NodePool's capacity reservations are full and cannot stage a replacement")...)
 					continue
 				}

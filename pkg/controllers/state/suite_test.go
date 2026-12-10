@@ -2386,7 +2386,7 @@ var _ = Describe("NodePool Resources", func() {
 			corev1.ResourceEphemeralStorage: resource.MustParse("0Gi"),
 		}, cluster.NodePoolResourcesFor(nodeClaim1.Labels[v1.NodePoolLabelKey]))
 	})
-	It("should update nodepool resources when node is marked/unmarked for deletion", func() {
+	It("should keep counting a node marked for deletion against its nodepool until it is deleted", func() {
 		nodeClaim1, node1 := test.NodeClaimAndNode(v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Labels: map[string]string{
@@ -2412,16 +2412,16 @@ var _ = Describe("NodePool Resources", func() {
 			corev1.ResourceEphemeralStorage: resource.MustParse("2Gi"),
 		}, cluster.NodePoolResourcesFor(nodeClaim1.Labels[v1.NodePoolLabelKey]))
 
-		// MarkForDeletion and expect the count of resources to reduce
+		// A node marked for deletion may be reopened, so it still counts against its NodePool's limits.
 		cluster.MarkForDeletion(nodeClaim1.Status.ProviderID)
 
 		ExpectResources(corev1.ResourceList{
-			corev1.ResourceCPU:              resource.MustParse("0"),
-			corev1.ResourceMemory:           resource.MustParse("0Gi"),
-			corev1.ResourceEphemeralStorage: resource.MustParse("0Gi"),
+			corev1.ResourceCPU:              resource.MustParse("2"),
+			corev1.ResourceMemory:           resource.MustParse("2Gi"),
+			corev1.ResourceEphemeralStorage: resource.MustParse("2Gi"),
 		}, cluster.NodePoolResourcesFor(nodeClaim1.Labels[v1.NodePoolLabelKey]))
 
-		// UnmarkForDeletion and expect the count of resources to be restored
+		// UnmarkForDeletion and expect the count of resources to be unchanged
 		cluster.UnmarkForDeletion(nodeClaim1.Status.ProviderID)
 
 		ExpectResources(corev1.ResourceList{
@@ -2456,13 +2456,13 @@ var _ = Describe("NodePool Resources", func() {
 			corev1.ResourceEphemeralStorage: resource.MustParse("2Gi"),
 		}, cluster.NodePoolResourcesFor(nodeClaim1.Labels[v1.NodePoolLabelKey]))
 
-		// MarkForDeletion and expect the count of resources to reduce
+		// MarkForDeletion: the node still counts until it is deleted
 		cluster.MarkForDeletion(nodeClaim1.Status.ProviderID)
 
 		ExpectResources(corev1.ResourceList{
-			corev1.ResourceCPU:              resource.MustParse("0"),
-			corev1.ResourceMemory:           resource.MustParse("0Gi"),
-			corev1.ResourceEphemeralStorage: resource.MustParse("0Gi"),
+			corev1.ResourceCPU:              resource.MustParse("2"),
+			corev1.ResourceMemory:           resource.MustParse("2Gi"),
+			corev1.ResourceEphemeralStorage: resource.MustParse("2Gi"),
 		}, cluster.NodePoolResourcesFor(nodeClaim1.Labels[v1.NodePoolLabelKey]))
 
 		nodeClaim1.DeletionTimestamp = &metav1.Time{Time: time.Now()}

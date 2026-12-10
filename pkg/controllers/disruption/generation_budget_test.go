@@ -62,11 +62,31 @@ var _ = Describe("Generation budget", func() {
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaims[0], nodes[0])
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes[:1], nodeClaims[:1])
 		ps := budgetedPass(time.Hour, planner.NewMemory())
-		_, err := ps.Run(ctx, disruptionController.Executor(), disruption.NewRounds(cluster, disruption.WithDelay(0)), planner.DefaultOptions())
+		_, err := ps.Run(ctx, disruptionController.Executor(), disruption.NewRounds(cluster, nodePoolBackoff, disruption.WithDelay(0)), planner.DefaultOptions())
 		Expect(err).ToNot(HaveOccurred())
 		Expect(ps.StoppedIn()).To(BeEmpty())
 		Expect(ps.NotReached()).To(BeEmpty())
 		Expect(steps().Moves()).To(HaveLen(1))
+	})
+	It("records the budgeted methods a spent budget didn't reach, and still runs the others", Label("P0.9", "P5.3"), func() {
+		// The budget is spent before the first budgeted method: emptiness doesn't generate, drift does. On the ticking
+		// clock, budgets of 1s to 4s are spent by then; 2s is inside that window.
+		nodeClaims[0].StatusConditions().SetTrue(v1.ConditionTypeDrifted)
+		ExpectApplied(ctx, env.Client, nodePool, nodeClaims[0], nodes[0], nodeClaims[1], nodes[1])
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
+		resetCounters()
+		ps := budgetedPass(2*time.Second, planner.NewMemory())
+		_, err := ps.Run(ctx, disruptionController.Executor(), disruption.NewRounds(cluster, nodePoolBackoff, disruption.WithDelay(0)), planner.DefaultOptions())
+		Expect(err).ToNot(HaveOccurred())
+		Expect(ps.StoppedIn()).To(BeEmpty())
+		// The second round's methods generate at once, so they reach the spent budget in any order.
+		Expect(ps.NotReached()).To(HaveLen(4))
+		Expect(ps.NotReached()[0]).To(Equal("empty"))
+		Expect(ps.NotReached()).To(ConsistOf("empty", "multi", "single", "pair"))
+		expectCounter("generation-not-reached/empty", 1)
+		moves := steps().Moves()
+		Expect(moves).To(HaveLen(1))
+		Expect(moves[0].Facts.Reason).To(Equal(v1.DisruptionReasonDrifted))
 	})
 	It("resumes single-node consolidation at the candidate the budget stopped it at", Label("P5.3", "P6.9"), func() {
 		// nodes[0] has one pod that must stay on it, so it ranks first (one pod) and can't be consolidated;

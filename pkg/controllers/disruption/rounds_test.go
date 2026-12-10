@@ -79,7 +79,7 @@ func observed(delay time.Duration) (*disruption.Controller, map[string]*observed
 			return m
 		})
 	}
-	rounds := disruption.NewRounds(cluster, disruption.WithDelay(delay))
+	rounds := disruption.NewRounds(cluster, nodePoolBackoff, disruption.WithDelay(delay))
 	rounds.First, rounds.Second = wrap(rounds.First), wrap(rounds.Second)
 	c := disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
 		disruption.WithMethods(), disruption.WithExecutor(newExecutor()), disruption.WithRounds(rounds))
@@ -169,8 +169,7 @@ var _ = Describe("Execution in rounds", func() {
 		ExpectSingletonReconciled(ctx, disruptionController)
 		Expect(started(providerID(nodes[0]))).To(BeTrue())
 		for _, t := range []string{"single", "multi"} {
-			Expect(byType[t].covered).To(Equal([]int{0}), "%s consolidation had budget", t)
-			Expect(byType[t].moves).To(BeEmpty(), "%s consolidation planned", t)
+			Expect(byType[t].covered).To(BeEmpty(), "%s consolidation generated", t)
 		}
 		Expect(started(providerID(nodes[1])) || started(providerID(nodes[2]))).To(BeFalse())
 	})

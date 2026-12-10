@@ -17,6 +17,8 @@ limitations under the License.
 package disruption_test
 
 import (
+	"context"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
@@ -28,6 +30,7 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
@@ -41,8 +44,7 @@ var _ = Describe("NodePool limits across parallel moves", func() {
 	var nodePool *v1.NodePool
 	var nodeClaims []*v1.NodeClaim
 	var nodes []*corev1.Node
-	var checks disruption.Checks
-	var replace func(n *corev1.Node) *disruption.Move
+	var replace func(n *corev1.Node) *planner.Move
 	BeforeEach(func() {
 		var ok bool
 		it, ok = lo.Find(cloudProvider.InstanceTypes, func(it *cloudprovider.InstanceType) bool {
@@ -76,23 +78,23 @@ var _ = Describe("NodePool limits across parallel moves", func() {
 		usage := cluster.NodePoolResourcesFor(nodePool.Name)
 		Expect(usage.Cpu().String()).To(Equal("6"))
 
-		checks = disruption.NewChecks(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, nil)
-		drift := disruption.NewDrift(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))
-		replace = func(n *corev1.Node) *disruption.Move {
+		replace = func(n *corev1.Node) *planner.Move {
+			GinkgoHelper()
 			nct := pscheduling.NewNodeClaimTemplate(nodePool)
 			nct.InstanceTypeOptions = []*cloudprovider.InstanceType{it}
 			// Drift's empty-node replacement: its actions require the sources, budget and limits checks.
-			return checks.NewMove(drift, nil, nil,
-				[]*disruption.Candidate{{StateNode: ExpectStateNodeExists(cluster, n), NodePool: nodePool}},
-				[]*disruption.Replacement{{NodeClaim: &pscheduling.NodeClaim{NodeClaimTemplate: *nct}}}, pscheduling.Results{}, "")
+			moves, err := generate(&replaceFromTemplate{Drift: plannerMethod[*disruption.Drift](), node: n.Name, nc: &pscheduling.NodeClaim{NodeClaimTemplate: *nct}})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(moves).To(HaveLen(1))
+			return moves[0]
 		}
 	})
 	It("stops the second of two moves whose launches together exceed the NodePool's limits", Label("P3.6"), func() {
-		out := disruption.NewExecutor(checks).Execute(ctx, []*disruption.Move{replace(nodes[1]), replace(nodes[2])})
+		out := disruptionController.Executor().Execute(ctx, []*planner.Move{replace(nodes[1]), replace(nodes[2])})
 		Expect(out.Started).To(HaveLen(1))
 		Expect(out.Stopped).To(HaveLen(1))
 		for _, err := range out.Stopped {
-			Expect(disruption.PredicateCheck(err)).To(Equal(disruption.CheckLimits), "%v", err)
+			Expect(planner.StoppedBy(err)).To(Equal(planner.CheckLimits), "%v", err)
 		}
 		Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(4))
 	})
@@ -107,23 +109,23 @@ var _ = Describe("NodePool limits across parallel moves", func() {
 	}
 	cpu := func(r corev1.ResourceList) string { return r.Cpu().String() }
 	It("stops counting a NodeClaim a move created once it is deleted before it launches", func() {
-		exec := disruption.NewExecutor(checks)
-		out := exec.Execute(ctx, []*disruption.Move{replace(nodes[1])})
+		exec := disruptionController.Executor()
+		out := exec.Execute(ctx, []*planner.Move{replace(nodes[1])})
 		Expect(out.Started).To(HaveLen(1))
 		nc := created()
 		// The NodeClaim is deleted before it launches, and cluster state forgets it.
 		ExpectDeleted(ctx, env.Client, nc)
 		ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nc))
 		Expect(cluster.NodeClaimExists(nc.Name)).To(BeFalse())
-		Expect(cpu(exec.LimitsUsage(nodePool.Name))).To(Equal("6"))
+		Expect(cpu(exec.Usage(cluster, nodePool.Name))).To(Equal("6"))
 		// The NodePool is at its limit, not over it, so another move's limits check lets it launch.
-		out = exec.Execute(ctx, []*disruption.Move{replace(nodes[2])})
+		out = exec.Execute(ctx, []*planner.Move{replace(nodes[2])})
 		Expect(out.Stopped).To(BeEmpty())
 		Expect(out.Started).To(HaveLen(1))
 	})
 	It("counts a NodeClaim a move created exactly once, before and after it launches", func() {
-		exec := disruption.NewExecutor(checks)
-		out := exec.Execute(ctx, []*disruption.Move{replace(nodes[1])})
+		exec := disruptionController.Executor()
+		out := exec.Execute(ctx, []*planner.Move{replace(nodes[1])})
 		Expect(out.Started).To(HaveLen(1))
 		nc := created()
 		// Before it launches, cluster state knows it with no capacity: the executor counts it, at its instance type's
@@ -131,7 +133,7 @@ var _ = Describe("NodePool limits across parallel moves", func() {
 		Expect(cluster.UnlaunchedNodeClaimExists(nc.Name)).To(BeTrue())
 		want := resource.MustParse("6")
 		want.Add(*it.Capacity.Cpu())
-		Expect(cpu(exec.LimitsUsage(nodePool.Name))).To(Equal(want.String()))
+		Expect(cpu(exec.Usage(cluster, nodePool.Name))).To(Equal(want.String()))
 		// It launches: cluster state counts its capacity, and the executor no longer does.
 		nc, err := ExpectNodeClaimDeployedNoNode(ctx, env.Client, cloudProvider, nc)
 		Expect(err).ToNot(HaveOccurred())
@@ -140,6 +142,26 @@ var _ = Describe("NodePool limits across parallel moves", func() {
 		launched := resource.MustParse("6")
 		launched.Add(*nc.Status.Capacity.Cpu())
 		Expect(cpu(cluster.NodePoolResourcesFor(nodePool.Name))).To(Equal(launched.String()))
-		Expect(cpu(exec.LimitsUsage(nodePool.Name))).To(Equal(launched.String()))
+		Expect(cpu(exec.Usage(cluster, nodePool.Name))).To(Equal(launched.String()))
 	})
 })
+
+// replaceFromTemplate is drift, with drift's facts and checks, replacing the one node named with nc.
+type replaceFromTemplate struct {
+	*disruption.Drift
+	node string
+	nc   *pscheduling.NodeClaim
+}
+
+func (r *replaceFromTemplate) ShouldDisrupt(_ context.Context, c *planner.Candidate) (bool, string) {
+	return c.Node.Name == r.node, ""
+}
+
+func (r *replaceFromTemplate) Generate(ctx context.Context, p *planner.Plan, candidates []*planner.Candidate) error {
+	for _, c := range candidates {
+		if p.Allows(ctx, c) {
+			p.Add(ctx, planner.ReplaceFromTemplate(c, r.nc, ""))
+		}
+	}
+	return nil
+}

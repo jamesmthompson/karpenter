@@ -449,6 +449,64 @@ var _ = Describe("Emptiness", func() {
 		})
 	})
 	Context("Emptiness", func() {
+		It("can delete empty and drifted nodes", func() {
+			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+
+			// inform cluster state about nodes and nodeclaims
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+			ExpectSingletonReconciled(ctx, disruptionController)
+			ExpectStepsReconciled(nodeClaim)
+
+			// The node is both empty and drifted. Drift runs before Emptiness in
+			// the method list, so it claims the node. Verify deletion succeeds and
+			// the metric reflects "drifted" as the reason.
+			ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
+			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(0))
+			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(0))
+			ExpectNotFound(ctx, env.Client, nodeClaim, node)
+			ExpectMetricGaugeValue(disruption.EligibleNodes, 1, map[string]string{
+				metrics.ReasonLabel: "drifted",
+			})
+		})
+		It("doesn't generate when a drift move needs the NodePool's whole budget", Label("P3.3", "P6.6"), func() {
+			// node is drifted, node2 empty; the budget allows one disruption. The drift move outranks every emptiness
+			// move and needs that one, so emptiness doesn't generate.
+			nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "1"}}
+			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, nodeClaim2, node2)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node, node2}, []*v1.NodeClaim{nodeClaim, nodeClaim2})
+			c, byType := observed(0)
+			disruptionController = c
+			resetCounters()
+			ExpectSingletonReconciled(ctx, disruptionController)
+
+			Expect(byType["empty"].covered).To(BeEmpty(), "emptiness generated")
+			expectCounter("generation-skipped/empty", 1)
+			moves := steps().Moves()
+			Expect(moves).To(HaveLen(1))
+			Expect(moves[0].Facts.Reason).To(Equal(v1.DisruptionReasonDrifted))
+			Expect(lo.Map(moves[0].Sources(), func(c *planner.Candidate, _ int) string { return c.Name() })).To(ConsistOf(node.Name))
+			ExpectTaintedNodeCount(ctx, env.Client, 1)
+		})
+		It("generates when the drift move leaves budget for an emptiness move", Label("P3.3"), func() {
+			// As above, but the budget allows two disruptions: emptiness generates, and node2's move runs too.
+			nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "2"}}
+			nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, nodeClaim2, node2)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node, node2}, []*v1.NodeClaim{nodeClaim, nodeClaim2})
+			c, byType := observed(0)
+			disruptionController = c
+			resetCounters()
+			ExpectSingletonReconciled(ctx, disruptionController)
+
+			Expect(byType["empty"].covered).To(Equal([]int{1}), "emptiness's budget")
+			expectCounter("generation-skipped/empty", 0)
+			moves := steps().Moves()
+			Expect(lo.Map(moves, func(m *planner.Move, _ int) v1.DisruptionReason { return m.Facts.Reason })).To(
+				ConsistOf(v1.DisruptionReasonDrifted, v1.DisruptionReasonEmpty))
+			ExpectTaintedNodeCount(ctx, env.Client, 2)
+		})
 		It("can delete empty nodes", Label("P6.6"), func() {
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
 

@@ -54,6 +54,13 @@ func (mem *Memory) state(m Method) *methodState {
 	return mem.states[m]
 }
 
+// FoundNothing reports whether m found nothing at the cluster's consolidation state at, so that a pass skips it until
+// the state changes.
+func (mem *Memory) FoundNothing(m Method, at time.Time) bool {
+	st := mem.state(m)
+	return st.idle && st.idleAt.Equal(at)
+}
+
 // Pass is one run of the disruption controller's planning: the methods' plans, the candidates of each class listed
 // once, and the time budget the Search methods share.
 type Pass struct {
@@ -161,6 +168,11 @@ func (ps *Pass) Generate(ctx context.Context, m Method, before []*Move) (*Plan, 
 		planned.Insert(lo.Map(b.Sources(), func(c *Candidate, _ int) string { return c.Key() })...)
 	}
 	p.budgets = budgets
+	// A Search method doesn't generate when no NodePool has budget left for it.
+	if facts.Search && !lo.SomeBy(lo.Values(budgets), func(n int) bool { return n > 0 }) {
+		countf("generation-skipped/%s", facts.Metric)
+		return p, nil
+	}
 	all, err := ps.candidates(ctx, facts.Class)
 	if err != nil {
 		return p, err
@@ -247,8 +259,19 @@ func (ps *Pass) Run(ctx context.Context, exec *Executor, rounds Rounds, opts Opt
 		}
 		return append(plan, p.Moves()...)
 	}
+	// The first round's methods that aren't Search methods generate each on its own: where two of their moves share a
+	// node, ranking decides which runs, not the order they generate in. Its Search methods (emptiness) generate after
+	// them, against the budget and nodes their moves take.
 	var first []*Move
-	for _, m := range rounds.First {
+	search, others := lo.FilterReject(rounds.First, func(m Method, _ int) bool { return m.Facts().Search })
+	for _, m := range others {
+		p, err := ps.Generate(ctx, m, nil)
+		if err != nil {
+			return Result{}, err
+		}
+		first = add(p, first)
+	}
+	for _, m := range search {
 		ps.startTimeBudgetFor(m, opts)
 		p, err := ps.Generate(ctx, m, first)
 		if err != nil {

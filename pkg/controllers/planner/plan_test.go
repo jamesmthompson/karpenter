@@ -282,13 +282,21 @@ var _ = Describe("Plan", func() {
 		facts := emptyFacts()
 		facts.Search = true
 		m := &testMethod{facts: facts, generate: deleteEach(nil)}
+		// With no budget left in any NodePool, a Search method doesn't generate.
 		for range 2 {
 			p, err := newPass(mem).Generate(ctx, m, nil)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(p.Moves()).To(BeEmpty())
 		}
-		Expect(m.calls).To(Equal(2))
+		Expect(m.calls).To(Equal(0))
 		Expect(recorder.Calls(events.DisruptionBlocked)).To(BeNumerically(">", 0))
+		// Nothing changed in the cluster but the budget: the method wasn't marked as having found nothing.
+		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "100%"}}
+		ExpectApplied(ctx, env.Client, nodePool)
+		p, err := newPass(mem).Generate(ctx, m, nil)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(m.calls).To(Equal(1))
+		Expect(p.Moves()).To(HaveLen(2))
 	})
 
 	It("needs a move's sources empty before step 2 when it unbinds nothing, and the source being removed empty before step 3", func() {

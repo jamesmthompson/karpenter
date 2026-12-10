@@ -382,12 +382,11 @@ var _ = Describe("Prediction", func() {
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 		ExpectSingletonReconciled(ctx, dc)
 
-		// Drift should produce a replacement command using the expensive instance. Drift runs on upstream's path
-		// until it is ported to the planner.
-		cmds := queue.GetCommands()
+		// Drift should produce a replacement command using the expensive instance
+		cmds := steps().Moves()
 		Expect(cmds).To(HaveLen(1))
-		Expect(cmds[0].Replacements).To(HaveLen(1))
-		Expect(cmds[0].Replacements[0].InstanceTypeOptions).To(ContainElement(HaveField("Name", "expensive")))
+		Expect(cmds[0].Launches()).To(HaveLen(1))
+		Expect(cmds[0].Launches()[0].InstanceTypeOptions).To(ContainElement(HaveField("Name", "expensive")))
 	})
 
 	It("should wait for the prediction store to hydrate before disrupting when the PredictionEnabled feature gate is enabled", Label("P2.18"), func() {

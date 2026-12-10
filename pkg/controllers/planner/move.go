@@ -215,6 +215,20 @@ func Delete(sources ...*Candidate) *Move {
 	return m
 }
 
+// ReplaceFromTemplate is a move that replaces c with a NodeClaim of its NodePool's template, which no simulation
+// planned (a static NodePool's replacement). With a terminate-first reason it removes c first and nc is its refill,
+// which static provisioning launches once c is gone. Its pods' destinations are simulated by its destinations check.
+func ReplaceFromTemplate(c *Candidate, nc *pscheduling.NodeClaim, tf TerminateFirstReason) *Move {
+	m := Delete(c)
+	m.TerminateFirst = tf
+	if tf != "" {
+		m.Refills = []*pscheduling.NodeClaim{nc}
+		return m
+	}
+	m.Actions = append(m.Actions, Action{Kind: AddNode, Launch: &Launch{NodeClaim: nc}})
+	return m
+}
+
 // Reboot is a move that hands a node to the reboot controller.
 func Reboot(c *Candidate) *Move {
 	return &Move{ID: uuid.New(), Actions: []Action{{Kind: RebootNode, Source: c}}}

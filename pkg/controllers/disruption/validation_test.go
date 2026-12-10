@@ -18,17 +18,21 @@ package disruption_test
 
 import (
 	"context"
+	"slices"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/health"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/test"
@@ -99,13 +103,11 @@ func NewMethodsWithRealValidator() []disruption.Method {
 	return disruption.NewMethods(ctx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
 }
 
-// NewMethodsWithNopValidator are the methods not yet ported to the planner, which run on upstream's path. The
-// consolidation methods are planner methods (NewRounds); upstream drift's moves are validated by upstream's own path.
+// NewMethodsWithNopValidator are the methods not yet ported to the planner, which run on upstream's path, with the
+// no-op validator: none. Consolidation, emptiness, drift and static drift are planner methods (NewRounds), and repair
+// is registered only with its feature gate (NewMethodsWithRealValidator).
 func NewMethodsWithNopValidator() []disruption.Method {
-	return []disruption.Method{
-		disruption.NewStaticDrift(cluster, prov, cloudProvider, recorder, nodePoolBackoff),
-		disruption.NewDrift(env.Client, cluster, prov, recorder, env.Clock, nodePoolBackoff),
-	}
+	return []disruption.Method{}
 }
 
 func churn(nodes []*corev1.Node, nodeClaims []*v1.NodeClaim) {
@@ -154,3 +156,48 @@ func nominated(nodes []*corev1.Node, nodeClaims []*v1.NodeClaim) {
 		Expect(cluster.UpdateNode(ctx, nodes[i])).To(Succeed())
 	}
 }
+
+var _ = Describe("Priority between methods", func() {
+	It("ranks the same plan whatever the order of NewMethods: drift beats emptiness on a drifted empty node", Label("P4.1"), func() {
+		it := fake.InstanceTypesAssorted()[0]
+		nodePool := test.NodePool(v1.NodePool{Spec: v1.NodePoolSpec{Disruption: v1.Disruption{
+			ConsolidationPolicy: v1.ConsolidationPolicyWhenEmptyOrUnderutilized,
+			ConsolidateAfter:    v1.MustParseNillableDuration("0s"),
+			Budgets:             []v1.Budget{{Nodes: "100%"}},
+		}}})
+		nodeClaim, node := test.NodeClaimAndNode(v1.NodeClaim{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+				v1.NodePoolLabelKey:            nodePool.Name,
+				corev1.LabelInstanceTypeStable: it.Name,
+				v1.CapacityTypeLabelKey:        it.Offerings[0].Requirements.Get(v1.CapacityTypeLabelKey).Any(),
+				corev1.LabelTopologyZone:       it.Offerings[0].Requirements.Get(corev1.LabelTopologyZone).Any(),
+			}},
+			Status: v1.NodeClaimStatus{Allocatable: it.Allocatable(), Capacity: it.Capacity},
+		})
+		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
+		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
+		ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+
+		// The planner pass's methods (NewRounds), with the first round's (static drift, drift, emptiness) in its order and
+		// reversed.
+		rounds := disruption.NewRounds(cluster, nodePoolBackoff, disruption.WithDelay(0))
+		for _, first := range [][]planner.Method{rounds.First, lo.Reverse(slices.Clone(rounds.First))} {
+			disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
+				disruption.WithMethods(), disruption.WithExecutor(newExecutor()), disruption.WithRounds(planner.Rounds{First: first, Second: rounds.Second}))
+			ExpectSingletonReconciled(ctx, disruptionController)
+			moves := steps().Moves()
+			Expect(moves).To(HaveLen(1))
+			Expect(moves[0].Facts.Reason).To(Equal(v1.DisruptionReasonDrifted), "the drift bit outranks the cost bit")
+			// Undo the move, so the second order plans against the same cluster: the next controller's steps don't
+			// hold it.
+			cluster.UnmarkForDeletion(node.Spec.ProviderID)
+			ExpectApplied(ctx, env.Client, nodePool)
+			for _, nc := range ExpectNodeClaims(ctx, env.Client) {
+				if nc.Name != nodeClaim.Name {
+					ExpectDeleted(ctx, env.Client, nc)
+				}
+			}
+		}
+	})
+})
