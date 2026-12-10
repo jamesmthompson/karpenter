@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
+	"sigs.k8s.io/karpenter/pkg/metrics"
 )
 
 // Plan is what one method generates in a pass: the moves it adds, against the budget the pass leaves it. Its methods
@@ -123,6 +124,7 @@ func (p *Plan) Add(ctx context.Context, m *Move) bool {
 		logScores(ctx, m, scores, totals)
 		m.Score = lowest
 		p.publishApproved(m, scores)
+		recordScores(m, scores)
 		if !approved {
 			return false
 		}
@@ -281,6 +283,21 @@ func (p *Plan) publishApproved(m *Move, scores map[string]Score) {
 		if c, ok := lo.Find(sources, func(c *Candidate) bool { return c.NodePool.Name == pool }); ok {
 			p.pass.recorder.Publish(disruptionevents.ConsolidationApprovedMultiNode(c.NodePool, s.Value(), s.Threshold(), s.K,
 				s.SavingsFraction*100, s.DisruptionFraction*100))
+		}
+	}
+}
+
+// recordScores counts a move the Balanced rule judged in ConsolidationMovesTotal, in each of its sources' NodePools,
+// and observes its score in each NodePool it was scored in.
+func recordScores(m *Move, scores map[string]Score) {
+	for pool, cs := range lo.GroupBy(m.Sources(), func(c *Candidate) string { return c.NodePool.Name }) {
+		s, scored := scores[pool]
+		decision := lo.Ternary(scored && !s.Approved(), RejectedDecision, ApprovedDecision)
+		labels := map[string]string{DecisionLabel: string(decision), metrics.NodePoolLabel: pool,
+			PolicyLabel: string(cs[0].NodePool.Spec.Disruption.ConsolidationPolicy)}
+		ConsolidationMovesTotal.Inc(labels)
+		if scored {
+			ConsolidationScoreHistogram.Observe(s.Value(), labels)
 		}
 	}
 }

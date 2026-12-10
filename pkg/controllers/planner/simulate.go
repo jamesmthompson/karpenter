@@ -122,6 +122,7 @@ func (r *Reader) simulate(ctx context.Context, pdbs *pdb.Limits, sim simulation,
 		return pscheduling.Results{}, fmt.Errorf("determining pending pods, %w", err)
 	}
 	nodes := r.Cluster.ListNodes()
+	shadowSimulationPoolUsage(ctx, r)
 	if sim.replay != nil && sim.replay.destinationsOnly {
 		sim.replay = r.onDestinations(sim.replay, sources)
 	}

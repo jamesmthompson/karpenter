@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
@@ -70,6 +71,7 @@ var destinationsCheck = Check{Name: CheckDestinations, Steps: []Step{Step1, Step
 		if !errors.As(err, &since) {
 			return err
 		}
+		count("claim-reruns")
 		if attempt > 0 {
 			return &Failure{msg: fmt.Sprintf("another move claimed nodes the move's pods were placed on while it was checked: %v", since.nodes), claim: true}
 		}
@@ -102,6 +104,9 @@ func (r *Reader) claimCount() uint64 {
 // claim claims the nodes through the reader's Claims; outside the executor nothing else executes, so the move just
 // takes them.
 func (r *Reader) claim(m *Move, used sets.Set[string], at uint64) error {
+	if r.dry {
+		return nil
+	}
 	if r.claims != nil {
 		return r.claims.Claim(m, used, at)
 	}
@@ -131,18 +136,26 @@ func destinations(ctx context.Context, r *Reader, m *Move) (sets.Set[string], er
 		return nil, err
 	}
 	planned := m.NewNodes()
-	if _, used, why := replay(ctx, r, m, &pdbs, sources, moving, planned); why == "" {
+	_, used, why := replay(ctx, r, m, &pdbs, sources, moving, planned)
+	if why == "" {
+		count("destinations/kept")
+		shadowReplayKept(ctx, r, m, &pdbs, sources, moving, planned)
 		return used, nil
 	}
+	countf("destinations/fallback/%s", reasonKind(why))
+	count("destinations/simulations")
+	var launchOf map[string]int
 	results, err := r.simulate(ctx, &pdbs, simulation{settings: m.simulationSettings(), record: true, static: m.staticTemplates()}, sources...)
 	if err != nil {
 		return nil, Fail("%s", err)
 	}
-	used, launchOf, err := judgeAndPairDestinations(results, moving, planned)
+	used, launchOf, err = judgeAndPairDestinations(results, moving, planned)
 	if err != nil {
 		return nil, Fail("%s", err)
 	}
-	m.setRecord(newPlacementRecord(results, moving).withLaunches(launchOf))
+	if !r.dry {
+		m.setRecord(newPlacementRecord(results, moving).withLaunches(launchOf))
+	}
 	return used, nil
 }
 
@@ -238,6 +251,12 @@ func replay(ctx context.Context, r *Reader, m *Move, pdbs *pdb.Limits, sources [
 		return pscheduling.Results{}, nil, fmt.Sprintf("judged: %s", err)
 	}
 	return results, used, ""
+}
+
+// reasonKind is the first part of a fallback reason, before ":", for counting.
+func reasonKind(why string) string {
+	kind, _, _ := strings.Cut(why, ":")
+	return kind
 }
 
 // cheapestCost is the least the NodeClaims can launch at together, per hour.

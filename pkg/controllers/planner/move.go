@@ -29,6 +29,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/klog/v2"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -92,6 +93,8 @@ type Launch struct {
 	*pscheduling.NodeClaim
 	// Name is the created NodeClaim's name, once step 1 created it.
 	Name string
+	// Initialized: step 2 saw the NodeClaim initialized.
+	Initialized bool
 }
 
 // TerminateFirstReason is why a move removes its sources before what replaces them launches.
@@ -130,6 +133,9 @@ const (
 	DeleteDecision         Decision = "delete"
 	TerminateFirstDecision Decision = "terminate-first"
 	RebootDecision         Decision = "reboot"
+	// ApprovedDecision and RejectedDecision label the Balanced score's verdict on a move.
+	ApprovedDecision Decision = "approved"
+	RejectedDecision Decision = "rejected"
 )
 
 // Move is an ordered list of actions, with the facts of the method that made it. The framework derives everything
@@ -163,8 +169,8 @@ type Move struct {
 	mu sync.Mutex
 	// claimed are existing nodes a passing destinations check placed the move's pods on.
 	claimed sets.Set[string]
-	// removed are the keys of the sources step 3 removed.
-	removed sets.Set[string]
+	// progress is how far steps 2 and 3 have got (steps.go).
+	progress progress
 	// record is where the last simulation for the move placed its pods, for the next destinations check to replay.
 	record *placementRecord
 }
@@ -214,21 +220,136 @@ func Reboot(c *Candidate) *Move {
 	return &Move{ID: uuid.New(), Actions: []Action{{Kind: RebootNode, Source: c}}}
 }
 
-// ActiveSources are the sources step 3 hasn't removed, in order.
-func (m *Move) ActiveSources() []*Candidate {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return lo.Filter(m.Sources(), func(c *Candidate, _ int) bool { return !m.removed.Has(c.Key()) })
+// sourceState is how far a move has got with one of its sources.
+type sourceState int
+
+const (
+	// sourceActive: the move still owns the source, and hasn't removed it.
+	sourceActive sourceState = iota
+	// sourceRemoved: the move deleted the source's NodeClaim.
+	sourceRemoved
+	// sourceTakenOver: another controller deleted the source's NodeClaim first, and owns its drain.
+	sourceTakenOver
+	// sourceReopened: the move gave the source back (it wasn't empty at step 3, and the move unbinds nothing).
+	sourceReopened
+)
+
+// progress is how far steps 2 and 3 have got with a move: when step 1 closed the sources, when the drain started,
+// each source's state and drain deadline. Only the move's reconcile writes it, one at a time.
+type progress struct {
+	closedAt   time.Time
+	drainStart time.Time
+	sources    map[string]sourceState
+	// deadlines are the drain deadlines stamped on the sources' NodeClaims when step 2 started, by key; a source
+	// without one has no deadline.
+	deadlines map[string]*time.Time
+	// resumed: the move resumes a drain a restart interrupted, and its checks before step 2 haven't run again.
+	resumed bool
+	// stopped: the move stopped, and its sources are being given back.
+	stopped bool
 }
 
-// MarkRemoved records that step 3 removed a source.
-func (m *Move) MarkRemoved(src *Candidate) {
+func (m *Move) sourceState(c *Candidate) sourceState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.removed == nil {
-		m.removed = sets.New[string]()
+	return m.progress.sources[c.Key()]
+}
+
+func (m *Move) setSourceState(c *Candidate, s sourceState) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.progress.sources == nil {
+		m.progress.sources = map[string]sourceState{}
 	}
-	m.removed.Insert(src.Key())
+	m.progress.sources[c.Key()] = s
+}
+
+// deadline is the drain deadline of a source, or nil.
+func (m *Move) deadline(c *Candidate) *time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.progress.deadlines[c.Key()]
+}
+
+// ActiveSources are the sources the move still owns: not removed, taken over or given back.
+func (m *Move) ActiveSources() []*Candidate {
+	return lo.Filter(m.Sources(), func(c *Candidate, _ int) bool { return m.sourceState(c) == sourceActive })
+}
+
+// RemovedAny reports whether the move removed any of its sources.
+func (m *Move) RemovedAny() bool {
+	return lo.SomeBy(m.Sources(), func(c *Candidate) bool { return m.sourceState(c) == sourceRemoved })
+}
+
+// keepSources drops the sources not in keep, with the pods they would unbind and bind: step 1 goes on with the sources
+// it closed. Other moves read the footprint under the executor's lock, so it is called under that lock.
+func (m *Move) keepSources(keep []*Candidate) {
+	kept := sets.New(lo.Map(keep, func(c *Candidate, _ int) string { return c.Key() })...)
+	dropped := sets.New[types.UID]()
+	for _, a := range m.Of(UnbindPod) {
+		if !kept.Has(a.Node) {
+			dropped.Insert(a.Pod.UID)
+		}
+	}
+	m.Actions = lo.Reject(m.Actions, func(a Action, _ int) bool {
+		return ((a.Kind == RemoveNode || a.Kind == CloseNode) && !kept.Has(a.Source.Key())) || ((a.Kind == UnbindPod || a.Kind == BindPod) && dropped.Has(a.Pod.UID))
+	})
+}
+
+// Results are the move's add-node and bind-pod actions in the form the provisioner records: the existing nodes the
+// move binds pods to, with those pods, and the NodeClaims it adds, with the pods it binds to each. Step 1 records and
+// nominates from them.
+func (m *Move) Results() pscheduling.Results {
+	launches := m.Launches()
+	out := pscheduling.Results{PodErrors: map[*corev1.Pod]error{}}
+	existing := map[string]*pscheduling.ExistingNode{}
+	newPods := make([][]*corev1.Pod, len(launches))
+	for _, a := range m.Of(BindPod) {
+		if i, ok := newNodeIndex(a.Node); ok {
+			if i < len(launches) {
+				newPods[i] = append(newPods[i], a.Pod)
+			}
+			continue
+		}
+		if a.Dest == nil {
+			continue
+		}
+		en, ok := existing[a.Node]
+		if !ok {
+			en = &pscheduling.ExistingNode{StateNode: a.Dest}
+			existing[a.Node] = en
+			out.ExistingNodes = append(out.ExistingNodes, en)
+		}
+		en.Pods = append(en.Pods, a.Pod)
+	}
+	for i, l := range launches {
+		nc := *l.NodeClaim
+		nc.Pods = newPods[i]
+		out.NewNodeClaims = append(out.NewNodeClaims, &nc)
+	}
+	return out
+}
+
+// LogValues are the move's key-value pairs for a log line.
+func (m *Move) LogValues() []any {
+	sources, launches := m.Sources(), m.Launches()
+	return []any{
+		"decision", m.Decision(),
+		"disrupted-node-count", len(sources),
+		"replacement-node-count", len(launches),
+		"pod-count", lo.SumBy(sources, func(c *Candidate) int { return len(c.ReschedulablePods()) }),
+		"disrupted-nodes", lo.Map(sources, func(c *Candidate, _ int) any {
+			return map[string]any{"Node": klog.KObj(c.Node), "NodeClaim": klog.KObj(c.NodeClaim),
+				"instance-type": c.Labels()[corev1.LabelInstanceTypeStable], "capacity-type": c.Labels()[v1.CapacityTypeLabelKey]}
+		}),
+		"replacement-nodes", lo.Map(launches, func(l *Launch, _ int) any {
+			out := map[string]any{"capacity-type": launchCapacityType(l.Requirements.Get(v1.CapacityTypeLabelKey))}
+			if len(launches) == 1 {
+				out["instance-types"] = pscheduling.InstanceTypeList(l.InstanceTypeOptions)
+			}
+			return out
+		}),
+	}
 }
 
 // DrainBound is how long the drain of a source may take before what it couldn't evict is deleted, or nil for no
@@ -487,4 +608,19 @@ func hasSpotOffering(nc *pscheduling.NodeClaim) bool {
 	return lo.ContainsBy(nc.InstanceTypeOptions, func(it *cloudprovider.InstanceType) bool {
 		return it.Offerings.Launchable().Compatible(nc.Requirements).HasCompatible(cloudprovider.CapacityTypeClassRequirements(cloudprovider.CapacityTypeClassSpot))
 	})
+}
+
+// launchCapacityType names a launch's capacity type in logs: the one type it allows, or the class of the types it
+// allows, in precedence order.
+func launchCapacityType(requirement *scheduling.Requirement) string {
+	for _, class := range cloudprovider.CapacityTypeClassPrecedence {
+		allowed := lo.Filter(cloudprovider.CapacityTypesOf(class), func(ct string, _ int) bool { return requirement.Has(ct) })
+		if len(allowed) == 1 {
+			return allowed[0]
+		}
+		if len(allowed) > 1 {
+			return string(class)
+		}
+	}
+	return v1.CapacityTypeOnDemand
 }

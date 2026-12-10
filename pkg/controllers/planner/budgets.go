@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/samber/lo"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 )
@@ -58,7 +59,16 @@ func need(sources []*Candidate) map[string]int {
 
 // covers is the budget rule: every NodePool has at least the disruptions the sources need.
 func (b Budgets) covers(sources []*Candidate, reason v1.DisruptionReason) error {
+	return b.coversIn(sources, reason, nil)
+}
+
+// coversIn is covers in the NodePools in only (every NodePool if in is nil). Admission judges only the NodePools other
+// moves hold budget in; elsewhere the budget check decides.
+func (b Budgets) coversIn(sources []*Candidate, reason v1.DisruptionReason, in sets.Set[string]) error {
 	for pool, n := range need(sources) {
+		if in != nil && !in.Has(pool) {
+			continue
+		}
 		if b[pool] < n {
 			return fmt.Errorf("NodePool %s allows %d more %s disruptions, the move needs %d", pool, b[pool], strings.ToLower(string(reason)), n)
 		}
@@ -90,6 +100,7 @@ func (r *Reader) PoolBudgets(ctx context.Context, reason v1.DisruptionReason) (m
 
 // poolBudgetsOf is PoolBudgets for NodePools already listed. It reads only cluster state's counts and the clock.
 func (r *Reader) poolBudgetsOf(pools map[string]*v1.NodePool, reason v1.DisruptionReason) map[string]PoolBudget {
+	shadowBudgetRead(r)
 	out := make(map[string]PoolBudget, len(pools))
 	for name, np := range pools {
 		count := r.Cluster.BudgetCount(name)

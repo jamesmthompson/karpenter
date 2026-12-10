@@ -145,6 +145,8 @@ type Reader struct {
 	removing *Candidate
 	// claims serializes destinations checks' claims (the executor); nil outside it.
 	claims Claims
+	// dry marks a reader shadow mode reruns a check with: the check claims nothing and records nothing in the move.
+	dry bool
 }
 
 // Busy names the nodes that are not candidates of any method: the sources of moves in flight, and nodes held back

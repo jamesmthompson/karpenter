@@ -22,11 +22,14 @@ import (
 	"sync"
 	"time"
 
+	"strings"
+
 	"github.com/samber/lo"
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
 	"sigs.k8s.io/karpenter/pkg/events"
+	"sigs.k8s.io/karpenter/pkg/metrics"
 )
 
 // Memory is what the planner keeps about each method between passes: where its search stopped, and whether it found
@@ -106,10 +109,14 @@ func (ps *Pass) NotReached() []string {
 	return append([]string(nil), ps.notReached...)
 }
 
+// stopped records that the time budget stopped a Search method partway, in the pass and in
+// ConsolidationTimeoutsTotal.
 func (ps *Pass) stopped(f Facts) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	ps.stoppedIn = append(ps.stoppedIn, f.Metric)
+	countf("generation-stopped-in/%s", f.Metric)
+	ConsolidationTimeoutsTotal.Inc(map[string]string{ConsolidationTypeLabel: f.Metric})
 }
 
 // Generate runs one method: it lists the candidates of the method's class, leaves out the sources of the moves
@@ -118,6 +125,8 @@ func (ps *Pass) stopped(f Facts) {
 // the time budget ran out before, doesn't generate.
 func (ps *Pass) Generate(ctx context.Context, m Method, before []*Move) (*Plan, error) {
 	facts := m.Facts()
+	defer metrics.Measure(EvaluationDurationSeconds, map[string]string{metrics.ReasonLabel: strings.ToLower(string(facts.Reason)),
+		ConsolidationTypeLabel: facts.Metric})()
 	p := &Plan{pass: ps, method: m, facts: facts, state: ps.memory.state(m), swept: true}
 	if facts.Search {
 		at := ps.reader.Cluster.ConsolidationState()
@@ -128,6 +137,7 @@ func (ps *Pass) Generate(ctx context.Context, m Method, before []*Move) (*Plan, 
 		if ps.outOfTime() {
 			ps.mu.Lock()
 			ps.notReached = append(ps.notReached, facts.Metric)
+			countf("generation-not-reached/%s", facts.Metric)
 			ps.mu.Unlock()
 			return p, nil
 		}
@@ -189,7 +199,10 @@ func (ps *Pass) planningBudgets(ctx context.Context, f Facts) (Budgets, error) {
 	if err != nil {
 		return nil, fmt.Errorf("building disruption budgets, %w", err)
 	}
-	for _, b := range pools {
+	for name, b := range pools {
+		labels := map[string]string{metrics.NodePoolLabel: name, metrics.ReasonLabel: strings.ToLower(string(f.Budget()))}
+		NodePoolAllowedDisruptions.Set(float64(b.Allowed), labels)
+		NodePoolNodesConsumingBudgets.Set(float64(b.Busy), labels)
 		if b.Nodes != 0 && b.Allowed == 0 {
 			ps.recorder.Publish(disruptionevents.NodePoolBlockedForDisruptionReason(b.NodePool, f.Budget()))
 		}
