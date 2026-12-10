@@ -1,0 +1,386 @@
+/*
+Copyright The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package planner
+
+import (
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/samber/lo"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
+
+	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
+	"sigs.k8s.io/karpenter/pkg/controllers/state"
+	"sigs.k8s.io/karpenter/pkg/scheduling"
+)
+
+// ActionKind is one of the changes a move makes to the cluster.
+type ActionKind string
+
+const (
+	// AddNode: Karpenter creates a NodeClaim.
+	AddNode ActionKind = "add-node"
+	// CloseNode: Karpenter taints a node so kube-scheduler binds nothing new to it.
+	CloseNode ActionKind = "close-node"
+	// UnbindPod: Karpenter evicts a pod from a closed node through the termination controller's drain.
+	UnbindPod ActionKind = "unbind-pod"
+	// BindPod: kube-scheduler binds a pod; Karpenter only proposes the node.
+	BindPod ActionKind = "bind-pod"
+	// RemoveNode: Karpenter deletes an empty node's NodeClaim.
+	RemoveNode ActionKind = "remove-node"
+	// RebootNode: repair hands a node to the reboot controller, which reboots it in place.
+	RebootNode ActionKind = "reboot-node"
+)
+
+// Action is one change a move makes.
+type Action struct {
+	Kind ActionKind
+	// Source is the node a close-node, remove-node or reboot-node action acts on.
+	Source *Candidate
+	// Launch is the NodeClaim an add-node action creates.
+	Launch *Launch
+	// Pod is the pod a bind-pod or unbind-pod action moves.
+	Pod *corev1.Pod
+	// Node is the destination of a bind-pod action (NodeKey of an existing node, or NewNodeName(i) for the move's i-th
+	// new node) or the source of an unbind-pod action.
+	Node string
+	// Dest is the existing node a bind-pod action binds its pod to, or nil when the pod goes to a new node.
+	Dest *state.StateNode
+	// Pending marks a bind-pod action for a pending pod.
+	Pending bool
+}
+
+const newNodePrefix = "new-node/"
+
+// NewNodeName is the placeholder for the i-th node a move's pods are planned onto: its launches, then its refills.
+func NewNodeName(i int) string { return newNodePrefix + strconv.Itoa(i) }
+
+// IsNewNode reports whether an action's node is a placeholder for a new node.
+func IsNewNode(name string) bool { return strings.HasPrefix(name, newNodePrefix) }
+
+// newNodeIndex is i for NewNodeName(i).
+func newNodeIndex(name string) (int, bool) {
+	i, err := strconv.Atoi(strings.TrimPrefix(name, newNodePrefix))
+	return i, IsNewNode(name) && err == nil
+}
+
+// Launch is a NodeClaim a move creates, as the simulation planned it.
+type Launch struct {
+	*pscheduling.NodeClaim
+	// Name is the created NodeClaim's name, once step 1 created it.
+	Name string
+}
+
+// TerminateFirstReason is why a move removes its sources before what replaces them launches.
+type TerminateFirstReason string
+
+const (
+	// TerminateFirstNoReservedCapacity: the replacement has no reserved capacity to launch into except the slot the
+	// node holds in a full capacity reservation.
+	TerminateFirstNoReservedCapacity TerminateFirstReason = "no-reserved-capacity"
+	// TerminateFirstStaticAtLimit: a static NodePool at its node limit can't launch the replacement beside the node.
+	TerminateFirstStaticAtLimit TerminateFirstReason = "static-at-limit"
+	// TerminateFirstLegacyRepair: legacy node repair deletes the node and lets provisioning replace it.
+	TerminateFirstLegacyRepair TerminateFirstReason = "legacy-repair"
+)
+
+// Explanation says in plain words why the node goes before its replacement, and is empty when it doesn't.
+func (r TerminateFirstReason) Explanation() string {
+	switch r {
+	case TerminateFirstNoReservedCapacity:
+		return "its capacity reservation is full"
+	case TerminateFirstStaticAtLimit:
+		return "its NodePool is at its node limit"
+	case TerminateFirstLegacyRepair:
+		return "legacy node repair deletes it before it is replaced"
+	default:
+		return string(r)
+	}
+}
+
+// Decision is what a move does to its sources.
+type Decision string
+
+const (
+	NoOpDecision           Decision = "no-op"
+	ReplaceDecision        Decision = "replace"
+	DeleteDecision         Decision = "delete"
+	TerminateFirstDecision Decision = "terminate-first"
+	RebootDecision         Decision = "reboot"
+)
+
+// Move is an ordered list of actions, with the facts of the method that made it. The framework derives everything
+// else from them: its checks, footprint, savings, steps and undo.
+type Move struct {
+	ID        uuid.UUID
+	CreatedAt time.Time
+	// Facts are the facts of the method that made the move.
+	Facts   Facts
+	Actions []Action
+	// TerminateFirst is why the move removes its sources before anything launches, or "".
+	TerminateFirst TerminateFirstReason
+	// Refills are the NodeClaims provisioning launches after a terminate-first move removes its sources (reactive
+	// provisioning, or static provisioning refilling a static NodePool). The move doesn't launch them, but its pods
+	// are planned onto them, after its launches (NewNodeName).
+	Refills []*pscheduling.NodeClaim
+	// DrainWithin bounds the drain of each source: its deadline is the drain's start plus this. nil leaves the bound
+	// to the class (the NodeClaim's terminationGracePeriod for an eventual move; none for a graceful one).
+	DrainWithin *time.Duration
+	// Score breaks ranking ties: the lowest Balanced score of the move at generation, 0 for a move no Balanced score
+	// judged.
+	Score float64
+
+	mu sync.Mutex
+	// claimed are existing nodes a passing destinations check placed the move's pods on.
+	claimed sets.Set[string]
+}
+
+// Of returns the move's actions of a kind.
+func (m *Move) Of(kind ActionKind) []Action {
+	return lo.Filter(m.Actions, func(a Action, _ int) bool { return a.Kind == kind })
+}
+
+// Sources are the nodes the move closes, in order.
+func (m *Move) Sources() []*Candidate {
+	seen := map[*Candidate]bool{}
+	var out []*Candidate
+	for _, a := range m.Actions {
+		if (a.Kind == CloseNode || a.Kind == RemoveNode || a.Kind == RebootNode) && !seen[a.Source] {
+			seen[a.Source] = true
+			out = append(out, a.Source)
+		}
+	}
+	return out
+}
+
+// Launches are the NodeClaims the move adds, in order.
+func (m *Move) Launches() []*Launch {
+	return lo.FilterMap(m.Actions, func(a Action, _ int) (*Launch, bool) { return a.Launch, a.Kind == AddNode })
+}
+
+// NewNodes are the NodeClaims the move's pods are planned onto: its launches, then its refills.
+func (m *Move) NewNodes() []*pscheduling.NodeClaim {
+	return append(lo.Map(m.Launches(), func(l *Launch, _ int) *pscheduling.NodeClaim { return l.NodeClaim }), m.Refills...)
+}
+
+// IsReboot reports whether the move reboots its source instead of removing it.
+func (m *Move) IsReboot() bool { return len(m.Of(RebootNode)) > 0 }
+
+// PendingPods are the UIDs of the pending pods the move binds.
+func (m *Move) PendingPods() sets.Set[types.UID] {
+	out := sets.New[types.UID]()
+	for _, a := range m.Of(BindPod) {
+		if a.Pending {
+			out.Insert(a.Pod.UID)
+		}
+	}
+	return out
+}
+
+// PlacesPendingPods reports whether the move binds at least one pending pod.
+func (m *Move) PlacesPendingPods() bool {
+	return lo.ContainsBy(m.Actions, func(a Action) bool { return a.Kind == BindPod && a.Pending })
+}
+
+// Decision is what the move does to its sources.
+func (m *Move) Decision() Decision {
+	sources, launches := len(m.Sources()), len(m.Launches())
+	switch {
+	case sources > 0 && m.IsReboot():
+		return RebootDecision
+	case sources > 0 && launches > 0:
+		return ReplaceDecision
+	case sources > 0 && m.TerminateFirst != "":
+		return TerminateFirstDecision
+	case sources > 0:
+		return DeleteDecision
+	default:
+		return NoOpDecision
+	}
+}
+
+// Savings is the move's expected hourly saving: its sources' prices minus the least its launches can cost. A reboot
+// keeps its instance, so it saves nothing. It is the one savings definition: ranking, the Balanced score and reports
+// use it.
+func (m *Move) Savings() float64 {
+	if m.IsReboot() {
+		return 0
+	}
+	return SumPrice(m.Sources()) - lo.SumBy(m.Launches(), func(l *Launch) float64 { return CheapestLaunchPrice(l.NodeClaim) })
+}
+
+// DisruptionCost sums the sources' RescheduleDisruptionCost.
+func (m *Move) DisruptionCost() float64 {
+	return lo.SumBy(m.Sources(), func(c *Candidate) float64 { return c.RescheduleDisruptionCost })
+}
+
+// SumPrice sums the hourly price of candidates.
+func SumPrice(candidates []*Candidate) float64 {
+	return lo.SumBy(candidates, func(c *Candidate) float64 { return c.Price })
+}
+
+// String names the move in logs and events.
+func (m *Move) String() string {
+	sources := strings.Join(lo.Map(m.Sources(), func(c *Candidate, _ int) string { return c.Name() }), ", ")
+	launches := len(m.Launches())
+	plural := lo.Ternary(launches == 1, "replacement", "replacements")
+	if m.Facts.Reason == "" {
+		if launches > 0 {
+			return fmt.Sprintf("%s: [%s] -> [%d %s]", m.Decision(), sources, launches, plural)
+		}
+		return fmt.Sprintf("%s: [%s]", m.Decision(), sources)
+	}
+	nodePools := strings.Join(lo.Uniq(lo.FilterMap(m.Sources(), func(c *Candidate, _ int) (string, bool) {
+		return lo.TernaryF(c.NodePool == nil, func() string { return "" }, func() string { return c.NodePool.Name }), c.NodePool != nil
+	})), ",")
+	if launches > 0 {
+		return fmt.Sprintf("%s/%s: %s: nodepools=[%s]: [%s] -> [%d %s] (savings: $%.2f)", m.Facts.Reason, m.ID, m.Decision(), nodePools, sources, launches, plural, m.Savings())
+	}
+	return fmt.Sprintf("%s/%s: %s: nodepools=[%s]: [%s] (savings: $%.2f)", m.Facts.Reason, m.ID, m.Decision(), nodePools, sources, m.Savings())
+}
+
+// Footprint is everything a move touches that another move could also touch, derived from its actions.
+type Footprint struct {
+	// Sources are the keys of the nodes the move closes.
+	Sources sets.Set[string]
+	// Destinations are the keys of existing nodes the move binds pods to, planned or claimed by its destinations
+	// check. Their free capacity is shared.
+	Destinations sets.Set[string]
+	// Pods are the UIDs of the pods the move binds or unbinds.
+	Pods sets.Set[types.UID]
+	// Limits are the NodePools the move adds nodes to and whose limits it rechecks: a move with sources and launches.
+	Limits sets.Set[string]
+}
+
+// Footprint is the move's footprint.
+func (m *Move) Footprint() Footprint {
+	f := Footprint{Sources: sets.New[string](), Destinations: sets.New[string](), Pods: sets.New[types.UID](), Limits: sets.New[string]()}
+	rechecksLimits := len(m.Sources()) > 0
+	for _, a := range m.Actions {
+		switch a.Kind {
+		case CloseNode, RemoveNode, RebootNode:
+			f.Sources.Insert(a.Source.Key())
+		case AddNode:
+			if rechecksLimits {
+				f.Limits.Insert(a.Launch.NodePoolName)
+			}
+		case BindPod:
+			f.Pods.Insert(a.Pod.UID)
+			if !IsNewNode(a.Node) {
+				f.Destinations.Insert(a.Node)
+			}
+		case UnbindPod:
+			f.Pods.Insert(a.Pod.UID)
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f.Destinations = f.Destinations.Union(m.claimed)
+	return f
+}
+
+// Claim adds existing nodes a destinations check placed the move's pods on to its footprint.
+func (m *Move) Claim(nodes sets.Set[string]) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.claimed == nil {
+		m.claimed = sets.New[string]()
+	}
+	m.claimed = m.claimed.Union(nodes)
+}
+
+// Nodes is every existing node the footprint touches.
+func (f Footprint) Nodes() sets.Set[string] { return f.Sources.Union(f.Destinations) }
+
+// SharesNodesOrPods reports whether two moves touch the same node or pod. Only one such move can start in a pass.
+func (f Footprint) SharesNodesOrPods(o Footprint) bool {
+	return f.Nodes().Intersection(o.Nodes()).Len() > 0 || f.Pods.Intersection(o.Pods).Len() > 0
+}
+
+// SharesLimits reports whether two moves add nodes under the same NodePool's limits and recheck them: they can both
+// run, but not at the same time.
+func (f Footprint) SharesLimits(o Footprint) bool { return f.Limits.Intersection(o.Limits).Len() > 0 }
+
+// Overlaps reports whether two moves must not run in parallel. Budgets are counted, not part of it.
+func (f Footprint) Overlaps(o Footprint) bool { return f.SharesNodesOrPods(o) || f.SharesLimits(o) }
+
+// A planned launch has two prices. MaxLaunchPrice is the most it can cost: the cloud provider may launch any
+// launchable offering its requirements allow, so any cap on what a move launches uses it. CheapestLaunchPrice is the
+// least it can cost: what the move is expected to save, used only by savings, ranking and the Balanced score. To make
+// a launch fit a cap, narrow it with CapLaunchPrice.
+
+// MaxLaunchPrice is the most a NodeClaim can launch at, per hour, or +Inf if it has no launchable offering.
+func MaxLaunchPrice(nc *pscheduling.NodeClaim) float64 {
+	offerings := launchableOfferings(nc.InstanceTypeOptions, nc.Requirements)
+	if len(offerings) == 0 {
+		return math.Inf(1)
+	}
+	return offerings.MostExpensive().Price
+}
+
+// CheapestLaunchPrice is the least a NodeClaim can launch at, per hour, or 0 if it has no launchable offering.
+func CheapestLaunchPrice(nc *pscheduling.NodeClaim) float64 {
+	offerings := launchableOfferings(nc.InstanceTypeOptions, nc.Requirements)
+	if len(offerings) == 0 {
+		return 0
+	}
+	return offerings.Cheapest().Price
+}
+
+// launchableOfferings are the offerings of its that a launch with reqs can launch on.
+func launchableOfferings(its []*cloudprovider.InstanceType, reqs scheduling.Requirements) cloudprovider.Offerings {
+	return lo.FlatMap(its, func(it *cloudprovider.InstanceType, _ int) []*cloudprovider.Offering {
+		return it.Offerings.Launchable().Compatible(reqs)
+	})
+}
+
+// CapLaunchPrice narrows a NodeClaim so that the most it can cost is under max: it drops the instance types whose
+// launchable offerings reach max (keeping minValues), then pins it to spot if it allows spot and on-demand and has a
+// spot offering, so a spot shortage fails the launch instead of falling back to dearer on-demand. It returns an error
+// if nothing is left.
+func CapLaunchPrice(nc *pscheduling.NodeClaim, max float64) (*pscheduling.NodeClaim, error) {
+	capped, err := nc.RemoveInstanceTypeOptionsByPriceAndMinValues(nc.Requirements, max)
+	if err != nil {
+		return nil, err
+	}
+	pinToSpot(capped)
+	return capped, nil
+}
+
+// pinToSpot requires spot for a launch that allows spot and on-demand and has a launchable spot offering.
+func pinToSpot(nc *pscheduling.NodeClaim) {
+	ct := nc.Requirements.Get(v1.CapacityTypeLabelKey)
+	if cloudprovider.HasCapacityTypeClass(ct, cloudprovider.CapacityTypeClassSpot) &&
+		cloudprovider.HasCapacityTypeClass(ct, cloudprovider.CapacityTypeClassOnDemand) && hasSpotOffering(nc) {
+		nc.Requirements.Add(scheduling.NewRequirement(v1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, v1.CapacityTypeSpot))
+	}
+}
+
+func hasSpotOffering(nc *pscheduling.NodeClaim) bool {
+	return lo.ContainsBy(nc.InstanceTypeOptions, func(it *cloudprovider.InstanceType) bool {
+		return it.Offerings.Launchable().Compatible(nc.Requirements).HasCompatible(cloudprovider.CapacityTypeClassRequirements(cloudprovider.CapacityTypeClassSpot))
+	})
+}
