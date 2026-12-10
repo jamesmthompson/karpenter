@@ -2550,6 +2550,13 @@ func ExpectQueueReconciled(nodeClaim *v1.NodeClaim) {
 	Fail("the move is still draining its sources")
 }
 
+// ExpectQueueReconciledOnce reconciles the move nodeClaim is a source of once, directly.
+func ExpectQueueReconciledOnce(nodeClaim *v1.NodeClaim) {
+	GinkgoHelper()
+	_, err := queue.Reconcile(ctx, nodeClaim)
+	Expect(err).ToNot(HaveOccurred())
+}
+
 // ExpectEvictionsCompleted runs the eviction queue for each pod it holds from the move's sources, and deletes each pod
 // it evicted, as kubelet would once the pod's containers stop.
 func ExpectEvictionsCompleted(m *disruption.Move) {

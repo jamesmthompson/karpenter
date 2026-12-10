@@ -407,7 +407,8 @@ the move executes:
 - **Reboot handoff.** Repair plans a reboot as a move with a reboot-node action. The queue hands the node to the reboot
   controller when it executes the move.
 - **Drift back-off.** The queue records drift outcomes (`Fail`, `Reset`) when moves finish or fail to launch, as
-  before. Planning only reads the back-off state, and the **backoff** check reads it fresh before steps 1 and 2: the back-off state isn't cluster state, so the reader doesn't hold it.
+  before; a move stopped for another reason (a check before step 2, a do-not-disrupt pod, a drain given up) records
+  nothing. Planning only reads the back-off state, and the **backoff** check reads it fresh before steps 1 and 2: the back-off state isn't cluster state, so the reader doesn't hold it.
 
 The `Invalidation` spec in `repros_test.go` shows the difference. A pod for an unrelated NodePool arrives during the
 wait. Validation throws away the correct delete; the predicate keeps it.

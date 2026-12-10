@@ -243,10 +243,11 @@ func (q *Queue) reconcileMove(ctx context.Context, m *Move) (reconcile.Result, e
 		// A move succeeds if it removed a source; it may have given back every source instead.
 		m.succeeded = m.removedAny()
 	}
-	// Record the outcome against per-NodePool drift back-off. A successful drift replacement
-	// resets the pool; an unrecoverable failure (ICE, timeout) arms/escalates its back-off.
-	// A drain given up isn't a launch failure, so it doesn't arm the back-off.
-	if _, abandoned := abandonedDrain(err); m.Reason() == v1.DisruptionReasonDrifted && !abandoned {
+	// Record the outcome against per-NodePool drift back-off. A successful drift replacement resets the pool; a
+	// replacement that failed to launch (deleted by an ICE or the initialization TTL, or not initialized by the timeout)
+	// arms or escalates its back-off. Any other stop (a check before step 2, a do-not-disrupt pod, a drain given up)
+	// isn't a launch failure and records nothing.
+	if m.Reason() == v1.DisruptionReasonDrifted && (err == nil || launchFailed(m, err)) {
 		q.observeDriftOutcome(ctx, m, m.succeeded)
 	}
 	if err != nil {
@@ -266,6 +267,13 @@ func (q *Queue) finishStop(ctx context.Context, m *Move) (reconcile.Result, erro
 	}
 	q.completeMove(m)
 	return reconcile.Result{}, nil
+}
+
+// launchFailed reports whether an unrecoverable error stopped a move while it waited for its replacements: one was
+// deleted, or they weren't initialized by the timeout. Its checks before step 2 run only after they are initialized.
+func launchFailed(m *Move, err error) bool {
+	u, ok := lo.ErrorsAs[*UnrecoverableError](err)
+	return ok && len(m.Launches()) > 0 && m.progress.drainStart.IsZero() && !IsPredicateError(u.error)
 }
 
 // observeDriftOutcome updates the per-NodePool drift back-off tracker for a completed drift

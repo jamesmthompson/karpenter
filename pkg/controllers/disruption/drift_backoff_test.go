@@ -31,6 +31,7 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/termination"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
@@ -247,6 +248,52 @@ var _ = Describe("Drift back-off", func() {
 			cmds = queue.GetMoves()
 			Expect(cmds).To(HaveLen(1))
 			Expect(cmds[0].Sources()[0].NodePool.Name).To(Equal(healthy.Name))
+		})
+	})
+
+	// Back-off is for drift replacements that fail to launch. A move stopped for another reason doesn't arm it.
+	Context("Stops that are not launch failures", func() {
+		It("doesn't back off when a pod with do-not-disrupt stops the drain", func() {
+			rs := test.ReplicaSet()
+			ExpectApplied(ctx, env.Client, rs)
+			np := backoffNodePool()
+			nc, node, pod := driftedNodeClaimAndNode(np.Name, -time.Hour, rs)
+			ExpectApplied(ctx, env.Client, np, nc, node, pod)
+			ExpectManualBinding(ctx, env.Client, pod, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nc})
+			ExpectSingletonReconciled(ctx, disruptionController)
+			cmds := queue.GetMoves()
+			Expect(cmds).To(HaveLen(1))
+			ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
+			env.Clock.Step(termination.MinDrainTime)
+			ExpectQueueReconciledOnce(nc)
+			Expect(cmds[0].DrainStarted()).To(BeTrue())
+
+			blocked := test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{v1.DoNotDisruptAnnotationKey: "true"}}})
+			ExpectApplied(ctx, env.Client, blocked)
+			ExpectManualBinding(ctx, env.Client, blocked, node)
+			ExpectQueueReconciledOnce(nc)
+			Expect(queue.GetMoves()).To(BeEmpty())
+			Expect(nodePoolBackoff.IsBackedOff(np)).To(BeFalse())
+		})
+		It("doesn't back off when an empty drifted node gets a pod before it is removed", func() {
+			np := backoffNodePool()
+			nc, node, _ := driftedNodeClaimAndNode(np.Name, -time.Hour, nil)
+			ExpectApplied(ctx, env.Client, np, nc, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nc})
+			ExpectSingletonReconciled(ctx, disruptionController)
+			cmds := queue.GetMoves()
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].Launches()).To(BeEmpty())
+
+			// kube-scheduler bound a pod before it saw the taint.
+			late := bindPodTo(node, nil)
+			ExpectPodsStateUpdated(late)
+			env.Clock.Step(termination.MinDrainTime)
+			ExpectQueueReconciledOnce(nc)
+			Expect(queue.GetMoves()).To(BeEmpty())
+			Expect(ExpectExists(ctx, env.Client, nc).DeletionTimestamp.IsZero()).To(BeTrue())
+			Expect(nodePoolBackoff.IsBackedOff(np)).To(BeFalse())
 		})
 	})
 })
