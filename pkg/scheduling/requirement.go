@@ -226,6 +226,14 @@ func (r *Requirement) Intersection(requirement *Requirement) *Requirement {
 	}
 }
 
+// Within reports whether every value r allows, requirement allows too: r is at least as narrow as requirement.
+func (r *Requirement) Within(requirement *Requirement) bool {
+	in := r.Intersection(requirement)
+	return in.complement == r.complement && in.values.Equal(r.values) &&
+		lo.FromPtr(in.gte) == lo.FromPtr(r.gte) && (in.gte == nil) == (r.gte == nil) &&
+		lo.FromPtr(in.lte) == lo.FromPtr(r.lte) && (in.lte == nil) == (r.lte == nil)
+}
+
 // HasIntersection is a more efficient implementation of Intersection
 // It validates whether there is an intersection between the two requirements without actually creating the sets
 // This prevents the garbage collector from having to spend cycles cleaning up all of these created set objects

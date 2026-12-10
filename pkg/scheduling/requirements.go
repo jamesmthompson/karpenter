@@ -170,6 +170,19 @@ type CompatibilityOptions struct {
 	AllowUndefined sets.Set[string]
 }
 
+// AllowUndefined lets Compatible accept keys of the requirements it is given that the requirements it is called on
+// don't define. Each caller passes the keys its own check allows, so that widening what one check allows can't widen
+// any other: a pod checked against a new NodeClaim, an offering against a NodeClaim and a device against a node each
+// say what they allow where they check it.
+func AllowUndefined(keys sets.Set[string]) option.Function[CompatibilityOptions] {
+	return func(options *CompatibilityOptions) {
+		options.AllowUndefined = keys
+	}
+}
+
+// AllowUndefinedWellKnownLabels is AllowUndefined(v1.WellKnownLabels), kept for callers outside this module, such as
+// cloud providers. No check in this module uses it: each passes its own set to AllowUndefined. Don't widen
+// it to let one check accept a new key; pass the wider set at that check.
 var AllowUndefinedWellKnownLabels = func(options *CompatibilityOptions) {
 	options.AllowUndefined = v1.WellKnownLabels
 }

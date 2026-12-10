@@ -463,7 +463,7 @@ func (i *InstanceType) resolveDynamicResources() {
 			return true
 		}
 		return lo.ContainsBy(i.Offerings, func(o *Offering) bool {
-			return o.Available && dr.Requirements.IsCompatible(o.Requirements, scheduling.AllowUndefinedWellKnownLabels)
+			return o.Available && dr.Requirements.IsCompatible(o.Requirements, scheduling.AllowUndefined(v1.WellKnownLabels))
 		})
 	})
 	i.resolvedAttributeBindings = make([]*AttributeBinding, 0, len(i.AttributeBindings))
@@ -533,7 +533,7 @@ func (its InstanceTypes) OrderByPrice(reqs scheduling.Requirements) InstanceType
 	sorted := lo.Map(its, func(it *InstanceType, _ int) priced {
 		price := math.MaxFloat64
 		for _, of := range it.Offerings {
-			if of.Launchable() && reqs.IsCompatible(of.Requirements, scheduling.AllowUndefinedWellKnownLabels) && of.Price < price {
+			if of.Launchable() && reqs.IsCompatible(of.Requirements, scheduling.AllowUndefined(v1.WellKnownLabels)) && of.Price < price {
 				price = of.Price
 			}
 		}
@@ -780,14 +780,14 @@ func (ofs Offerings) Launchable() Offerings {
 // Compatible returns the offerings based on the passed requirements
 func (ofs Offerings) Compatible(reqs scheduling.Requirements) Offerings {
 	return lo.Filter(ofs, func(offering *Offering, _ int) bool {
-		return reqs.IsCompatible(offering.Requirements, scheduling.AllowUndefinedWellKnownLabels)
+		return reqs.IsCompatible(offering.Requirements, scheduling.AllowUndefined(v1.WellKnownLabels))
 	})
 }
 
 // HasCompatible returns whether there is a compatible offering based on the passed requirements
 func (ofs Offerings) HasCompatible(reqs scheduling.Requirements) bool {
 	for _, of := range ofs {
-		if reqs.IsCompatible(of.Requirements, scheduling.AllowUndefinedWellKnownLabels) {
+		if reqs.IsCompatible(of.Requirements, scheduling.AllowUndefined(v1.WellKnownLabels)) {
 			return true
 		}
 	}

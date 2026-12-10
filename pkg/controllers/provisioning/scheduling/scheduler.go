@@ -102,6 +102,32 @@ type options struct {
 	// disruption candidate will free when it is terminated. Used by the terminate-first "would the pods fit once the
 	// slot is freed?" pass.
 	creditReservationCapacity map[string]int
+	// record and replay: see RecordPlacements and ReplayPlacements.
+	record bool
+	replay *replay
+	// leftOut are the provider IDs of the nodes the simulation removes (LeavingOut).
+	leftOut []string
+	// static are the templates of the static NodeClaims opened before scheduling (OpenStaticNodeClaims).
+	static []*NodeClaimTemplate
+}
+
+// OpenStaticNodeClaims opens a NodeClaim from each template before any pod is scheduled, so pods may be placed on it:
+// the static NodeClaims a disruption move launches, or that static provisioning launches to refill a static NodePool.
+// The scheduler opens no other NodeClaim from a static NodePool. The provisioner gives the scheduler these NodePools
+// and their instance types (StaticNodePools).
+func OpenStaticNodeClaims(templates ...*NodeClaimTemplate) Options {
+	return func(opts *options) { opts.static = append(opts.static, templates...) }
+}
+
+// StaticNodePools are the NodePools of the static NodeClaims opts open (OpenStaticNodeClaims).
+func StaticNodePools(opts ...Options) sets.Set[string] {
+	return sets.New(lo.Map(option.Resolve(opts...).static, func(t *NodeClaimTemplate, _ int) string { return t.NodePoolName })...)
+}
+
+// LeavingOut says the simulation removes the nodes with these provider IDs, a disruption's sources: they don't count
+// against their NodePools' limits (poolUsage).
+func LeavingOut(providerIDs ...string) Options {
+	return func(opts *options) { opts.leftOut = providerIDs }
 }
 
 type Options = option.Function[options]
@@ -181,6 +207,10 @@ func NewScheduler(
 	// Pre-filter instance types eligible for NodePools to reduce work done during scheduling loops for pods
 	// if no templates remain, we still want to build the scheduler so that Karpenter can ack pods which can schedule to existing and in-flight capacity
 	templates := lo.FilterMap(nodePools, func(np *v1.NodePool, _ int) (*NodeClaimTemplate, bool) {
+		// A static NodePool's NodeClaims are only those OpenStaticNodeClaims opens.
+		if np.Spec.Replicas != nil {
+			return nil, false
+		}
 		var err error
 		nct := NewNodeClaimTemplate(np)
 		nct.InstanceTypeOptions, _, err = filterInstanceTypesByRequirements(instanceTypes[np.Name], nct.Requirements, &corev1.Pod{}, corev1.ResourceList{}, []DaemonOverheadGroup{{InstanceTypes: instanceTypes[np.Name], HostPortUsage: scheduling.NewHostPortUsage()}}, corev1.ResourceList{}, minValuesPolicy == karpopts.MinValuesPolicyBestEffort)
@@ -214,6 +244,7 @@ func NewScheduler(
 		reservationManager:        reservationManager,
 		reservedOfferingMode:      resolved.reservedOfferingMode,
 		creditReservationCapacity: resolved.creditReservationCapacity,
+		leftOut:                   resolved.leftOut,
 		preferencePolicy:          resolved.preferencePolicy,
 		minValuesPolicy:           minValuesPolicy,
 		numConcurrentReconciles:   lo.Ternary(resolved.numConcurrentReconciles > 0, resolved.numConcurrentReconciles, 1),
@@ -223,26 +254,55 @@ func NewScheduler(
 		cachedOwnerResolutions:    prediction.OwnerResolutions{},
 		deletingPodUIDs:           deletingPodUIDs,
 		predictionStore:           predictionStore,
+		replay:                    resolved.replay,
+		replayClaims:              map[string]*NodeClaim{},
 	}
+	if resolved.record {
+		s.record = &Record{}
+		if resolved.reservedOfferingMode == ReservedOfferingModeStrict || len(resolved.creditReservationCapacity) > 0 {
+			s.record.unreplayable("reserved capacity was simulated in strict mode or with credited reservations")
+		}
+		if len(resolved.static) > 0 {
+			s.record.unreplayable("static NodeClaims were opened before scheduling")
+		}
+	}
+	s.openStaticNodeClaims(ctx, resolved.static, daemonSetPods)
 
 	npByName := lo.SliceToMap(nodePools, func(np *v1.NodePool) (string, *v1.NodePool) {
 		return np.Name, np
 	})
 
-	nodeToNodePool := lo.SliceToMap(stateNodes, func(n *state.StateNode) (string, *v1.NodePool) {
-		return n.Name(), npByName[n.Labels()[v1.NodePoolLabelKey]]
-	})
-	// Build a set of node names that are marked for deletion so we can exempt their pods
-	// from the consolidateAfter destination check
-	deletingNodeNames := sets.New[string]()
-	for n := range cluster.Nodes() {
-		if n.MarkedForDeletion() {
-			deletingNodeNames.Insert(n.Name())
+	s.calculateExistingNodeClaims(ctx, stateNodes, daemonSetPods, npByName, resolved.enforceConsolidateAfter)
+	if s.replay != nil {
+		s.replayNodes = lo.SliceToMap(s.existingNodes, func(n *ExistingNode) (string, *ExistingNode) { return n.Name(), n })
+		if s.replay.destinationsOnly {
+			for _, n := range s.existingNodes {
+				if why := n.reserveFor(ctx, s.kubeClient, s.preferences, s.replay.competing); why != "" && s.replay.undecided == "" {
+					s.replay.undecided = why
+				}
+			}
 		}
 	}
-	s.deletingNodeNames = deletingNodeNames
-	s.calculateExistingNodeClaims(ctx, stateNodes, daemonSetPods, nodeToNodePool, resolved.enforceConsolidateAfter)
 	return s
+}
+
+// openStaticNodeClaims opens a NodeClaim from each template (OpenStaticNodeClaims), with the instance types of its
+// NodePool that its requirements allow, as a NodePool's template is given. A template none of whose instance types
+// fits opens nothing.
+func (s *Scheduler) openStaticNodeClaims(ctx context.Context, templates []*NodeClaimTemplate, daemonSetPods []*corev1.Pod) {
+	for _, t := range templates {
+		nct := *t
+		its := s.instanceTypes[nct.NodePoolName]
+		nct.InstanceTypeOptions, _, _ = filterInstanceTypesByRequirements(its, nct.Requirements, &corev1.Pod{}, corev1.ResourceList{},
+			[]DaemonOverheadGroup{{InstanceTypes: its, HostPortUsage: scheduling.NewHostPortUsage()}}, corev1.ResourceList{}, s.minValuesPolicy == karpopts.MinValuesPolicyBestEffort)
+		if len(nct.InstanceTypeOptions) == 0 {
+			continue
+		}
+		overhead := buildDaemonOverheadGroups(ctx, s.predictionStore, []*NodeClaimTemplate{&nct}, daemonSetPods)
+		s.daemonOverheadGroups[&nct] = overhead[&nct]
+		s.newNodeClaims = append(s.newNodeClaims, NewNodeClaim(&nct, s.topology, overhead[&nct], nct.InstanceTypeOptions, s.reservationManager,
+			s.reservedOfferingMode, s.creditReservationCapacity))
+	}
 }
 
 type PodData struct {
@@ -251,6 +311,8 @@ type PodData struct {
 	StrictRequirements       scheduling.Requirements
 	HasResourceClaimRequests bool
 	VolumeRequirements       []scheduling.Requirements // Volume topology requirement alternatives
+	// ConsolidateAfterExempt: the pod may go to a node under consolidateAfter, being pending or on a deleting node.
+	ConsolidateAfterExempt bool
 
 	// ResourceClaims are the resolved ResourceClaim objects referenced by the pod, populated for DRA pods when the
 	// allocator is enabled. ResourceClaimErr records a resolution failure (e.g. a claim that hasn't been created yet),
@@ -265,6 +327,7 @@ type Scheduler struct {
 	existingNodes        []*ExistingNode
 	nodeClaimTemplates   []*NodeClaimTemplate
 	remainingResources   map[string]corev1.ResourceList // (NodePool name) -> remaining resources for that NodePool
+	leftOut              []string                       // provider IDs of the nodes the simulation removes (LeavingOut)
 	daemonOverheadGroups map[*NodeClaimTemplate][]DaemonOverheadGroup
 	cachedPodData        map[types.UID]*PodData                  // (Pod Namespace/Name) -> pre-computed data for pods to avoid re-computation and memory usage
 	volumeReqsByPod      map[types.UID][]scheduling.Requirements // Volume topology requirement alternatives per pod
@@ -284,7 +347,6 @@ type Scheduler struct {
 	preferencePolicy          PreferencePolicy
 	minValuesPolicy           karpopts.MinValuesPolicy
 	numConcurrentReconciles   int
-	deletingNodeNames         sets.Set[string]
 
 	// allocator simulates DRA device allocation for pods with ResourceClaims. It is nil when DRA support is disabled.
 	allocator *dynamicresources.Allocator
@@ -295,6 +357,14 @@ type Scheduler struct {
 	cachedOwnerResolutions prediction.OwnerResolutions
 	deletingPodUIDs        sets.Set[types.UID] // pods being rescheduled off their nodes, the only ones predictions apply to
 	predictionStore        *prediction.Store
+
+	// record is where the scheduler records its placements (RecordPlacements), or nil.
+	record *Record
+	// replay restricts the pods it names to where they were placed (ReplayPlacements), or is nil. replayNodes are its
+	// existing nodes by name, and replayClaims the NodeClaims it created, by the recorded NodeClaim they replay.
+	replay       *replay
+	replayNodes  map[string]*ExistingNode
+	replayClaims map[string]*NodeClaim
 }
 
 // DRAError indicates a pod will not be attempted to be scheduled because it has Dynamic Resource Allocation requirements
@@ -322,6 +392,11 @@ type Results struct {
 	ExistingNodes              []*ExistingNode
 	PodErrors                  map[*corev1.Pod]error
 	DRAClaimAllocationMetadata map[types.NamespacedName]*dynamicresources.ResourceClaimAllocationMetadata
+	// Recorded is where the pods were placed, with RecordPlacements, or nil.
+	Recorded *Record
+	// Undecided says why a replay (ReplayPlacements) couldn't decide, or is "": a pod it left out could affect the pods
+	// it replays. An undecided replay places nothing.
+	Undecided string
 }
 
 // Record sends eventing and log messages back for the results that were produced from a scheduling run
@@ -483,6 +558,18 @@ func (s *Scheduler) Solve(ctx context.Context, pods []*corev1.Pod) (Results, err
 	// had 5xA pods and 5xB pods were they have a zonal topology spread, but A can only go in one zone and B in another.
 	// We need to schedule them alternating, A, B, A, B, .... and this solution also solves that as well.
 	podErrors := map[*corev1.Pod]error{}
+	if s.replay != nil && s.replay.destinationsOnly {
+		why := s.replay.undecided
+		if why == "" {
+			why = s.topology.affectedBy(ctx, s.replay.competing, pods)
+		}
+		if why == "" {
+			why = s.claimCompetition()
+		}
+		if why != "" {
+			return Results{PodErrors: podErrors, Undecided: why}, nil
+		}
+	}
 	// Reset the metric for the controller, so we don't keep old ids around
 	UnschedulablePodsCount.DeletePartialMatch(map[string]string{ControllerLabel: injection.GetControllerName(ctx)})
 	PendingPodsByEffectiveZone.DeletePartialMatch(map[string]string{ControllerLabel: injection.GetControllerName(ctx)})
@@ -544,6 +631,7 @@ func (s *Scheduler) Solve(ctx context.Context, pods []*corev1.Pod) (Results, err
 		NewNodeClaims: s.newNodeClaims,
 		ExistingNodes: s.existingNodes,
 		PodErrors:     podErrors,
+		Recorded:      s.finishRecord(ctx),
 	}
 	if s.allocator != nil {
 		results.DRAClaimAllocationMetadata = lo.MapKeys(
@@ -614,6 +702,9 @@ func (s *Scheduler) updateCachedPodData(ctx context.Context, p *corev1.Pod) {
 		StrictRequirements:       strictRequirements,
 		HasResourceClaimRequests: pod.HasDRARequirements(p),
 		VolumeRequirements:       s.volumeReqsByPod[p.UID], // Volume requirements
+		// We shouldn't try to schedule candidate pods onto nodes that are under consolidate after.
+		// Pending pods and pods from deleting nodes are exempt.
+		ConsolidateAfterExempt: pod.IsPending(p) || s.onDeletingNode(p),
 	}
 	// Resolve the pod's ResourceClaims once, in the sequential path, so the parallel candidate evaluation can reuse them
 	// without per-candidate API lookups. A resolution failure is recorded and surfaced as a scheduling error in add().
@@ -653,6 +744,9 @@ func (s *Scheduler) add(ctx context.Context, pod *corev1.Pod) error {
 	if len(s.nodeClaimTemplates) == 0 {
 		return fmt.Errorf("nodepool requirements filtered out all available instance types")
 	}
+	if len(s.nodeClaimTemplatesFor(pod)) == 0 {
+		return fmt.Errorf("failed scheduling pod to the existing node or NodeClaim it was recorded on")
+	}
 	err = s.addToNewNodeClaim(ctx, pod, volumes)
 	if err == nil {
 		return nil
@@ -668,13 +762,9 @@ func (s *Scheduler) addToExistingNode(ctx context.Context, p *corev1.Pod, volume
 	var requirements scheduling.Requirements
 	var allocationResult *dynamicresources.AllocationResult
 
-	parallelizeUntil(s.numConcurrentReconciles, len(s.existingNodes), func(i int) bool {
-		if s.existingNodes[i].isUnderConsolidateAfter && (!pod.IsPending(p) && !s.deletingNodeNames.Has(p.Spec.NodeName)) {
-			// We shouldn't try to schedule candidate pods onto nodes that are under consolidate after.
-			// Pending pods and pods from deleting nodes are exempt.
-			return true
-		}
-		r, result, err := s.existingNodes[i].CanAdd(ctx, p, s.cachedPodData[p.UID], volumes, s.allocator)
+	nodes := s.existingNodesFor(p)
+	parallelizeUntil(s.numConcurrentReconciles, len(nodes), func(i int) bool {
+		r, result, err := nodes[i].CanAdd(ctx, p, s.cachedPodData[p.UID], volumes, s.allocator)
 		if err == nil {
 			mu.Lock()
 			defer mu.Unlock()
@@ -683,7 +773,7 @@ func (s *Scheduler) addToExistingNode(ctx context.Context, p *corev1.Pod, volume
 			if i >= idx {
 				return false
 			}
-			existingNode = s.existingNodes[i]
+			existingNode = nodes[i]
 			requirements = r
 			allocationResult = result
 			idx = i
@@ -694,6 +784,7 @@ func (s *Scheduler) addToExistingNode(ctx context.Context, p *corev1.Pod, volume
 	// If we set the existingNode to something valid, this means that we successfully scheduled to one of these nodes
 	if existingNode != nil {
 		existingNode.Add(ctx, p, s.cachedPodData[p.UID], requirements, volumes, allocationResult)
+		s.recordPlacement(Placement{Pod: p, Node: existingNode.Name()}, existingNode.unreplayable(ctx, p, s.cachedPodData[p.UID], volumes))
 		return nil
 	}
 	return fmt.Errorf("failed scheduling pod to existing nodes")
@@ -708,8 +799,9 @@ func (s *Scheduler) addToInflightNode(ctx context.Context, pod *corev1.Pod, volu
 	var updatedInstanceTypes []*cloudprovider.InstanceType
 	var offeringsToReserve []*cloudprovider.Offering
 	var allocationResult *dynamicresources.AllocationResult
-	parallelizeUntil(s.numConcurrentReconciles, len(s.newNodeClaims), func(i int) bool {
-		r, its, ofr, result, err := s.newNodeClaims[i].CanAdd(ctx, pod, s.cachedPodData[pod.UID], volumes, false, s.allocator)
+	claims := s.newNodeClaimsFor(pod)
+	parallelizeUntil(s.numConcurrentReconciles, len(claims), func(i int) bool {
+		r, its, ofr, result, err := claims[i].CanAdd(ctx, pod, s.cachedPodData[pod.UID], volumes, false, s.allocator)
 		if err == nil {
 			mu.Lock()
 			defer mu.Unlock()
@@ -718,7 +810,7 @@ func (s *Scheduler) addToInflightNode(ctx context.Context, pod *corev1.Pod, volu
 			if i >= idx {
 				return false
 			}
-			inflightNodeClaim = s.newNodeClaims[i]
+			inflightNodeClaim = claims[i]
 			updatedRequirements = r
 			updatedInstanceTypes = its
 			offeringsToReserve = ofr
@@ -730,6 +822,8 @@ func (s *Scheduler) addToInflightNode(ctx context.Context, pod *corev1.Pod, volu
 	})
 	if inflightNodeClaim != nil {
 		inflightNodeClaim.Add(ctx, pod, s.cachedPodData[pod.UID], updatedRequirements, updatedInstanceTypes, volumes, offeringsToReserve, allocationResult, s.allocator)
+		s.recordPlacement(Placement{Pod: pod, NodeClaim: inflightNodeClaim.hostname, NodePool: inflightNodeClaim.NodePoolName},
+			inflightNodeClaim.unreplayable(ctx, pod, s.cachedPodData[pod.UID], volumes))
 		return nil
 	}
 	return fmt.Errorf("failed scheduling pod to inflight nodes")
@@ -745,30 +839,31 @@ func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod, volu
 	var offeringsToReserve []*cloudprovider.Offering
 	var allocationResult *dynamicresources.AllocationResult
 
-	errs := make([]error, len(s.nodeClaimTemplates))
-	parallelizeUntil(s.numConcurrentReconciles, len(s.nodeClaimTemplates), func(i int) bool {
-		its := s.nodeClaimTemplates[i].InstanceTypeOptions
+	templates := s.nodeClaimTemplatesFor(pod)
+	errs := make([]error, len(templates))
+	parallelizeUntil(s.numConcurrentReconciles, len(templates), func(i int) bool {
+		its := templates[i].InstanceTypeOptions
 		// if limits have been applied to the nodepool, ensure we filter instance types to avoid violating those limits
-		if remaining, ok := s.remainingResources[s.nodeClaimTemplates[i].NodePoolName]; ok {
+		if remaining, ok := s.remainingResources[templates[i].NodePoolName]; ok {
 			// Node limits can be enforced early, since we know exactly how much capacity in nodes will be consumed by any instance type (1 node).
 			nodesRemaining, ok := remaining[resources.Node]
 			if ok && nodesRemaining.IsZero() {
-				errs[i] = serrors.Wrap(fmt.Errorf("node limits have been exhausted for nodepool"), "NodePool", klog.KRef("", s.nodeClaimTemplates[i].NodePoolName))
+				errs[i] = serrors.Wrap(fmt.Errorf("node limits have been exhausted for nodepool"), "NodePool", klog.KRef("", templates[i].NodePoolName))
 				return true
 			}
 			its = filterByRemainingResources(its, remaining)
 			if len(its) == 0 {
-				errs[i] = serrors.Wrap(fmt.Errorf("all available instance types exceed limits for nodepool"), "NodePool", klog.KRef("", s.nodeClaimTemplates[i].NodePoolName))
+				errs[i] = serrors.Wrap(fmt.Errorf("all available instance types exceed limits for nodepool"), "NodePool", klog.KRef("", templates[i].NodePoolName))
 				return true
-			} else if len(s.nodeClaimTemplates[i].InstanceTypeOptions) != len(its) {
+			} else if len(templates[i].InstanceTypeOptions) != len(its) {
 				log.FromContext(ctx).V(1).WithValues(
-					"NodePool", klog.KRef("", s.nodeClaimTemplates[i].NodePoolName),
+					"NodePool", klog.KRef("", templates[i].NodePoolName),
 				).Info("instance types were excluded because they would breach limits",
-					"excluded", len(s.nodeClaimTemplates[i].InstanceTypeOptions)-len(its),
-					"total", len(s.nodeClaimTemplates[i].InstanceTypeOptions))
+					"excluded", len(templates[i].InstanceTypeOptions)-len(its),
+					"total", len(templates[i].InstanceTypeOptions))
 			}
 		}
-		nodeClaim := NewNodeClaim(s.nodeClaimTemplates[i], s.topology, s.daemonOverheadGroups[s.nodeClaimTemplates[i]], its, s.reservationManager, s.reservedOfferingMode, s.creditReservationCapacity)
+		nodeClaim := NewNodeClaim(templates[i], s.topology, s.daemonOverheadGroups[templates[i]], its, s.reservationManager, s.reservedOfferingMode, s.creditReservationCapacity)
 		r, its, ofs, result, err := nodeClaim.CanAdd(ctx, pod, s.cachedPodData[pod.UID], volumes, s.minValuesPolicy == karpopts.MinValuesPolicyBestEffort, s.allocator)
 		if err != nil {
 			errs[i] = err
@@ -826,20 +921,44 @@ func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod, volu
 		// we will launch this nodeClaim and need to track its maximum possible resource usage against our remaining resources
 		newNodeClaim.Add(ctx, pod, s.cachedPodData[pod.UID], updatedRequirements, updatedInstanceTypes, volumes, offeringsToReserve, allocationResult, s.allocator)
 		s.newNodeClaims = append(s.newNodeClaims, newNodeClaim)
+		if at, ok := s.replayedAt(pod); ok {
+			s.replayClaims[at.NodeClaim] = newNodeClaim
+		}
+		s.recordPlacement(Placement{Pod: pod, NodeClaim: newNodeClaim.hostname, NodePool: newNodeClaim.NodePoolName},
+			newNodeClaim.unreplayable(ctx, pod, s.cachedPodData[pod.UID], volumes))
 		s.remainingResources[newNodeClaim.NodePoolName] = subtractMax(s.remainingResources[newNodeClaim.NodePoolName], newNodeClaim.InstanceTypeOptions)
 		return nil
 	}
 	return multierr.Combine(errs...)
 }
 
-func (s *Scheduler) calculateExistingNodeClaims(ctx context.Context, stateNodes []*state.StateNode, daemonSetPods []*corev1.Pod, nodePoolMap map[string]*v1.NodePool, enforceConsolidateAfter bool) {
-	// create our existing nodes
-	for _, node := range stateNodes {
+// onDeletingNode reports whether the pod is bound to a node marked for deletion, whose pods may go to a node under
+// consolidateAfter.
+func (s *Scheduler) onDeletingNode(p *corev1.Pod) bool {
+	if p.Spec.NodeName == "" {
+		return false
+	}
+	n := s.cluster.NodeByName(p.Spec.NodeName)
+	return n != nil && n.MarkedForDeletion()
+}
+
+func (s *Scheduler) calculateExistingNodeClaims(ctx context.Context, stateNodes []*state.StateNode, daemonSetPods []*corev1.Pod, nodePools map[string]*v1.NodePool, enforceConsolidateAfter bool) {
+	nodes := stateNodes
+	if s.replay != nil && s.replay.destinationsOnly {
+		// A replay on its destinations builds existing nodes only for them (ReplayOnDestinations); every other node
+		// counts only for topology domains (NewTopology) and, through the NodePools' usage, their limits.
+		nodes = s.replay.nodes
+	}
+	for pool, limits := range s.remainingResources {
+		if len(limits) > 0 {
+			s.remainingResources[pool] = resources.Subtract(limits, s.poolUsage(pool))
+		}
+	}
+	for _, node := range nodes {
 		taints := node.Taints()
 		daemons := s.getCompatibleDaemonPods(ctx, node, taints, daemonSetPods)
-		isUnderConsolidateAfter := enforceConsolidateAfter && disruption.IsUnderConsolidateAfter(nodePoolMap[node.Name()], node.NodeClaim, s.clock)
+		isUnderConsolidateAfter := enforceConsolidateAfter && disruption.IsUnderConsolidateAfter(nodePools[node.Labels()[v1.NodePoolLabelKey]], node.NodeClaim, s.clock)
 		s.existingNodes = append(s.existingNodes, NewExistingNode(node, s.topology, taints, resources.RequestsForPods(daemons...), s.instanceTypeForNode(node), isUnderConsolidateAfter))
-		s.updateRemainingResources(node)
 	}
 	s.sortExistingNodes()
 }
@@ -874,14 +993,17 @@ func (s *Scheduler) isDaemonPodCompatibleWithNode(p *corev1.Pod, taints []corev1
 	return true
 }
 
-// updateRemainingResources updates the remaining resources for the node's nodepool
-func (s *Scheduler) updateRemainingResources(node *state.StateNode) {
-	// We don't use the status field and instead recompute the remaining resources to ensure we have a consistent view
-	// of the cluster during scheduling.  Depending on how node creation falls out, this will also work for cases where
-	// we don't create NodeClaim resources.
-	if _, ok := s.remainingResources[node.Labels()[v1.NodePoolLabelKey]]; ok {
-		s.remainingResources[node.Labels()[v1.NodePoolLabelKey]] = resources.Subtract(s.remainingResources[node.Labels()[v1.NodePoolLabelKey]], node.Capacity())
+// poolUsage is what counts against a NodePool's limits in this simulation, the one formula for it: what cluster state
+// counts against the NodePool (Cluster.NodePoolResourcesFor, the capacity of every node not marked for deletion) less
+// the nodes the simulation leaves out (LeavingOut). Provisioner.Create checks the same usage, with nothing left out.
+func (s *Scheduler) poolUsage(pool string) corev1.ResourceList {
+	usage := s.cluster.NodePoolResourcesFor(pool)
+	for _, id := range s.leftOut {
+		if n := s.cluster.Node(id); n != nil && !n.MarkedForDeletion() && n.Labels()[v1.NodePoolLabelKey] == pool {
+			usage = resources.Subtract(usage, n.Capacity())
+		}
 	}
+	return usage
 }
 
 // sortExistingNodes sorts existing nodes with initialized nodes first
@@ -889,15 +1011,22 @@ func (s *Scheduler) sortExistingNodes() {
 	// Order the existing nodes for scheduling with initialized nodes first
 	// This is done specifically for consolidation where we want to make sure we schedule to initialized nodes
 	// before we attempt to schedule uninitialized ones
-	sort.SliceStable(s.existingNodes, func(i, j int) bool {
-		if s.existingNodes[i].Initialized() && !s.existingNodes[j].Initialized() {
-			return true
+	// Each node's key is read once: reading Initialized and Name in the comparison read the labels O(n log n) times.
+	type keyed struct {
+		node        *ExistingNode
+		initialized bool
+		name        string
+	}
+	nodes := lo.Map(s.existingNodes, func(n *ExistingNode, _ int) keyed { return keyed{n, n.Initialized(), n.Name()} })
+	sort.SliceStable(nodes, func(i, j int) bool {
+		if nodes[i].initialized != nodes[j].initialized {
+			return nodes[i].initialized
 		}
-		if !s.existingNodes[i].Initialized() && s.existingNodes[j].Initialized() {
-			return false
-		}
-		return s.existingNodes[i].Name() < s.existingNodes[j].Name()
+		return nodes[i].name < nodes[j].name
 	})
+	for i := range nodes {
+		s.existingNodes[i] = nodes[i].node
+	}
 }
 
 // computeEffectiveZoneFromPod calculates the effective zone constraint by intersecting
@@ -1072,7 +1201,7 @@ func isDaemonPodCompatible(nodeClaimTemplate *NodeClaimTemplate, it *cloudprovid
 	for {
 		podRequirements := scheduling.NewStrictPodRequirements(pod)
 		// We don't consider pod preferences for scheduling requirements since we know that pod preferences won't matter with Daemonset scheduling
-		if nodeClaimTemplate.Requirements.IsCompatible(podRequirements, scheduling.AllowUndefinedWellKnownLabels) &&
+		if nodeClaimTemplate.Requirements.IsCompatible(podRequirements, scheduling.AllowUndefined(v1.WellKnownLabels)) &&
 			// We use Intersects instead of IsCompatible for instance type requirements since we want to ignore any custom keys on the daemonset pod since they
 			// will not be available on the instance type requirements.
 			it.Requirements.Intersects(podRequirements) == nil {

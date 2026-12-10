@@ -21,12 +21,14 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/awslabs/operatorpkg/option"
 	"github.com/awslabs/operatorpkg/serrors"
+	"github.com/awslabs/operatorpkg/status"
 	"github.com/samber/lo"
 	"go.uber.org/multierr"
 	appsv1 "k8s.io/api/apps/v1"
@@ -59,13 +61,16 @@ type Cluster struct {
 	clock         clock.Clock
 	hasSynced     atomic.Bool
 
-	mu                        sync.RWMutex
-	nodes                     map[string]*StateNode           // provider id -> cached node
-	bindings                  map[types.NamespacedName]string // pod namespaced named -> node name
-	nodeNameToProviderID      map[string]string               // node name -> provider id
-	nodeClaimNameToProviderID map[string]string               // node claim name -> provider id
-	nodePoolResources         map[string]corev1.ResourceList  // node pool name -> resource list
-	daemonSetPods             sync.Map                        // daemonSet -> existing pod
+	mu       sync.RWMutex
+	nodes    map[string]*StateNode           // provider id -> cached node
+	bindings map[types.NamespacedName]string // pod namespaced named -> node name
+	// nodePods is, for each node by provider ID, what each pod bound to it adds to its record (podUsage). Only cluster
+	// state reads it, under its lock; records hold only the totals.
+	nodePods                  map[string]map[types.NamespacedName]podUsage
+	nodeNameToProviderID      map[string]string              // node name -> provider id
+	nodeClaimNameToProviderID map[string]string              // node claim name -> provider id
+	nodePoolResources         map[string]corev1.ResourceList // node pool name -> resource list
+	daemonSetPods             sync.Map                       // daemonSet -> existing pod
 
 	repairPolicyMatcher *health.RepairPolicyMatcher // nil when node repair is disabled
 
@@ -103,6 +108,18 @@ type Cluster struct {
 	// into the pending set. Any replacement must fit both real and virtual pods.
 	bufferPodCountsMu sync.RWMutex
 	bufferPodCounts   map[string]int
+
+	// budgets is each NodePool's nodes as its disruption budgets count them, recounted for every node a change to
+	// its budget facts touches (recount).
+	budgets *budgetCounts
+}
+
+// Node returns the record of the node with providerID, or nil if cluster state has none. Records never change
+// (StateNode), so the caller may keep it.
+func (c *Cluster) Node(providerID string) *StateNode {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.nodes[providerID]
 }
 
 type ClusterOptions struct {
@@ -120,12 +137,14 @@ func WithRepairPolicyMatcher(matcher *health.RepairPolicyMatcher) option.Functio
 func NewCluster(clk clock.Clock, client client.Client, cloudProvider cloudprovider.CloudProvider, opts ...option.Function[ClusterOptions]) *Cluster {
 	o := option.Resolve(opts...)
 	return &Cluster{
+		budgets:                   newBudgetCounts(),
 		repairPolicyMatcher:       o.repairPolicyMatcher,
 		clock:                     clk,
 		kubeClient:                client,
 		cloudProvider:             cloudProvider,
 		nodes:                     map[string]*StateNode{},
 		bindings:                  map[types.NamespacedName]string{},
+		nodePods:                  map[string]map[types.NamespacedName]podUsage{},
 		daemonSetPods:             sync.Map{},
 		nodeNameToProviderID:      map[string]string{},
 		nodeClaimNameToProviderID: map[string]string{},
@@ -265,8 +284,8 @@ func (c *Cluster) ForPodsWithAntiAffinity(fn func(p *corev1.Pod, n *corev1.Node)
 	})
 }
 
-// Nodes returns an iterator which iterates over the state nodes in the cluster under a read-lock. It is not safe to
-// store the state.StateNode object and it should only be accessed while the iterator is active.
+// Nodes returns an iterator which iterates over the state nodes in the cluster under a read-lock. Records never change
+// (StateNode), so a caller may keep one and read it after the iterator is done; it is the node as it was when read.
 func (c *Cluster) Nodes() iter.Seq[*StateNode] {
 	return func(yield func(*StateNode) bool) {
 		c.mu.RLock()
@@ -279,15 +298,37 @@ func (c *Cluster) Nodes() iter.Seq[*StateNode] {
 	}
 }
 
-// DeepCopyNodes creates a DeepCopy of all state nodes.
-// NOTE: This is very inefficient so this should only be used when DeepCopying is absolutely necessary
-func (c *Cluster) DeepCopyNodes() StateNodes {
+// NodeByName returns the record of the node named name, or nil if cluster state has none. Records never change
+// (StateNode), so the caller may keep it.
+func (c *Cluster) NodeByName(name string) *StateNode {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	id, ok := c.nodeNameToProviderID[name]
+	if !ok {
+		return nil
+	}
+	return c.nodes[id]
+}
 
-	return lo.Map(lo.Values(c.nodes), func(n *StateNode, _ int) *StateNode {
-		return n.DeepCopy()
-	})
+// NodeByNodeClaim returns the record of the node whose NodeClaim is named name, or nil if cluster state has none.
+// Records never change (StateNode), so the caller may keep it.
+func (c *Cluster) NodeByNodeClaim(name string) *StateNode {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	id, ok := c.nodeClaimNameToProviderID[name]
+	if !ok {
+		return nil
+	}
+	return c.nodes[id]
+}
+
+// ListNodes returns every node's record, read together under the lock, so they are the cluster's nodes as they were at
+// one moment. Records never change (StateNode): the caller may keep them and read them without the lock, and nothing
+// is copied.
+func (c *Cluster) ListNodes() StateNodes {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return slices.Collect(maps.Values(c.nodes))
 }
 
 // RepairPolicyMatcher returns the matcher cluster state matches Nodes with, or nil when node repair is disabled.
@@ -313,7 +354,7 @@ func (c *Cluster) NominateNodeForPod(ctx context.Context, providerID string) {
 	defer c.mu.Unlock()
 
 	if n, ok := c.nodes[providerID]; ok {
-		n.Nominate(ctx, c.clock) // extends nomination window if already nominated
+		c.nodes[providerID] = n.nominated(ctx, c.clock) // extends nomination window if already nominated
 	}
 }
 
@@ -348,11 +389,13 @@ func (c *Cluster) BufferPodCount(providerID string) int {
 func (c *Cluster) UnmarkForDeletion(providerIDs ...string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer c.recount(providerIDs...)
 
 	for _, id := range providerIDs {
-		if n, ok := c.nodes[id]; ok {
-			oldNode := n.ShallowCopy()
+		if oldNode, ok := c.nodes[id]; ok {
+			n := oldNode.shallowCopy()
 			n.markedForDeletion = false
+			c.nodes[id] = n
 			c.updateNodePoolResources(oldNode, n)
 			if n.NodeClaim != nil && n.NodeClaim.DeletionTimestamp.IsZero() {
 				c.NodePoolState.MarkNodeClaimActive(n.NodeClaim.Labels[v1.NodePoolLabelKey], n.NodeClaim.Name)
@@ -365,11 +408,13 @@ func (c *Cluster) UnmarkForDeletion(providerIDs ...string) {
 func (c *Cluster) MarkForDeletion(providerIDs ...string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer c.recount(providerIDs...)
 
 	for _, id := range providerIDs {
-		if n, ok := c.nodes[id]; ok {
-			oldNode := n.ShallowCopy()
+		if oldNode, ok := c.nodes[id]; ok {
+			n := oldNode.shallowCopy()
 			n.markedForDeletion = true
+			c.nodes[id] = n
 			c.updateNodePoolResources(oldNode, n)
 			if n.NodeClaim != nil {
 				c.NodePoolState.MarkNodeClaimDeleting(n.NodeClaim.Labels[v1.NodePoolLabelKey], n.NodeClaim.Name)
@@ -381,6 +426,8 @@ func (c *Cluster) MarkForDeletion(providerIDs ...string) {
 func (c *Cluster) UpdateNodeClaim(nodeClaim *v1.NodeClaim) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	oldID := c.nodeClaimNameToProviderID[nodeClaim.Name]
+	defer c.recount(oldID, nodeClaim.Status.ProviderID)
 
 	// If the nodeclaim has a providerID, create a StateNode for it, and populate the data.
 	// We only need to do this for a nodeclaim with a providerID as nodeclaims without provider IDs haven't
@@ -406,6 +453,8 @@ func (c *Cluster) UpdateNodeClaim(nodeClaim *v1.NodeClaim) {
 func (c *Cluster) DeleteNodeClaim(name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	id := c.nodeClaimNameToProviderID[name]
+	defer c.recount(id)
 
 	c.cleanupNodeClaim(name)
 	ClusterStateNodesCount.Set(float64(len(c.nodes)), nil)
@@ -414,6 +463,8 @@ func (c *Cluster) DeleteNodeClaim(name string) {
 func (c *Cluster) UpdateNode(ctx context.Context, node *corev1.Node) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	oldID := c.nodeNameToProviderID[node.Name]
+	defer func() { c.recount(oldID, c.nodeNameToProviderID[node.Name]) }()
 
 	managed := node.Labels[v1.NodePoolLabelKey] != ""
 	initialized := node.Labels[v1.NodeInitializedLabelKey] != ""
@@ -442,6 +493,8 @@ func (c *Cluster) UpdateNode(ctx context.Context, node *corev1.Node) error {
 func (c *Cluster) DeleteNode(name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	id := c.nodeNameToProviderID[name]
+	defer c.recount(id)
 	c.cleanupNode(name)
 	ClusterStateNodesCount.Set(float64(len(c.nodes)), nil)
 }
@@ -449,7 +502,6 @@ func (c *Cluster) DeleteNode(name string) {
 func (c *Cluster) UpdatePod(ctx context.Context, pod *corev1.Pod) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
 	var err error
 	if podutils.IsTerminal(pod) {
 		c.updateNodeUsageFromPodCompletion(client.ObjectKeyFromObject(pod))
@@ -540,7 +592,7 @@ func (c *Cluster) MarkPodSchedulingDecisions(ctx context.Context, podErrors map[
 			}
 			// If the pod is scheduled to a nodePool and if the nodePool has NodeRegistrationHealthy=true
 			// then mark the time when we thought it can schedule to now.
-			if nodePoolName != "" && nodePool.StatusConditions().IsTrue(v1.ConditionTypeNodeRegistrationHealthy) {
+			if nodePoolName != "" && nodePool.StatusConditions(status.WithObservedOnly()).IsTrue(v1.ConditionTypeNodeRegistrationHealthy) {
 				c.podHealthyNodePoolScheduledTime.LoadOrStore(nn, c.clock.Now())
 			} else {
 				// If the pod was scheduled to a healthy nodePool earlier but is now getting scheduled to an
@@ -665,6 +717,21 @@ func (c *Cluster) NodePoolResourcesFor(nodePoolName string) corev1.ResourceList 
 	return maps.Clone(c.nodePoolResources[nodePoolName])
 }
 
+// NodePoolResourcesAndUnlaunched returns NodePoolResourcesFor(nodePoolName) and, read under the same lock, those of
+// nodeClaims that cluster state knows but hasn't launched, so counts in no NodePool's resources.
+func (c *Cluster) NodePoolResourcesAndUnlaunched(nodePoolName string, nodeClaims []string) (corev1.ResourceList, sets.Set[string]) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	unlaunched := sets.New[string]()
+	for _, name := range nodeClaims {
+		if providerID, ok := c.nodeClaimNameToProviderID[name]; ok && providerID == "" {
+			unlaunched.Insert(name)
+		}
+	}
+	return maps.Clone(c.nodePoolResources[nodePoolName]), unlaunched
+}
+
 // Reset the cluster state for unit testing
 func (c *Cluster) Reset() {
 	c.unsyncedTimeMu.Lock()
@@ -681,6 +748,7 @@ func (c *Cluster) Reset() {
 	c.NodePoolState.Reset()
 	c.nodePoolResources = map[string]corev1.ResourceList{}
 	c.bindings = map[types.NamespacedName]string{}
+	c.nodePods = map[string]map[types.NamespacedName]podUsage{}
 	c.antiAffinityPods = sync.Map{}
 	c.daemonSetPods = sync.Map{}
 	c.podAcks = sync.Map{}
@@ -688,6 +756,7 @@ func (c *Cluster) Reset() {
 	c.podsSchedulableTimes = sync.Map{}
 	c.podToNodeClaim = sync.Map{}
 	c.bufferPodCounts = map[string]int{}
+	c.budgets.reset()
 }
 
 // sets the cluster to be synced or unsynced for unit testing
@@ -748,6 +817,7 @@ func (c *Cluster) newStateFromNodeClaim(nodeClaim *v1.NodeClaim, oldNode *StateN
 		daemonSetLimits:   oldNode.daemonSetLimits,
 		podRequests:       oldNode.podRequests,
 		podLimits:         oldNode.podLimits,
+		disruptionCost:    oldNode.disruptionCost,
 		hostPortUsage:     oldNode.hostPortUsage,
 		volumeUsage:       oldNode.volumeUsage,
 		markedForDeletion: oldNode.markedForDeletion,
@@ -771,10 +841,13 @@ func (c *Cluster) cleanupNodeClaim(name string) {
 		if c.nodes[id].Node == nil {
 			c.updateNodePoolResources(c.nodes[id], nil)
 			delete(c.nodes, id)
+			delete(c.nodePods, id)
 		} else {
-			oldNode := c.nodes[id].ShallowCopy()
-			c.nodes[id].NodeClaim = nil
-			c.updateNodePoolResources(oldNode, c.nodes[id])
+			oldNode := c.nodes[id]
+			n := oldNode.shallowCopy()
+			n.NodeClaim = nil
+			c.nodes[id] = n
+			c.updateNodePoolResources(oldNode, n)
 		}
 		c.MarkUnconsolidated()
 	}
@@ -794,22 +867,17 @@ func (c *Cluster) newStateFromNode(ctx context.Context, node *corev1.Node, oldNo
 	n := &StateNode{
 		Node:              node,
 		NodeClaim:         oldNode.NodeClaim,
-		daemonSetRequests: map[types.NamespacedName]corev1.ResourceList{},
-		daemonSetLimits:   map[types.NamespacedName]corev1.ResourceList{},
-		podRequests:       map[types.NamespacedName]corev1.ResourceList{},
-		podLimits:         map[types.NamespacedName]corev1.ResourceList{},
 		hostPortUsage:     scheduling.NewHostPortUsage(),
 		volumeUsage:       scheduling.NewVolumeUsage(),
 		markedForDeletion: oldNode.markedForDeletion,
 		nominatedUntil:    oldNode.nominatedUntil,
 	}
 	n.repairPolicyMatches = c.matchRepairPolicies(ctx, node, oldNode)
-	if err := multierr.Combine(
-		c.populateResourceRequests(ctx, n),
-		c.populateVolumeLimits(ctx, n),
-	); err != nil {
+	n, pods, err := c.populateResourceRequests(ctx, n)
+	if err = multierr.Combine(err, c.populateVolumeLimits(ctx, n)); err != nil {
 		return nil, err
 	}
+	c.nodePods[node.Spec.ProviderID] = pods
 	// Cleanup the old node with its old providerID if its providerID changes
 	// This can happen since nodes don't get created with providerIDs. Rather, CCM picks up the
 	// created node and injects the providerID into the spec.providerID
@@ -826,10 +894,13 @@ func (c *Cluster) cleanupNode(name string) {
 		if c.nodes[id].NodeClaim == nil {
 			c.updateNodePoolResources(c.nodes[id], nil)
 			delete(c.nodes, id)
+			delete(c.nodePods, id)
 		} else {
-			oldNode := c.nodes[id].ShallowCopy()
-			c.nodes[id].Node = nil
-			c.updateNodePoolResources(oldNode, c.nodes[id])
+			oldNode := c.nodes[id]
+			n := oldNode.shallowCopy()
+			n.Node = nil
+			c.nodes[id] = n
+			c.updateNodePoolResources(oldNode, n)
 		}
 		delete(c.nodeNameToProviderID, name)
 		c.MarkUnconsolidated()
@@ -925,23 +996,31 @@ func (c *Cluster) populateVolumeLimits(ctx context.Context, n *StateNode) error 
 	return nil
 }
 
-func (c *Cluster) populateResourceRequests(ctx context.Context, n *StateNode) error {
+// populateResourceRequests returns the new record n with the usage of the pods bound to its Node added, and each pod's
+// usage (Cluster.nodePods).
+func (c *Cluster) populateResourceRequests(ctx context.Context, n *StateNode) (*StateNode, map[types.NamespacedName]podUsage, error) {
 	var pods corev1.PodList
 	if err := c.kubeClient.List(ctx, &pods, client.MatchingFields{"spec.nodeName": n.Node.Name}); err != nil {
-		return fmt.Errorf("listing pods, %w", err)
+		return n, nil, fmt.Errorf("listing pods, %w", err)
 	}
+	usage := map[types.NamespacedName]podUsage{}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		if podutils.IsTerminal(pod) {
 			continue
 		}
-		if err := n.updateForPod(ctx, c.kubeClient, pod); err != nil {
-			return err
+		u, err := newPodUsage(ctx, c.kubeClient, pod)
+		if err != nil {
+			return n, nil, err
 		}
+		key := client.ObjectKeyFromObject(pod)
+		old, had := usage[key]
+		n = n.withUsage(key, pod, lo.Ternary(had, &old, nil), &u)
+		usage[key] = u
 		c.cleanupOldBindings(pod)
-		c.bindings[client.ObjectKeyFromObject(pod)] = pod.Spec.NodeName
+		c.bindings[key] = pod.Spec.NodeName
 	}
-	return nil
+	return n, usage, nil
 }
 
 // updateNodeUsageFromPod is called every time a reconcile event occurs for the pod. If the pods binding has changed
@@ -952,13 +1031,24 @@ func (c *Cluster) updateNodeUsageFromPod(ctx context.Context, pod *corev1.Pod) e
 		return nil
 	}
 
-	n, ok := c.nodes[c.nodeNameToProviderID[pod.Spec.NodeName]]
+	id := c.nodeNameToProviderID[pod.Spec.NodeName]
+	n, ok := c.nodes[id]
 	if !ok {
 		// the node must exist for us to update the resource requests on the node
 		return errors.NewNotFound(schema.GroupResource{Resource: "Node"}, pod.Spec.NodeName)
 	}
-	if err := n.updateForPod(ctx, c.kubeClient, pod); err != nil {
+	u, err := newPodUsage(ctx, c.kubeClient, pod)
+	if err != nil {
 		return err
+	}
+	key := client.ObjectKeyFromObject(pod)
+	if c.nodePods[id] == nil {
+		c.nodePods[id] = map[types.NamespacedName]podUsage{}
+	}
+	// A change that changes nothing the record holds (a new condition, the most common pod update) replaces nothing.
+	if old, had := c.nodePods[id][key]; !had || !old.equal(u) {
+		c.nodes[id] = n.withUsage(key, pod, lo.Ternary(had, &old, nil), &u)
+		c.nodePods[id][key] = u
 	}
 	c.cleanupOldBindings(pod)
 	c.bindings[client.ObjectKeyFromObject(pod)] = pod.Spec.NodeName
@@ -973,12 +1063,17 @@ func (c *Cluster) updateNodeUsageFromPodCompletion(podKey types.NamespacedName) 
 	}
 
 	delete(c.bindings, podKey)
-	n, ok := c.nodes[c.nodeNameToProviderID[nodeName]]
-	if !ok {
-		// we weren't tracking the node yet, so nothing to do
+	c.removePod(c.nodeNameToProviderID[nodeName], podKey)
+}
+
+// removePod takes the pod's usage off the record of the node with the provider ID, if the record has it.
+func (c *Cluster) removePod(id string, podKey types.NamespacedName) {
+	u, ok := c.nodePods[id][podKey]
+	if !ok || c.nodes[id] == nil {
 		return
 	}
-	n.cleanupForPod(podKey)
+	c.nodes[id] = c.nodes[id].withUsage(podKey, nil, &u, nil)
+	delete(c.nodePods[id], podKey)
 }
 
 func (c *Cluster) cleanupOldBindings(pod *corev1.Pod) {
@@ -989,9 +1084,9 @@ func (c *Cluster) cleanupOldBindings(pod *corev1.Pod) {
 		}
 		// the pod has switched nodes, this can occur if a pod name was re-used, and it was deleted/re-created rapidly,
 		// binding to a different node the second time
-		if oldNode, ok := c.nodes[c.nodeNameToProviderID[oldNodeName]]; ok {
+		if id := c.nodeNameToProviderID[oldNodeName]; c.nodes[id] != nil {
 			// we were tracking the old node, so we need to reduce its capacity by the amount of the pod that left
-			oldNode.cleanupForPod(client.ObjectKeyFromObject(pod))
+			c.removePod(id, client.ObjectKeyFromObject(pod))
 			delete(c.bindings, client.ObjectKeyFromObject(pod))
 		}
 	}

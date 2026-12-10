@@ -293,11 +293,13 @@ func (p *Provisioner) NewScheduler(
 	if err != nil {
 		return nil, fmt.Errorf("listing nodepools, %w", err)
 	}
+	// A static NodePool is given to the scheduler only for the static NodeClaims opts open (OpenStaticNodeClaims).
+	static := scheduler.StaticNodePools(opts...)
 	nodePools = lo.Filter(nodePools, func(np *v1.NodePool, _ int) bool {
 		if nodepoolutils.IsStatic(np) {
-			return false
+			return static.Has(np.Name)
 		}
-		if !np.StatusConditions().IsTrue(status.ConditionReady) {
+		if !np.StatusConditions(status.WithObservedOnly()).IsTrue(status.ConditionReady) {
 			log.FromContext(ctx).WithValues("NodePool", klog.KObj(np)).Error(err, "ignoring nodepool, not ready")
 			return false
 		}
@@ -382,7 +384,42 @@ func (p *Provisioner) NewScheduler(
 	return scheduler.NewScheduler(ctx, p.kubeClient, nodePools, p.cluster, stateNodes, topology, instanceTypes, daemonSetPods, p.recorder, p.clock, volumeReqs, allocator, deletingPodUIDs, predictionStore, opts...), nil
 }
 
+// Schedule simulates scheduling the pending pods and the pods on deleting nodes, then records the decision: which pods
+// were schedulable, and which existing nodes are nominated for them.
 func (p *Provisioner) Schedule(ctx context.Context) (scheduler.Results, error) {
+	results, err := p.Simulate(ctx)
+	if err != nil {
+		return scheduler.Results{}, err
+	}
+	p.RecordDecisions(ctx, results)
+	return results, nil
+}
+
+// RecordDecisions marks in cluster state when the results' pods were found schedulable, and nominates the existing
+// nodes the results place pods on. Schedule calls it; a caller that simulates first and decides later calls it once
+// it chooses to act on the results.
+func (p *Provisioner) RecordDecisions(ctx context.Context, results scheduler.Results) {
+	p.MarkSchedulingDecisions(ctx, results)
+	results.Record(ctx, p.recorder, p.cluster)
+}
+
+// MarkSchedulingDecisions marks in cluster state when the results' pods were found schedulable or unschedulable,
+// without nominating any node.
+func (p *Provisioner) MarkSchedulingDecisions(ctx context.Context, results scheduler.Results) {
+	// Mark in memory when these pods were marked as schedulable or when we made a decision on the pods.
+	// Virtual buffer pods are excluded — they never exist in etcd, so their entries would never be
+	// cleaned up and would leak memory when buffers are deleted or scaled down.
+	p.cluster.MarkPodSchedulingDecisions(ctx,
+		filterVirtualPodErrors(results.PodErrors),
+		filterVirtualPodMapping(results.NodePoolToPodMapping()),
+		// Only passing existing nodes here and not new nodeClaims because
+		// these nodeClaims don't have a name until they are created
+		filterVirtualPodMapping(results.ExistingNodeToPodMapping()))
+}
+
+// Simulate computes a provisioning decision without recording it: it writes nothing to the API server and nominates
+// nothing in cluster state.
+func (p *Provisioner) Simulate(ctx context.Context) (scheduler.Results, error) {
 	defer metrics.Measure(scheduler.DurationSeconds, map[string]string{scheduler.ControllerLabel: injection.GetControllerName(ctx)})()
 	start := time.Now()
 
@@ -395,7 +432,7 @@ func (p *Provisioner) Schedule(ctx context.Context) (scheduler.Results, error) {
 	// We don't consider the nodes that are MarkedForDeletion since this capacity shouldn't be considered
 	// as persistent capacity for the cluster (since it will soon be removed). Additionally, we are scheduling for
 	// the pods that are on these nodes so the MarkedForDeletion node capacity can't be considered.
-	nodes := p.cluster.DeepCopyNodes()
+	nodes := p.cluster.ListNodes()
 
 	// Get pods, exit if nothing to do
 	pendingPods, err := p.GetPendingPods(ctx)
@@ -438,6 +475,7 @@ func (p *Provisioner) Schedule(ctx context.Context) (scheduler.Results, error) {
 	if err != nil {
 		if errors.Is(err, ErrNodePoolsNotFound) {
 			log.FromContext(ctx).Info("no dynamic nodepools found")
+			// Recorded here, not by RecordDecisions, because the empty results returned below carry no pod errors.
 			p.cluster.MarkPodSchedulingDecisions(ctx, lo.SliceToMap(pods, func(p *corev1.Pod) (*corev1.Pod, error) {
 				return p, fmt.Errorf("no dynamic nodepools found")
 			}), nil, nil)
@@ -479,16 +517,6 @@ func (p *Provisioner) Schedule(ctx context.Context) (scheduler.Results, error) {
 			"duration", time.Since(start),
 		).Info("found provisionable pod(s)")
 	}
-	// Mark in memory when these pods were marked as schedulable or when we made a decision on the pods.
-	// Virtual buffer pods are excluded — they never exist in etcd, so their entries would never be
-	// cleaned up and would leak memory when buffers are deleted or scaled down.
-	p.cluster.MarkPodSchedulingDecisions(ctx,
-		filterVirtualPodErrors(results.PodErrors),
-		filterVirtualPodMapping(results.NodePoolToPodMapping()),
-		// Only passing existing nodes here and not new nodeClaims because
-		// these nodeClaims don't have a name until they are created
-		filterVirtualPodMapping(results.ExistingNodeToPodMapping()))
-	results.Record(ctx, p.recorder, p.cluster)
 	return results, nil
 }
 
@@ -499,7 +527,8 @@ func (p *Provisioner) Create(ctx context.Context, n *scheduler.NodeClaim, opts .
 	if err := p.kubeClient.Get(ctx, types.NamespacedName{Name: n.NodePoolName}, latest); err != nil {
 		return "", fmt.Errorf("getting current resource usage, %w", err)
 	}
-	if err := latest.Spec.Limits.ExceededBy(p.cluster.NodePoolResourcesFor(n.NodePoolName)); err != nil {
+	// Static room isn't tested here: static provisioning and the disruption queue reserve it before they create.
+	if err := LimitsAllow(latest, p.cluster.NodePoolResourcesFor(n.NodePoolName), 0, 0); err != nil {
 		return "", err
 	}
 	nodeClaim := n.ToNodeClaim()
@@ -578,12 +607,12 @@ func (p *Provisioner) getDaemonSetPods(ctx context.Context) ([]*corev1.Pod, erro
 		// https://github.com/kubernetes/kubernetes/blob/c5cf0ac1889f55ab51749798bec684aed876709d/pkg/controller/daemon/util/daemonset_util.go#L176
 		if d.Spec.Template.Spec.Affinity != nil && d.Spec.Template.Spec.Affinity.NodeAffinity != nil && d.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution != nil {
 			if pod.Spec.Affinity == nil {
-				pod.Spec.Affinity = &corev1.Affinity{}
+				pod.Spec.Affinity = &corev1.Affinity{} // owned: a copy or a new pod
 			}
 			if pod.Spec.Affinity.NodeAffinity == nil {
-				pod.Spec.Affinity.NodeAffinity = &corev1.NodeAffinity{}
+				pod.Spec.Affinity.NodeAffinity = &corev1.NodeAffinity{} // owned: a copy or a new pod
 			}
-			pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = d.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+			pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = d.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution // owned: a copy or a new pod
 		}
 		return pod
 	}), nil

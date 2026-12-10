@@ -244,7 +244,7 @@ var _ = Context("Scheduling", func() {
 				ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
 				ExpectNotScheduled(ctx, env.Client, pod)
 			})
-			It("should not schedule if node selector outside of NodePool constraints", func() {
+			It("should not schedule if node selector outside of NodePool constraints", Label("P1.17"), func() {
 				nodePool.Spec.Template.Spec.Requirements = []v1.NodeSelectorRequirementWithMinValues{
 					{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"test-zone-1"}}}
 				ExpectApplied(ctx, env.Client, nodePool)
@@ -427,7 +427,7 @@ var _ = Context("Scheduling", func() {
 			})
 		})
 		Context("Constraints Validation", func() {
-			It("should not schedule pods that have node selectors with restricted labels", func() {
+			It("should not schedule pods that have node selectors with restricted labels", Label("P1.7"), func() {
 				ExpectApplied(ctx, env.Client, nodePool)
 				for label := range v1.RestrictedLabels {
 					pod := test.UnschedulablePod(
@@ -443,7 +443,7 @@ var _ = Context("Scheduling", func() {
 					ExpectMetricHistogramSampleCountValue("karpenter_pods_scheduling_decision_duration_seconds", 1, nil)
 				}
 			})
-			It("should not schedule pods that have node selectors with restricted domains", func() {
+			It("should not schedule pods that have node selectors with restricted domains", Label("P1.7"), func() {
 				ExpectApplied(ctx, env.Client, nodePool)
 				for domain := range v1.RestrictedLabelDomains {
 					pod := test.UnschedulablePod(
@@ -503,7 +503,7 @@ var _ = Context("Scheduling", func() {
 			})
 		})
 		Context("Scheduling Logic", func() {
-			It("should not schedule pods with nodePool which is not ready ", func() {
+			It("should not schedule pods with nodePool which is not ready ", Label("P1.10"), func() {
 				nodePool.StatusConditions().SetFalse(status.ConditionReady, "NodePoolNotReady", "Node Pool Not Ready")
 				ExpectApplied(ctx, env.Client, nodePool)
 				pod := test.UnschedulablePod()
@@ -1834,7 +1834,7 @@ var _ = Context("Scheduling", func() {
 	})
 
 	Describe("In-Flight Nodes", func() {
-		It("should not launch a second node if there is an in-flight node that can support the pod", func() {
+		It("should not launch a second node if there is an in-flight node that can support the pod", Label("P1.13"), func() {
 			opts := test.PodOptions{ResourceRequirements: corev1.ResourceRequirements{
 				Limits: map[corev1.ResourceName]resource.Quantity{
 					corev1.ResourceCPU: resource.MustParse("10m"),
@@ -1936,7 +1936,7 @@ var _ = Context("Scheduling", func() {
 			node2 := ExpectScheduled(ctx, env.Client, secondPod)
 			Expect(node1.Name).ToNot(Equal(node2.Name))
 		})
-		It("should launch a second node if an in-flight node is terminating", func() {
+		It("should launch a second node if an in-flight node is terminating", Label("P1.13"), func() {
 			opts := test.PodOptions{ResourceRequirements: corev1.ResourceRequirements{
 				Limits: map[corev1.ResourceName]resource.Quantity{
 					corev1.ResourceCPU: resource.MustParse("10m"),
@@ -1963,7 +1963,7 @@ var _ = Context("Scheduling", func() {
 			Expect(node1.Name).ToNot(Equal(node2.Name))
 		})
 		Context("Topology", func() {
-			It("should balance pods across zones with in-flight nodes", func() {
+			It("should balance pods across zones with in-flight nodes", Label("P1.22"), func() {
 				labels := map[string]string{"foo": "bar"}
 				topology := []corev1.TopologySpreadConstraint{{
 					TopologyKey:       corev1.LabelTopologyZone,
@@ -2114,7 +2114,7 @@ var _ = Context("Scheduling", func() {
 				node2 := ExpectScheduled(ctx, env.Client, secondPod)
 				Expect(node1.Name).ToNot(Equal(node2.Name))
 			})
-			It("should assume pod will schedule to a tainted node with a custom startup taint", func() {
+			It("should assume pod will schedule to a tainted node with a custom startup taint", Label("P1.13"), func() {
 				opts := test.PodOptions{ResourceRequirements: corev1.ResourceRequirements{
 					Limits: map[corev1.ResourceName]resource.Quantity{
 						corev1.ResourceCPU: resource.MustParse("8"),
@@ -2178,7 +2178,7 @@ var _ = Context("Scheduling", func() {
 				node2 := ExpectScheduled(ctx, env.Client, secondPod)
 				Expect(node1.Name).ToNot(Equal(node2.Name))
 			})
-			It("should consider a tainted NotReady node as in-flight even if initialized", func() {
+			It("should consider a tainted NotReady node as in-flight even if initialized", Label("P1.25"), func() {
 				opts := test.PodOptions{ResourceRequirements: corev1.ResourceRequirements{
 					Requests: map[corev1.ResourceName]resource.Quantity{corev1.ResourceCPU: resource.MustParse("10m")},
 				}}
@@ -2207,7 +2207,7 @@ var _ = Context("Scheduling", func() {
 			})
 		})
 		Context("Daemonsets", func() {
-			It("should track daemonset usage separately so we know how many DS resources are remaining to be scheduled", func() {
+			It("should track daemonset usage separately so we know how many DS resources are remaining to be scheduled", Label("P1.24"), func() {
 				ds := test.DaemonSet(
 					test.DaemonSetOptions{PodOptions: test.PodOptions{
 						ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{
@@ -2496,7 +2496,7 @@ var _ = Context("Scheduling", func() {
 			})
 		})
 		// nolint:gosec
-		It("should pack in-flight nodes before launching new nodes", func() {
+		It("should pack in-flight nodes before launching new nodes", Label("P1.12"), func() {
 			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{
 				fake.NewInstanceType("medium",
 					fake.WithResources(corev1.ResourceList{
@@ -2535,7 +2535,7 @@ var _ = Context("Scheduling", func() {
 			}
 			Expect(nodesWithCPUFree).To(BeNumerically("<=", 1))
 		})
-		It("should not launch a second node if there is an in-flight node that can support the pod (#2011)", func() {
+		It("should not launch a second node if there is an in-flight node that can support the pod (#2011)", Label("P1.25"), func() {
 			opts := test.PodOptions{ResourceRequirements: corev1.ResourceRequirements{
 				Limits: map[corev1.ResourceName]resource.Quantity{
 					corev1.ResourceCPU: resource.MustParse("10m"),
@@ -2634,7 +2634,7 @@ var _ = Context("Scheduling", func() {
 	})
 
 	Describe("Existing Nodes", func() {
-		It("should schedule a pod to an existing node unowned by Karpenter", func() {
+		It("should schedule a pod to an existing node unowned by Karpenter", Label("P1.13"), func() {
 			node := test.Node(test.NodeOptions{
 				Allocatable: corev1.ResourceList{
 					corev1.ResourceCPU:    resource.MustParse("10"),
@@ -2689,7 +2689,7 @@ var _ = Context("Scheduling", func() {
 				Expect(node.Name).To(Equal(scheduledNode.Name))
 			}
 		})
-		It("should order initialized nodes for scheduling uninitialized nodes", func() {
+		It("should order initialized nodes for scheduling uninitialized nodes", Label("P1.12"), func() {
 			ExpectApplied(ctx, env.Client, nodePool)
 
 			var nodeClaims []*v1.NodeClaim
@@ -2815,7 +2815,7 @@ var _ = Context("Scheduling", func() {
 	})
 
 	Describe("No Pre-Binding", func() {
-		It("should not bind pods to nodes", func() {
+		It("should not bind pods to nodes", Label("P1.14"), func() {
 			opts := test.PodOptions{ResourceRequirements: corev1.ResourceRequirements{
 				Limits: map[corev1.ResourceName]resource.Quantity{
 					corev1.ResourceCPU: resource.MustParse("10m"),
@@ -2981,6 +2981,48 @@ var _ = Context("Scheduling", func() {
 			Expect(env.Client.List(ctx, &nodeList)).To(Succeed())
 			// we need to create a new node as the in-flight one can only contain 5 pods due to the CSINode volume limit
 			Expect(nodeList.Items).To(HaveLen(2))
+		})
+		It("should leave the records of the nodes it places pods on unchanged", func() {
+			// A simulation keeps what it adds to an existing node beside the node's record (ExistingNode), so a
+			// simulation given cluster state's own records, not copies, leaves them as they were.
+			ExpectApplied(ctx, env.Client, nodePool)
+			initialPod := test.UnschedulablePod(test.PodOptions{HostPorts: []int32{80}})
+			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, initialPod)
+			node := ExpectScheduled(ctx, env.Client, initialPod)
+			ExpectApplied(ctx, env.Client, &storagev1.CSINode{
+				ObjectMeta: metav1.ObjectMeta{Name: node.Name},
+				Spec: storagev1.CSINodeSpec{Drivers: []storagev1.CSINodeDriver{{
+					Name: csiProvider, NodeID: "fake-node-id", Allocatable: &storagev1.VolumeNodeResources{Count: new(int32(10))},
+				}}},
+			})
+			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
+			ExpectApplied(ctx, env.Client, test.StorageClass(test.StorageClassOptions{
+				ObjectMeta:        metav1.ObjectMeta{Name: "my-storage-class"},
+				Provisioner:       new(csiProvider),
+				VolumeBindingMode: lo.ToPtr(storagev1.VolumeBindingWaitForFirstConsumer),
+				Zones:             []string{"test-zone-1"}}))
+			var pods []*corev1.Pod
+			for i := range 3 {
+				pvc := test.PersistentVolumeClaim(test.PersistentVolumeClaimOptions{
+					StorageClassName: new("my-storage-class"),
+					ObjectMeta:       metav1.ObjectMeta{Name: fmt.Sprintf("my-claim-%d", i)},
+				})
+				ExpectApplied(ctx, env.Client, pvc)
+				pods = append(pods, test.UnschedulablePod(test.PodOptions{PersistentVolumeClaims: []string{pvc.Name}, HostPorts: []int32{int32(81 + i)}}))
+			}
+			ExpectApplied(ctx, env.Client, lo.Map(pods, func(p *corev1.Pod, _ int) client.Object { return p })...)
+
+			var records, kept []*state.StateNode
+			for n := range cluster.Nodes() {
+				records, kept = append(records, n), append(kept, n.DeepCopy())
+			}
+			s, err := prov.NewScheduler(ctx, pods, records, nil)
+			Expect(err).ToNot(HaveOccurred())
+			results, err := s.Solve(ctx, pods)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(results.PodErrors).To(BeEmpty())
+			Expect(lo.SumBy(results.ExistingNodes, func(n *scheduling.ExistingNode) int { return len(n.Pods) })).To(Equal(3))
+			Expect(records).To(Equal(kept))
 		})
 		It("should launch a single node if all pods use the same PVC", func() {
 			ExpectApplied(ctx, env.Client, nodePool)
@@ -3953,7 +3995,7 @@ var _ = Context("Scheduling", func() {
 			ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pod)
 			ExpectNotScheduled(ctx, env.Client, pod)
 		})
-		It("should not launch nodes for pod with deleting persistentVolumeClaim", func() {
+		It("should not launch nodes for pod with deleting persistentVolumeClaim", Label("P1.7"), func() {
 			sc := test.StorageClass(test.StorageClassOptions{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "default-storage-class",
@@ -4330,7 +4372,7 @@ var _ = Context("Scheduling", func() {
 	})
 
 	Describe("Deleting Nodes", func() {
-		It("should re-schedule pods from a deleting node when pods are active", func() {
+		It("should re-schedule pods from a deleting node when pods are active", Label("P1.5"), func() {
 			ExpectApplied(ctx, env.Client, nodePool)
 			pod := test.UnschedulablePod(
 				test.PodOptions{ResourceRequirements: corev1.ResourceRequirements{
@@ -4356,7 +4398,7 @@ var _ = Context("Scheduling", func() {
 				Expect(n.Labels[corev1.LabelInstanceTypeStable]).To(Equal("small-instance-type"))
 			}
 		})
-		It("should not re-schedule pods from a deleting node when pods are not active", func() {
+		It("should not re-schedule pods from a deleting node when pods are not active", Label("P1.5"), func() {
 			ExpectApplied(ctx, env.Client, nodePool)
 			pod := test.UnschedulablePod(
 				test.PodOptions{ResourceRequirements: corev1.ResourceRequirements{
@@ -4484,7 +4526,7 @@ var _ = Context("Scheduling", func() {
 			nodes := ExpectNodes(ctx, env.Client)
 			Expect(nodes).To(HaveLen(1))
 		})
-		It("should reschedule pods from a deleting node when pods are not active and they are owned by a StatefulSet", func() {
+		It("should reschedule pods from a deleting node when pods are not active and they are owned by a StatefulSet", Label("P1.5"), func() {
 			ss := test.StatefulSet()
 			ExpectApplied(ctx, env.Client, nodePool, ss)
 
@@ -4587,7 +4629,7 @@ var _ = Context("Scheduling", func() {
 	})
 
 	Describe("Metrics", func() {
-		It("should surface the queueDepth metric while executing the scheduling loop", func() {
+		It("should surface the queueDepth metric while executing the scheduling loop", Label("P0.36"), func() {
 			nodePool = test.NodePool()
 			ExpectApplied(ctx, env.Client, nodePool)
 			// all of these pods have anti-affinity to each other
@@ -4659,7 +4701,7 @@ var _ = Context("Scheduling", func() {
 			Expect(lo.FromPtr(m.Gauge.Value)).To(BeNumerically("==", 10))
 			Expect(err).To(BeNil())
 		})
-		It("should surface the schedulingDuration metric after executing a scheduling loop", func() {
+		It("should surface the schedulingDuration metric after executing a scheduling loop", Label("P0.36"), func() {
 			nodePool = test.NodePool()
 			ExpectApplied(ctx, env.Client, nodePool)
 			// all of these pods have anti-affinity to each other
@@ -5011,7 +5053,7 @@ var _ = Context("Scheduling", func() {
 			}
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{ReservedCapacity: new(true)}}))
 		})
-		It("shouldn't fallback to on-demand or spot when compatible reserved offerings are available", func() {
+		It("shouldn't fallback to on-demand or spot when compatible reserved offerings are available", Label("P1.27"), func() {
 			// With the pessimistic nature of scheduling reservations, we'll only be able to provision one instance per loop if a
 			// nodeclaim is compatible with both instance types
 			ExpectApplied(ctx, env.Client, nodePool)
@@ -5274,7 +5316,7 @@ var _ = Context("Scheduling", func() {
 			Expect(node.Labels).To(HaveKeyWithValue(v1.CapacityTypeLabelKey, Not(Equal(v1.CapacityTypeReserved))))
 			Expect(node.Labels).To(HaveKeyWithValue(corev1.LabelInstanceTypeStable, targetInstanceType.Name))
 		})
-		It("shouldn't fallback to a lower weight NodePool if a reserved offering is available", func() {
+		It("shouldn't fallback to a lower weight NodePool if a reserved offering is available", Label("P1.27"), func() {
 			nodePool.Name = "np-primary"
 			nodePool.Spec.Weight = lo.ToPtr[int32](100)
 			nodePoolFallback := test.NodePool(*nodePool, v1.NodePool{
@@ -5769,7 +5811,7 @@ var _ = Context("Scheduling", func() {
 			}, true, false),
 		)
 
-		It("should handle DaemonSet pods with DRA requirements based on IgnoreDRARequests flag value", func() {
+		It("should handle DaemonSet pods with DRA requirements based on IgnoreDRARequests flag value", Label("P1.8"), func() {
 			nodePool = test.NodePool()
 			ExpectApplied(ctx, env.Client, nodePool)
 

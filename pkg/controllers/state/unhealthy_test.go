@@ -187,7 +187,7 @@ var _ = Describe("Unhealthy Nodes", func() {
 		fresh := state.NewCluster(env.Clock, env.Client, cloudProvider, state.WithRepairPolicyMatcher(matcher))
 
 		Expect(fresh.UpdateNode(ctx, ExpectExists(ctx, env.Client, node))).To(Succeed())
-		Expect(lo.SomeBy(fresh.DeepCopyNodes(), func(n *state.StateNode) bool {
+		Expect(lo.SomeBy(fresh.ListNodes(), func(n *state.StateNode) bool {
 			return n.GetRepairResult(env.Clock.Now().Add(24*time.Hour)).Action != ""
 		})).To(BeTrue())
 	})

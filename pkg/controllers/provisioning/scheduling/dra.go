@@ -87,7 +87,7 @@ func (d *draNodeClaim) ResourceSlices() map[dynamicresources.InstanceTypeID][]dy
 	slices := make(map[dynamicresources.InstanceTypeID][]dynamicresources.ResourceSlice, len(d.nc.InstanceTypeOptions))
 	for _, it := range d.nc.InstanceTypeOptions {
 		sets := lo.Filter(it.AvailableDynamicResources(), func(dr *cloudprovider.DynamicResources, _ int) bool {
-			return d.requirements.IsCompatible(dr.Requirements, scheduling.AllowUndefinedWellKnownLabels)
+			return d.requirements.IsCompatible(dr.Requirements, scheduling.AllowUndefined(v1.WellKnownLabels))
 		})
 		slices[unique.Make(it.Name)] = templateSlices(sets)
 	}

@@ -24,6 +24,7 @@ import (
 	. "github.com/onsi/gomega"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 var _ = Describe("HostPortUsage", func() {
@@ -165,5 +166,18 @@ var _ = Describe("HostPortUsage", func() {
 			Expect(e1.Matches(e2)).To(BeFalse())
 			Expect(e2.Matches(e1)).To(BeFalse())
 		})
+	})
+	It("Clone() is changed apart from the original", func() {
+		a, b := &v1.Pod{}, &v1.Pod{}
+		a.Name, b.Name = "a", "b"
+		port := []HostPort{{IP: net.IPv4zero, Port: 80, Protocol: v1.ProtocolTCP}}
+		u := NewHostPortUsage()
+		u.Add(a, port)
+		c := u.Clone()
+		c.DeletePod(types.NamespacedName{Name: "a"})
+		c.Add(b, port)
+		Expect(u.Conflicts(b, port)).To(HaveOccurred())
+		Expect(u.Conflicts(a, port)).To(Succeed())
+		Expect(c.Conflicts(a, port)).To(HaveOccurred())
 	})
 })

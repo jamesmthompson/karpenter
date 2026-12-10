@@ -19,7 +19,6 @@ package static
 import (
 	"context"
 	"fmt"
-	"math"
 	"time"
 
 	"github.com/awslabs/operatorpkg/status"
@@ -48,7 +47,6 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
 	nodepoolutils "sigs.k8s.io/karpenter/pkg/utils/nodepool"
-	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
 type Controller struct {
@@ -95,9 +93,7 @@ func (c *Controller) Reconcile(ctx context.Context, np *v1.NodePool) (reconcile.
 		return reconcile.Result{RequeueAfter: time.Minute}, nil
 	}
 
-	limit, ok := np.Spec.Limits[resources.Node]
-	nodeLimit := lo.Ternary(ok, limit.Value(), int64(math.MaxInt64))
-	countNodeClaimsToProvision := c.cluster.NodePoolState.ReserveNodeCount(np.Name, nodeLimit, desiredReplicas-int64(runningNodeClaims))
+	countNodeClaimsToProvision := c.cluster.NodePoolState.ReserveNodeCount(np.Name, provisioning.NodeLimit(np), desiredReplicas-int64(runningNodeClaims))
 
 	if countNodeClaimsToProvision <= 0 {
 		log.FromContext(ctx).Info("nodepool node limit reached")

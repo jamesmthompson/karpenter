@@ -104,7 +104,6 @@ func (n *NodePoolState) MarkNodeClaimPendingDisruption(npName, ncName string) {
 func (n *NodePoolState) Cleanup(ncName string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-
 	npName := n.nodeClaimNameToNodePoolName[ncName]
 
 	if npState, exists := n.nodePoolNameToNodeClaimState[npName]; exists {
@@ -154,6 +153,24 @@ func (n *NodePoolState) ReserveNodeCount(np string, limit int64, wantedLimit int
 			return grantedLimit
 		}
 	}
+}
+
+// RemainingNodeCount is how many more nodes ReserveNodeCount could reserve now, without reserving them.
+func (n *NodePoolState) RemainingNodeCount(np string, limit int64) int64 {
+	return max(limit-n.UsedNodeCount(np), 0)
+}
+
+// UsedNodeCount is how many nodes count against a NodePool's node limit: active, deleting and pending-disruption
+// NodeClaims, plus the nodes reserved for NodeClaims about to be created.
+func (n *NodePoolState) UsedNodeCount(np string) int64 {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	active, deleting, pendingdisruption := n.nodeCounts(np)
+	var reserved int64
+	if r, ok := n.nodePoolNameToNodePoolLimit[np]; ok {
+		reserved = r.Load()
+	}
+	return int64(active+deleting+pendingdisruption) + reserved
 }
 
 // ReleaseNodeCount releases the NodePoolTracker ReservedNodeLimit

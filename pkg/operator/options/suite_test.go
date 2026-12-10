@@ -100,7 +100,7 @@ var _ = Describe("Options", func() {
 	})
 
 	Context("Parse", func() {
-		It("should use the correct default values", func() {
+		It("should use the correct default values", Label("P0.29", "P0.30", "P0.31"), func() {
 			err := opts.Parse(fs)
 			Expect(err).To(BeNil())
 			expectOptionsMatch(opts, test.Options(test.OptionsFields{
@@ -137,7 +137,7 @@ var _ = Describe("Options", func() {
 			}))
 		})
 
-		It("shouldn't overwrite CLI flags with environment variables", func() {
+		It("shouldn't overwrite CLI flags with environment variables", Label("P0.27"), func() {
 			os.Setenv("LOG_OUTPUT_PATHS", "stdout")
 			os.Setenv("LOG_ERROR_OUTPUT_PATHS", "stderr")
 			err := opts.Parse(
@@ -159,6 +159,7 @@ var _ = Describe("Options", func() {
 				"--log-error-output-paths", "/etc/k8s/testerror",
 				"--batch-max-duration", "5s",
 				"--batch-idle-duration", "5s",
+				"--disruption-drain-timeout", "5m",
 				"--preference-policy", "Ignore",
 				"--min-values-policy", "BestEffort",
 				"--feature-gates", "ReservedCapacity=false,SpotToSpotConsolidation=true,NodeRepair=true,NodeOverlay=true,StaticCapacity=true,CapacityBuffer=true,NodePoolDriftBackoff=true",
@@ -183,6 +184,7 @@ var _ = Describe("Options", func() {
 				LogErrorOutputPaths:              new("/etc/k8s/testerror"),
 				BatchMaxDuration:                 lo.ToPtr(5 * time.Second),
 				BatchIdleDuration:                lo.ToPtr(5 * time.Second),
+				DisruptionDrainTimeout:           lo.ToPtr(5 * time.Minute),
 				PreferencePolicy:                 lo.ToPtr(options.PreferencePolicyIgnore),
 				MinValuesPolicy:                  lo.ToPtr(options.MinValuesPolicyBestEffort),
 				FeatureGates: test.FeatureGates{
@@ -207,7 +209,7 @@ var _ = Describe("Options", func() {
 			}))
 		})
 
-		It("should use environment variables when CLI flags aren't set", func() {
+		It("should use environment variables when CLI flags aren't set", Label("P0.31"), func() {
 			os.Setenv("KARPENTER_SERVICE", "env")
 			os.Setenv("METRICS_PORT", "0")
 			os.Setenv("HEALTH_PROBE_PORT", "0")
@@ -383,7 +385,7 @@ var _ = Describe("Options", func() {
 		Entry("implicit false", "", false),
 	)
 
-	Context("LegacyNodeRepair", func() {
+	Context("LegacyNodeRepair", Label("P0.2", "P0.28"), func() {
 		It("should default to false", func() {
 			Expect(opts.Parse(fs)).To(Succeed())
 			Expect(opts.LegacyNodeRepair).To(BeFalse())
@@ -431,7 +433,7 @@ var _ = Describe("Options", func() {
 
 })
 
-var _ = Describe("SchedulerConfiguration", func() {
+var _ = Describe("SchedulerConfiguration", Label("P0.31"), func() {
 	Context("ParseSchedulerConfiguration", func() {
 		It("should return a nil configuration for an empty value", func() {
 			cfg, err := options.ParseSchedulerConfiguration("")
@@ -597,6 +599,7 @@ func expectOptionsMatch(optsA, optsB *options.Options) {
 	Expect(optsA.LogErrorOutputPaths).To(Equal(optsB.LogErrorOutputPaths))
 	Expect(optsA.BatchMaxDuration).To(Equal(optsB.BatchMaxDuration))
 	Expect(optsA.BatchIdleDuration).To(Equal(optsB.BatchIdleDuration))
+	Expect(optsA.DisruptionDrainTimeout).To(Equal(optsB.DisruptionDrainTimeout))
 	Expect(optsA.PreferencePolicy).To(Equal(optsB.PreferencePolicy))
 	Expect(optsA.MinValuesPolicy).To(Equal(optsB.MinValuesPolicy))
 	Expect(optsA.FeatureGates.ReservedCapacity).To(Equal(optsB.FeatureGates.ReservedCapacity))

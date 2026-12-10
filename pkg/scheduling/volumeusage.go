@@ -19,6 +19,7 @@ package scheduling
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/samber/lo"
@@ -205,9 +206,35 @@ func NewVolumeUsage() *VolumeUsage {
 	}
 }
 
+// Clone is a copy that Add, DeletePod and the limit methods on either leave the other unchanged. It shares each pod's
+// volumes and the volume union, which neither changes: Add and DeletePod replace the union.
+func (v *VolumeUsage) Clone() *VolumeUsage {
+	return &VolumeUsage{
+		volumes:          v.volumes,
+		podVolumes:       maps.Clone(v.podVolumes),
+		limits:           maps.Clone(v.limits),
+		publishedDrivers: v.publishedDrivers.Clone(),
+	}
+}
+
 func (v *VolumeUsage) ExceedsLimits(vols Volumes) error {
 	for k, volumes := range v.volumes.Union(vols) {
 		if limit, hasLimit := v.limits[k]; hasLimit && len(volumes) > limit {
+			return NewVolumeLimitExceededError(fmt.Errorf("would exceed volume limit"), k, len(volumes), limit)
+		}
+	}
+	return nil
+}
+
+// ExceedsLimitsWith is ExceedsLimits with more volumes on the node (added) and, for each driver the node doesn't
+// publish, a limit (fallback, as AddFallbackLimit). It changes nothing.
+func (v *VolumeUsage) ExceedsLimitsWith(fallback map[string]int, added Volumes, vols Volumes) error {
+	for k, volumes := range v.volumes.Union(added).Union(vols) {
+		limit, hasLimit := v.limits[k]
+		if f, ok := fallback[k]; ok && !v.publishedDrivers.Has(k) {
+			limit, hasLimit = f, true
+		}
+		if hasLimit && len(volumes) > limit {
 			return NewVolumeLimitExceededError(fmt.Errorf("would exceed volume limit"), k, len(volumes), limit)
 		}
 	}

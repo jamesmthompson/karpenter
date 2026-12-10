@@ -1036,7 +1036,7 @@ var _ = Describe("Node Resource Level", func() {
 		Expect(ExpectStateNodeExistsForNodeClaim(cluster, nodeClaim).MarkedForDeletion()).To(BeTrue())
 		Expect(ExpectStateNodeExists(cluster, node).MarkedForDeletion()).To(BeTrue())
 	})
-	It("should nominate the node until the nomination time passes", func() {
+	It("should nominate the node until the nomination time passes", Label("P1.14", "P2.11"), func() {
 		node := test.Node(test.NodeOptions{
 			ObjectMeta: metav1.ObjectMeta{
 				Labels: map[string]string{
@@ -1289,7 +1289,7 @@ var _ = Describe("Cluster State Sync", func() {
 		Expect(found).To(BeTrue())
 		Expect(metric.GetGauge().GetValue()).To(BeEquivalentTo(0))
 	})
-	It("should emit cluster_state_unsynced_time_seconds metric when cluster state is unsynced", func() {
+	It("should emit cluster_state_unsynced_time_seconds metric when cluster state is unsynced", Label("P0.36"), func() {
 		nodeClaim := test.NodeClaim(v1.NodeClaim{
 			Status: v1.NodeClaimStatus{
 				ProviderID: "",
@@ -1457,7 +1457,7 @@ var _ = Describe("Cluster State Sync", func() {
 		wg.Wait()
 		Expect(cluster.Synced(ctx)).To(BeTrue())
 	})
-	It("shouldn't consider the cluster state synced if a nodeclaim hasn't resolved its provider id", func() {
+	It("shouldn't consider the cluster state synced if a nodeclaim hasn't resolved its provider id", Label("P1.4", "P1.26", "P6.3"), func() {
 		// Deploy 1000 nodeClaims and sync them all with the cluster
 		var wg sync.WaitGroup
 		for i := range 1000 {
@@ -1744,7 +1744,7 @@ var _ = Describe("DaemonSet Controller", func() {
 })
 
 var _ = Describe("Consolidated State", func() {
-	It("should update the consolidated value when setting consolidation", func() {
+	It("should update the consolidated value when setting consolidation", Label("P5.20"), func() {
 		state := cluster.ConsolidationState()
 		Expect(cluster.ConsolidationState()).To(Equal(state))
 
@@ -1754,7 +1754,7 @@ var _ = Describe("Consolidated State", func() {
 		cluster.MarkUnconsolidated()
 		Expect(cluster.ConsolidationState()).ToNot(Equal(state))
 	})
-	It("should update the consolidated value when state timeout (5m) has passed and state hasn't changed", func() {
+	It("should update the consolidated value when state timeout (5m) has passed and state hasn't changed", Label("P5.20"), func() {
 		state := cluster.ConsolidationState()
 
 		env.Clock.Step(time.Minute)
@@ -1766,7 +1766,7 @@ var _ = Describe("Consolidated State", func() {
 		env.Clock.Step(time.Minute * 2)
 		Expect(cluster.ConsolidationState()).ToNot(Equal(state))
 	})
-	It("should cause consolidation state to change when a NodePool is updated", func() {
+	It("should cause consolidation state to change when a NodePool is updated", Label("P5.20"), func() {
 		cluster.MarkUnconsolidated()
 		env.Clock.Step(time.Minute)
 		ExpectApplied(ctx, env.Client, nodePool)
@@ -1861,7 +1861,7 @@ var _ = Describe("Taints", func() {
 		})
 	})
 	Context("Managed", func() {
-		It("should not consider ephemeral taints on a managed node that isn't initialized", func() {
+		It("should not consider ephemeral taints on a managed node that isn't initialized", Label("P0.34"), func() {
 			node.Spec.Taints = []corev1.Taint{
 				{Key: corev1.TaintNodeNotReady, Effect: corev1.TaintEffectNoSchedule},
 				{Key: corev1.TaintNodeNotReady, Effect: corev1.TaintEffectNoExecute},
@@ -1913,7 +1913,7 @@ var _ = Describe("Taints", func() {
 				corev1.Taint{Key: cloudproviderapi.TaintExternalCloudProvider, Effect: corev1.TaintEffectNoSchedule, Value: "true"},
 			))
 		})
-		It("should consider startup taints on a managed node that isn't initialized", func() {
+		It("should consider startup taints on a managed node that isn't initialized", Label("P0.34"), func() {
 			nodeClaim.Spec.StartupTaints = []corev1.Taint{
 				{Key: "taint-key", Value: "taint-value", Effect: corev1.TaintEffectNoSchedule},
 				{Key: "taint-key2", Value: "taint-value2", Effect: corev1.TaintEffectNoExecute},

@@ -19,13 +19,16 @@ package scheduling
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 
+	"github.com/awslabs/operatorpkg/option"
 	"github.com/samber/lo"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 )
 
@@ -35,6 +38,7 @@ type Preferences struct {
 	ToleratePreferNoSchedule bool
 }
 
+// Relax changes the pod it is given, so it must be the caller's own: the scheduler relaxes its copy (trySchedule).
 func (p *Preferences) Relax(ctx context.Context, pod *v1.Pod) bool {
 	relaxations := []func(*v1.Pod) *string{
 		p.removeRequiredNodeAffinityTerm,
@@ -65,7 +69,7 @@ func (p *Preferences) removePreferredNodeAffinityTerm(pod *v1.Pod) *string {
 	if len(terms) > 0 {
 		// Sort descending by weight to remove heaviest preferences to try lighter ones
 		sort.SliceStable(terms, func(i, j int) bool { return terms[i].Weight > terms[j].Weight })
-		pod.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution = terms[1:]
+		pod.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution = terms[1:] // owned: trySchedule's copy
 		return new(fmt.Sprintf("removing: spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0]=%s", pretty.Concise(terms[0])))
 	}
 	return nil
@@ -81,7 +85,7 @@ func (p *Preferences) removeRequiredNodeAffinityTerm(pod *v1.Pod) *string {
 	terms := pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
 	// Remove the first term if there's more than one (terms are an OR semantic), Unlike preferred affinity, we cannot remove all terms
 	if len(terms) > 1 {
-		pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms = terms[1:]
+		pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms = terms[1:] // owned: trySchedule's copy
 		return new(fmt.Sprintf("removing: spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution[0]=%s", pretty.Concise(terms[0])))
 	}
 	return nil
@@ -91,8 +95,8 @@ func (p *Preferences) removeTopologySpreadScheduleAnyway(pod *v1.Pod) *string {
 	for i, tsc := range pod.Spec.TopologySpreadConstraints {
 		if tsc.WhenUnsatisfiable == v1.ScheduleAnyway {
 			msg := fmt.Sprintf("removing: spec.topologySpreadConstraints = %s", pretty.Concise(tsc))
-			pod.Spec.TopologySpreadConstraints[i] = pod.Spec.TopologySpreadConstraints[len(pod.Spec.TopologySpreadConstraints)-1]
-			pod.Spec.TopologySpreadConstraints = pod.Spec.TopologySpreadConstraints[:len(pod.Spec.TopologySpreadConstraints)-1]
+			pod.Spec.TopologySpreadConstraints[i] = pod.Spec.TopologySpreadConstraints[len(pod.Spec.TopologySpreadConstraints)-1] // owned: trySchedule's copy
+			pod.Spec.TopologySpreadConstraints = pod.Spec.TopologySpreadConstraints[:len(pod.Spec.TopologySpreadConstraints)-1]   // owned: trySchedule's copy
 			return new(msg)
 		}
 	}
@@ -108,7 +112,7 @@ func (p *Preferences) removePreferredPodAffinityTerm(pod *v1.Pod) *string {
 	if len(terms) > 0 {
 		// Sort descending by weight to remove heaviest preferences to try lighter ones
 		sort.SliceStable(terms, func(i, j int) bool { return terms[i].Weight > terms[j].Weight })
-		pod.Spec.Affinity.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution = terms[1:]
+		pod.Spec.Affinity.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution = terms[1:] // owned: trySchedule's copy
 		return new(fmt.Sprintf("removing: spec.affinity.podAffinity.preferredDuringSchedulingIgnoredDuringExecution[0]=%s", pretty.Concise(terms[0])))
 	}
 	return nil
@@ -123,24 +127,53 @@ func (p *Preferences) removePreferredPodAntiAffinityTerm(pod *v1.Pod) *string {
 	if len(terms) > 0 {
 		// Sort descending by weight to remove heaviest preferences to try lighter ones
 		sort.SliceStable(terms, func(i, j int) bool { return terms[i].Weight > terms[j].Weight })
-		pod.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution = terms[1:]
+		pod.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution = terms[1:] // owned: trySchedule's copy
 		return new(fmt.Sprintf("removing: spec.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution[0]=%s", pretty.Concise(terms[0])))
 	}
 	return nil
 }
 
+// preferNoScheduleToleration tolerates every PreferNoSchedule taint: Relax's last relaxation adds it.
+var preferNoScheduleToleration = v1.Toleration{Operator: v1.TolerationOpExists, Effect: v1.TaintEffectPreferNoSchedule}
+
+// CouldLand reports whether pod could be placed on a node with these taints and requirements after every relaxation
+// Relax would try: one of its OR'd required node-affinity terms (each with its node selector; the node selector alone
+// if it has none) is compatible, and it tolerates the taints, PreferNoSchedule ones aside when the scheduler tolerates
+// them. It is next to Relax so that a relaxation that changes where a pod may go changes both.
+func (p *Preferences) CouldLand(taints []v1.Taint, requirements scheduling.Requirements, pod *v1.Pod, opts ...option.Function[scheduling.CompatibilityOptions]) bool {
+	tolerations := pod.Spec.Tolerations
+	if p.ToleratePreferNoSchedule {
+		tolerations = append(slices.Clone(tolerations), preferNoScheduleToleration)
+	}
+	if scheduling.Taints(taints).Tolerates(tolerations) != nil {
+		return false
+	}
+	return lo.SomeBy(requiredNodeAffinityAlternatives(pod), func(r scheduling.Requirements) bool { return requirements.Compatible(r, opts...) == nil })
+}
+
+// requiredNodeAffinityAlternatives are the requirements a pod may end up with as removeRequiredNodeAffinityTerm drops
+// its required node-affinity terms one at a time: each term with the node selector.
+func requiredNodeAffinityAlternatives(pod *v1.Pod) []scheduling.Requirements {
+	if pod.Spec.Affinity == nil || pod.Spec.Affinity.NodeAffinity == nil || pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil ||
+		len(pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms) == 0 {
+		return []scheduling.Requirements{scheduling.NewStrictPodRequirements(pod)}
+	}
+	return lo.Map(pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms, func(term v1.NodeSelectorTerm, _ int) scheduling.Requirements {
+		r := scheduling.NewLabelRequirements(pod.Spec.NodeSelector)
+		r.Add(scheduling.NewNodeSelectorRequirements(term.MatchExpressions...).Values()...)
+		return r
+	})
+}
+
 func (p *Preferences) toleratePreferNoScheduleTaints(pod *v1.Pod) *string {
 	// Tolerate all Taints with PreferNoSchedule effect
-	toleration := v1.Toleration{
-		Operator: v1.TolerationOpExists,
-		Effect:   v1.TaintEffectPreferNoSchedule,
-	}
+	toleration := preferNoScheduleToleration
 	for _, t := range pod.Spec.Tolerations {
 		if t.MatchToleration(&toleration) {
 			return nil
 		}
 	}
 	tolerations := append(pod.Spec.Tolerations, toleration)
-	pod.Spec.Tolerations = tolerations
+	pod.Spec.Tolerations = tolerations // owned: trySchedule's copy
 	return new("adding: toleration for PreferNoSchedule taints")
 }

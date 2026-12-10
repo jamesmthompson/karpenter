@@ -23,17 +23,13 @@ import (
 	"sort"
 
 	"github.com/awslabs/operatorpkg/option"
-	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/samber/lo"
 	"go.uber.org/multierr"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
@@ -63,6 +59,11 @@ type Topology struct {
 	excludedPods sets.Set[string]
 	cluster      *state.Cluster
 	stateNodes   []*state.StateNode
+	// nodes is every node by name, read once for all the groups' counts (countDomains); nodeRequirements are the
+	// requirements of a node object's labels, built once per object. The nodes are the client's cached objects, not
+	// copies: they are only read.
+	nodes            map[string]*corev1.Node
+	nodeRequirements map[*corev1.Node]scheduling.Requirements
 }
 
 func NewTopology(
@@ -332,14 +333,11 @@ func (t *Topology) updateInverseAntiAffinity(ctx context.Context, pod *corev1.Po
 	// required to enforce them so it just adds complexity for very little
 	// value.  The problem with them comes from the relaxation process, the pod
 	// we are relaxing is not the pod with the anti-affinity term.
-	for _, term := range pod.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
-		namespaces, err := t.buildNamespaceList(ctx, pod.Namespace, term.Namespaces, term.NamespaceSelector)
-		if err != nil {
-			return err
-		}
-
-		tg := NewTopologyGroup(TopologyTypePodAntiAffinity, term.TopologyKey, pod, namespaces, term.LabelSelector, math.MaxInt32, nil, nil, nil, t.domainGroups[term.TopologyKey])
-
+	groups, err := t.antiAffinityGroups(ctx, pod)
+	if err != nil {
+		return err
+	}
+	for _, tg := range groups {
 		hash := tg.Hash()
 		if existing, ok := t.inverseTopologyGroups[hash]; !ok {
 			t.inverseTopologyGroups[hash] = tg
@@ -354,6 +352,20 @@ func (t *Topology) updateInverseAntiAffinity(ctx context.Context, pod *corev1.Po
 	return nil
 }
 
+// antiAffinityGroups are the topology groups of a pod's required anti-affinity terms, one per term, the pod as their
+// owner. updateInverseAntiAffinity tracks them; a replay asks whether they select a replayed pod.
+func (t *Topology) antiAffinityGroups(ctx context.Context, pod *corev1.Pod) ([]*TopologyGroup, error) {
+	var groups []*TopologyGroup
+	for _, term := range pod.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
+		namespaces, err := t.buildNamespaceList(ctx, pod.Namespace, term.Namespaces, term.NamespaceSelector)
+		if err != nil {
+			return nil, err
+		}
+		groups = append(groups, NewTopologyGroup(TopologyTypePodAntiAffinity, term.TopologyKey, pod, namespaces, term.LabelSelector, math.MaxInt32, nil, nil, nil, t.domainGroups[term.TopologyKey]))
+	}
+	return groups, nil
+}
+
 // countDomains initializes the topology group by registereding any well known domains and performing pod counts
 // against the cluster for any existing pods.
 func (t *Topology) countDomains(ctx context.Context, tg *TopologyGroup) error {
@@ -363,10 +375,23 @@ func (t *Topology) countDomains(ctx context.Context, tg *TopologyGroup) error {
 	// simultaneously)
 	var pods []corev1.Pod
 	for _, ns := range tg.namespaces.UnsortedList() {
-		if err := t.kubeClient.List(ctx, podList, TopologyListOptions(ns, tg.rawSelector)); err != nil {
+		// The pods are only read, so they needn't be copied out of the cache.
+		opts := TopologyListOptions(ns, tg.rawSelector)
+		opts.UnsafeDisableDeepCopy = lo.ToPtr(true)
+		if err := t.kubeClient.List(ctx, podList, opts); err != nil {
 			return fmt.Errorf("listing pods, %w", err)
 		}
 		pods = append(pods, podList.Items...)
+	}
+	if t.nodes == nil {
+		nodeList := &corev1.NodeList{}
+		if err := t.kubeClient.List(ctx, nodeList, &client.ListOptions{UnsafeDisableDeepCopy: lo.ToPtr(true)}); err != nil {
+			return fmt.Errorf("listing nodes, %w", err)
+		}
+		t.nodes = make(map[string]*corev1.Node, len(nodeList.Items))
+		for i := range nodeList.Items {
+			t.nodes[nodeList.Items[i].Name] = &nodeList.Items[i]
+		}
 	}
 
 	// capture new domain values from existing nodes that may not have any pods selected by the topology group
@@ -379,7 +404,7 @@ func (t *Topology) countDomains(ctx context.Context, tg *TopologyGroup) error {
 			continue
 		}
 		// ignore the node if it doesn't match the topology group
-		if !tg.nodeFilter.Matches(n.Node.Spec.Taints, scheduling.NewLabelRequirements(n.Node.Labels)) {
+		if !tg.nodeFilter.Matches(n.Node.Spec.Taints, t.labelRequirements(n.Node)) {
 			continue
 		}
 		domain, exists := n.Labels()[tg.Key]
@@ -396,9 +421,6 @@ func (t *Topology) countDomains(ctx context.Context, tg *TopologyGroup) error {
 	sort.Slice(pods, func(i, j int) bool {
 		return pods[i].Spec.NodeName < pods[j].Spec.NodeName
 	})
-	var previousNode *corev1.Node
-	var previousNodeRequirements scheduling.Requirements
-
 	for i, p := range pods {
 		if IgnoredForTopology(&pods[i]) {
 			continue
@@ -407,31 +429,16 @@ func (t *Topology) countDomains(ctx context.Context, tg *TopologyGroup) error {
 		if t.excludedPods.Has(string(p.UID)) {
 			continue
 		}
-		var node *corev1.Node
-		var nodeRequirements scheduling.Requirements
-		if previousNode != nil && previousNode.Name == p.Spec.NodeName {
-			// no need to look up the node since we already have it
-			node = previousNode
-			nodeRequirements = previousNodeRequirements
-		} else {
-			node = &corev1.Node{}
-			if err := t.kubeClient.Get(ctx, types.NamespacedName{Name: p.Spec.NodeName}, node); err != nil {
-				// Pods that cannot be evicted can be leaked in the API Server after
-				// a Node is removed. Since pod bindings are immutable, these pods
-				// cannot be recovered, and will be deleted by the pod lifecycle
-				// garbage collector. These pods are not running, and should not
-				// impact future topology calculations.
-				if errors.IsNotFound(err) {
-					continue
-				}
-				return serrors.Wrap(fmt.Errorf("getting node, %w", err), "Node", klog.KRef("", p.Spec.NodeName))
-			}
-			nodeRequirements = scheduling.NewLabelRequirements(node.Labels)
-
-			// assign back to previous node so we can hopefully re-use these in the next iteration
-			previousNode = node
-			previousNodeRequirements = nodeRequirements
+		node, ok := t.nodes[p.Spec.NodeName]
+		if !ok {
+			// Pods that cannot be evicted can be leaked in the API Server after
+			// a Node is removed. Since pod bindings are immutable, these pods
+			// cannot be recovered, and will be deleted by the pod lifecycle
+			// garbage collector. These pods are not running, and should not
+			// impact future topology calculations.
+			continue
 		}
+		nodeRequirements := t.labelRequirements(node)
 
 		domain, ok := node.Labels[tg.Key]
 		// Kubelet sets the hostname label, but the node may not be ready yet so there is no label.  We fall back and just
@@ -454,6 +461,19 @@ func (t *Topology) countDomains(ctx context.Context, tg *TopologyGroup) error {
 		tg.Record(domain)
 	}
 	return nil
+}
+
+// labelRequirements returns the requirements of a node's labels, built once per node object.
+func (t *Topology) labelRequirements(node *corev1.Node) scheduling.Requirements {
+	if t.nodeRequirements == nil {
+		t.nodeRequirements = map[*corev1.Node]scheduling.Requirements{}
+	}
+	r, ok := t.nodeRequirements[node]
+	if !ok {
+		r = scheduling.NewLabelRequirements(node.Labels)
+		t.nodeRequirements[node] = r
+	}
+	return r
 }
 
 func (t *Topology) newForTopologies(p *corev1.Pod) []*TopologyGroup {

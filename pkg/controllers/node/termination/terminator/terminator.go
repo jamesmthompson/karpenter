@@ -116,13 +116,10 @@ func (t *Terminator) Drain(ctx context.Context, node *corev1.Node, nodeGracePeri
 		opt(o)
 	}
 	timeout := o.leaveResidualPods && nodeGracePeriodExpirationTime != nil
-	pods, err := nodeutils.GetPods(ctx, t.kubeClient, node.Name)
+	waiting, err := t.waitingPods(ctx, node, o)
 	if err != nil {
-		return fmt.Errorf("listing pods on node, %w", err)
+		return err
 	}
-	waiting := lo.Filter(pods, func(p *corev1.Pod, _ int) bool {
-		return podutil.IsWaitingEviction(p, t.clock) && (!o.skipDaemonSets || !podutil.IsOwnedByDaemonSet(p))
-	})
 
 	// Split waiting pods into two disjoint sets:
 	//   - deleteEligible: past the delete-by-deadline threshold. Enqueue across ALL tiers
@@ -164,6 +161,30 @@ func (t *Terminator) Drain(ctx context.Context, node *corev1.Node, nodeGracePeri
 	}
 	return nil
 }
+
+// WaitingPods returns the pods on the node that Drain, with the same options, would wait for, without queueing any of
+// them. The node is empty for that drain when there are none: every pod is terminal, a mirror pod, tolerates the
+// disruption taint, is stuck terminating past its grace period, or (with SkipDaemonSets) is a DaemonSet pod.
+func (t *Terminator) WaitingPods(ctx context.Context, node *corev1.Node, opts ...DrainOption) ([]*corev1.Pod, error) {
+	o := &drainOptions{}
+	for _, opt := range opts {
+		opt(o)
+	}
+	return t.waitingPods(ctx, node, o)
+}
+
+func (t *Terminator) waitingPods(ctx context.Context, node *corev1.Node, o *drainOptions) ([]*corev1.Pod, error) {
+	pods, err := nodeutils.GetPods(ctx, t.kubeClient, node.Name)
+	if err != nil {
+		return nil, fmt.Errorf("listing pods on node, %w", err)
+	}
+	return lo.Filter(pods, func(p *corev1.Pod, _ int) bool {
+		return podutil.IsWaitingEviction(p, t.clock) && (!o.skipDaemonSets || !podutil.IsOwnedByDaemonSet(p))
+	}), nil
+}
+
+// Queue is the eviction queue the terminator drains through.
+func (t *Terminator) Queue() *Queue { return t.evictionQueue }
 
 func (t *Terminator) groupPodsByPriority(pods []*corev1.Pod) [][]*corev1.Pod {
 	// 1. Prioritize noncritical pods, non-daemon pods https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/

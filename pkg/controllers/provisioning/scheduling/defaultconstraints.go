@@ -105,13 +105,20 @@ func NewDefaultTopologySpreadInjector(kubeClient client.Client) *DefaultTopology
 // today's behavior.
 //
 // The injected constraints exist only on these scheduling-time copies and are never written back to the API server.
-// NOTE: mutating the pods in place is safe because every pod reaching the scheduler is obtained from a cache-backed
-// List, which deep-copies. Callers passing pods from another source must copy them first.
-func (d *DefaultTopologySpreadInjector) Inject(ctx context.Context, pods []*corev1.Pod) {
+// NOTE: Inject changes the pods in place, and Solve reads the same pods, so the pods must be the caller's own.
+// Disruption candidates' pods are shared with the informer cache: the disruption simulation copies them when
+// InjectsDefaultConstraints says Inject may change them.
+// InjectsDefaultConstraints reports whether Inject may change pods: cluster-level default constraints are configured.
+func InjectsDefaultConstraints(ctx context.Context) bool {
 	cfg := karpopts.FromContext(ctx).SchedulerConfig
-	if cfg == nil || cfg.PodTopologySpread == nil || len(cfg.PodTopologySpread.DefaultConstraints) == 0 {
+	return cfg != nil && cfg.PodTopologySpread != nil && len(cfg.PodTopologySpread.DefaultConstraints) != 0
+}
+
+func (d *DefaultTopologySpreadInjector) Inject(ctx context.Context, pods []*corev1.Pod) {
+	if !InjectsDefaultConstraints(ctx) {
 		return
 	}
+	cfg := karpopts.FromContext(ctx).SchedulerConfig
 	for _, p := range pods {
 		if len(p.Spec.TopologySpreadConstraints) != 0 {
 			continue
@@ -127,7 +134,7 @@ func (d *DefaultTopologySpreadInjector) Inject(ctx context.Context, pods []*core
 			defaults[i] = *tsc.DeepCopy()
 			defaults[i].LabelSelector = selector.DeepCopy()
 		}
-		p.Spec.TopologySpreadConstraints = defaults
+		p.Spec.TopologySpreadConstraints = defaults // owned: the caller's (see the note above)
 	}
 }
 

@@ -19,8 +19,10 @@ package disruption_test
 import (
 	"time"
 
+	"github.com/awslabs/operatorpkg/status"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -82,7 +84,7 @@ var _ = Describe("Underutilized", func() {
 		unmanagedNodeClaim = ExpectExists(ctx, env.Client, unmanagedNodeClaim)
 		Expect(unmanagedNodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable).IsUnknown()).To(BeTrue())
 	})
-	It("should mark NodeClaims as consolidatable", func() {
+	It("should mark NodeClaims as consolidatable", Label("P2.7", "P6.14"), func() {
 		// set the lastPodEvent as now, so it's first marked as not consolidatable
 		nodeClaim.Status.LastPodEventTime.Time = env.Clock.Now()
 		ExpectApplied(ctx, env.Client, nodeClaim)
@@ -96,7 +98,7 @@ var _ = Describe("Underutilized", func() {
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable).IsTrue()).To(BeTrue())
 	})
-	It("should mark NodeClaims as consolidatable based on the nodeclaim initialized time", func() {
+	It("should mark NodeClaims as consolidatable based on the nodeclaim initialized time", Label("P2.7", "P6.14"), func() {
 		// set the lastPodEvent as zero, so it's like no pods have scheduled
 		nodeClaim.Status.LastPodEventTime.Time = time.Time{}
 
@@ -113,7 +115,7 @@ var _ = Describe("Underutilized", func() {
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable).IsTrue()).To(BeTrue())
 	})
-	It("should remove the status condition from the nodeClaim when lastPodEvent is too recent", func() {
+	It("should remove the status condition from the nodeClaim when lastPodEvent is too recent", Label("P6.14"), func() {
 		nodeClaim.Status.LastPodEventTime.Time = env.Clock.Now()
 		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
 		ExpectApplied(ctx, env.Client, nodeClaim)
@@ -122,7 +124,7 @@ var _ = Describe("Underutilized", func() {
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable)).To(BeNil())
 	})
-	It("should remove the status condition from the nodeClaim when consolidateAfter is never", func() {
+	It("should remove the status condition from the nodeClaim when consolidateAfter is never", Label("P2.7"), func() {
 		nodePool.Spec.Disruption.ConsolidateAfter = v1.MustParseNillableDuration("Never")
 		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
@@ -144,6 +146,23 @@ var _ = Describe("Underutilized", func() {
 		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
 		nodeClaim.StatusConditions().SetFalse(v1.ConditionTypeInitialized, "NotInitialized", "NotInitialized")
 		ExpectApplied(ctx, env.Client, nodeClaim)
+
+		ExpectObjectReconciled(ctx, env.Client, nodeClaimDisruptionController, nodeClaim)
+		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
+		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable)).To(BeNil())
+	})
+	// The consolidateAfter rule and this controller read the same Initialized condition: WithObservedOnly only leaves
+	// missing conditions unfilled, and neither read filters by observed generation (F-P7.18).
+	It("doesn't mark a NodeClaim consolidatable after a recent pod event when its Initialized condition is from an older generation", Label("P7.18"), func() {
+		nodeClaim.Status.LastPodEventTime.Time = env.Clock.Now()
+		nodeClaim.Status.Conditions = lo.Map(nodeClaim.Status.Conditions, func(c status.Condition, _ int) status.Condition {
+			if c.Type == v1.ConditionTypeInitialized {
+				c.ObservedGeneration = nodeClaim.Generation - 1
+			}
+			return c
+		})
+		ExpectApplied(ctx, env.Client, nodeClaim)
+		Expect(ExpectExists(ctx, env.Client, nodeClaim).StatusConditions().Get(v1.ConditionTypeInitialized).ObservedGeneration).ToNot(Equal(nodeClaim.Generation))
 
 		ExpectObjectReconciled(ctx, env.Client, nodeClaimDisruptionController, nodeClaim)
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
