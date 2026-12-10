@@ -1,0 +1,99 @@
+/*
+Copyright The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package planner
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/samber/lo"
+
+	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+)
+
+// This file is the disruption budget rule, the one place it is written: how a NodePool's budget is read (budgets),
+// what disrupting sources needs from it (need), and whether what is left covers that need (covers). Planning, the
+// budget check and the executor's admission all go through covers; nothing else compares a budget with a need.
+
+// Budgets is how many more nodes each NodePool's budget lets be disrupted for one reason. A NodePool not in it allows
+// none.
+type Budgets map[string]int
+
+// PoolBudget is one NodePool's budget for a reason: how many disruptions it allows, of how many nodes, and how many of
+// its nodes are being disrupted.
+type PoolBudget struct {
+	NodePool             *v1.NodePool
+	Allowed, Nodes, Busy int
+}
+
+// Left is what the budget has left.
+func (b PoolBudget) Left() int { return max(b.Allowed-b.Busy, 0) }
+
+// need is how many disruptions disrupting sources takes from each NodePool's budget. Uninitialized sources run no
+// workload, so they neither need nor consume budget.
+func need(sources []*Candidate) map[string]int {
+	out := map[string]int{}
+	for _, c := range sources {
+		if c.Initialized() {
+			out[c.NodePool.Name]++
+		}
+	}
+	return out
+}
+
+// covers is the budget rule: every NodePool has at least the disruptions the sources need.
+func (b Budgets) covers(sources []*Candidate, reason v1.DisruptionReason) error {
+	for pool, n := range need(sources) {
+		if b[pool] < n {
+			return fmt.Errorf("NodePool %s allows %d more %s disruptions, the move needs %d", pool, b[pool], strings.ToLower(string(reason)), n)
+		}
+	}
+	return nil
+}
+
+// PoolBudgets returns each managed NodePool's budget for reason, from the counts cluster state keeps for each
+// NodePool (state.Cluster.BudgetCount), not a recount: recounting at every read made a 5,000-node pass 70-97% slower.
+// The counts are right only if every change to cluster state recounts the nodes it touched; state/budgets_test.go
+// checks that, and shadow mode recounts at every read.
+func (r *Reader) PoolBudgets(ctx context.Context, reason v1.DisruptionReason) (map[string]PoolBudget, error) {
+	pools, err := r.NodePools(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return r.poolBudgetsOf(pools, reason), nil
+}
+
+// poolBudgetsOf is PoolBudgets for NodePools already listed. It reads only cluster state's counts and the clock.
+func (r *Reader) poolBudgetsOf(pools map[string]*v1.NodePool, reason v1.DisruptionReason) map[string]PoolBudget {
+	out := make(map[string]PoolBudget, len(pools))
+	for name, np := range pools {
+		count := r.cluster.BudgetCount(name)
+		out[name] = PoolBudget{NodePool: np, Allowed: np.MustGetAllowedDisruptions(r.clock, count.Nodes, reason), Nodes: count.Nodes,
+			Busy: count.DisruptingFor(reason)}
+	}
+	return out
+}
+
+// Budgets returns what each NodePool's budget for reason has left.
+func (r *Reader) Budgets(ctx context.Context, reason v1.DisruptionReason) (Budgets, error) {
+	pools, err := r.PoolBudgets(ctx, reason)
+	if err != nil {
+		return nil, err
+	}
+	return lo.MapValues(pools, func(b PoolBudget, _ string) int { return b.Left() }), nil
+}

@@ -24,14 +24,21 @@ import (
 
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
+	"sigs.k8s.io/karpenter/pkg/events"
+	disruptionutils "sigs.k8s.io/karpenter/pkg/utils/disruption"
 	nodepoolutils "sigs.k8s.io/karpenter/pkg/utils/nodepool"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
+	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
+	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
@@ -109,11 +116,29 @@ type Reader struct {
 	kubeClient    client.Client
 	cloudProvider cloudprovider.CloudProvider
 	clock         clock.Clock
+	// busy names the nodes no method may take; nil names none.
+	busy Busy
+	// recorder publishes what candidacy finds (DisruptionBlocked, InvalidDoNotDisruptAnnotation) for a planning
+	// reader; a reader for checks discards it, since rechecking a move is not planning it.
+	recorder events.Recorder
+}
+
+// Busy names the nodes that are not candidates of any method: the sources of moves in flight, and nodes held back
+// (a drain given up within the drain timeout, or a move a check stopped in this pass or the last).
+type Busy interface {
+	Busy(key string) bool
 }
 
 // NewReader returns a reader of the cluster.
-func NewReader(cluster *state.Cluster, kubeClient client.Client, cloudProvider cloudprovider.CloudProvider, clk clock.Clock) *Reader {
-	return &Reader{cluster: cluster, kubeClient: kubeClient, cloudProvider: cloudProvider, clock: clk}
+func NewReader(cluster *state.Cluster, kubeClient client.Client, cloudProvider cloudprovider.CloudProvider, clk clock.Clock, busy Busy) *Reader {
+	return &Reader{cluster: cluster, kubeClient: kubeClient, cloudProvider: cloudProvider, clock: clk, busy: busy, recorder: discardEvents{}}
+}
+
+// Planning returns a reader that publishes what candidacy finds.
+func (r *Reader) Planning(recorder events.Recorder) *Reader {
+	p := *r
+	p.recorder = recorder
+	return &p
 }
 
 // Now is the reader's clock.
@@ -155,3 +180,151 @@ func (r *Reader) PDBs(ctx context.Context) (pdb.Limits, error) {
 	}
 	return limits, nil
 }
+
+// listing is what deciding candidacy reads besides the nodes, read once so that a listing describes one moment: the
+// NodePools, their instance types, the PDBs, and the time.
+type listing struct {
+	pools         map[string]*v1.NodePool
+	instanceTypes map[string]map[string]*cloudprovider.InstanceType
+	pdbs          pdb.Limits
+	clock         clock.Clock
+}
+
+func (r *Reader) listing(ctx context.Context) (*listing, error) {
+	pools, err := r.NodePools(ctx)
+	if err != nil {
+		return nil, err
+	}
+	its := map[string]map[string]*cloudprovider.InstanceType{}
+	for name, np := range pools {
+		list, err := r.cloudProvider.GetInstanceTypes(ctx, np)
+		if err != nil {
+			// A NodePool whose instance types can't be listed has no candidates; the others still do.
+			log.FromContext(ctx).WithValues("NodePool", klog.KObj(np)).Error(err, "failed listing instance types")
+			continue
+		}
+		if len(list) > 0 {
+			its[name] = lo.KeyBy(list, func(it *cloudprovider.InstanceType) string { return it.Name })
+		}
+	}
+	pdbs, err := r.PDBs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// Every node of a listing gets the same time, so the same disruption cost.
+	return &listing{pools: pools, instanceTypes: its, pdbs: pdbs, clock: fixedNow{Clock: r.clock, now: r.clock.Now()}}, nil
+}
+
+type fixedNow struct {
+	clock.Clock
+	now time.Time
+}
+
+func (c fixedNow) Now() time.Time                  { return c.now }
+func (c fixedNow) Since(t time.Time) time.Duration { return c.now.Sub(t) }
+
+// candidate returns the node's candidate of class, or why it isn't one.
+func (r *Reader) candidate(ctx context.Context, sn *state.StateNode, class Class, in *listing) (*Candidate, string) {
+	if r.busy != nil && r.busy.Busy(NodeKey(sn)) {
+		return nil, "another move has the node, or it is held back"
+	}
+	blocked := func(why string) string {
+		// Only Karpenter-managed nodes get an event.
+		if sn.NodeClaim != nil {
+			r.recorder.Publish(disruptionevents.Blocked(sn.Node, sn.NodeClaim, why)...)
+		}
+		return why
+	}
+	if class == Repair && sn.NodeClaim != nil && sn.Labels()[v1.NodePoolLabelKey] == "" {
+		return nil, blocked("repair requires a NodePool to construct and budget a safe replacement")
+	}
+	if err := sn.ValidateNodeDisruptable(in.clock); err != nil {
+		// Repair is not discretionary: neither do-not-disrupt nor a node that never initializes strands a broken node.
+		if class == Repair {
+			err = state.IgnoreNodeUninitializedError(state.IgnoreNodeDoNotDisruptError(err))
+		}
+		if err != nil {
+			return nil, blocked(pretty.Sentence(err.Error()))
+		}
+	}
+	poolName := sn.Labels()[v1.NodePoolLabelKey]
+	np, its := in.pools[poolName], in.instanceTypes[poolName]
+	if np == nil || its == nil {
+		return nil, blocked(fmt.Sprintf("NodePool not found (NodePool=%s)", poolName))
+	}
+	instanceType := its[sn.Labels()[corev1.LabelInstanceTypeStable]]
+	pods, err := sn.ValidatePodsDisruptable(ctx, r.kubeClient, in.pdbs, in.clock, r.recorder)
+	podBlockers := false
+	if err != nil {
+		verdict := err
+		switch {
+		case class == Repair:
+			// Repair resolves its drain bound later; it rejects a blocked candidate that has none.
+			verdict = state.IgnorePodBlockEvictionError(err)
+			podBlockers = verdict == nil
+		case class == Eventual && sn.NodeClaim.Spec.TerminationGracePeriod != nil:
+			verdict = state.IgnorePodBlockEvictionError(err)
+		}
+		if verdict != nil {
+			return nil, blocked(pretty.Sentence(err.Error()))
+		}
+	}
+	reschedulable := lo.Filter(pods, func(p *corev1.Pod, _ int) bool { return podutils.IsReschedulable(p) })
+	price, _ := cloudprovider.PriceNodeClaim(ctx, sn.NodeClaim, instanceType)
+	return &Candidate{
+		StateNode:                sn,
+		NodePool:                 np,
+		Price:                    price,
+		DisruptionCost:           disruptionutils.ReschedulingCost(ctx, pods) * disruptionutils.LifetimeRemaining(in.clock, np, sn.NodeClaim),
+		RescheduleDisruptionCost: disruptionutils.ComputeRescheduleDisruptionCost(ctx, reschedulable),
+		class:                    class,
+		instanceType:             instanceType,
+		zone:                     sn.Labels()[corev1.LabelTopologyZone],
+		capacityType:             sn.Labels()[v1.CapacityTypeLabelKey],
+		reschedulablePods:        reschedulable,
+		podBlockers:              podBlockers,
+	}, ""
+}
+
+// Candidates lists every node that is a candidate of class, by provider ID. It is the one way planning and checks
+// list candidates.
+func (r *Reader) Candidates(ctx context.Context, class Class) ([]*Candidate, error) {
+	in, err := r.listing(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []*Candidate
+	for _, sn := range r.nodes() {
+		if c, _ := r.candidate(ctx, sn, class, in); c != nil {
+			out = append(out, c)
+		}
+	}
+	return out, nil
+}
+
+// Sources returns the current candidate of each of a move's sources, in order, or a Failure saying why the first
+// that no longer is one isn't. Like a listing, it reads the NodePools, PDBs and time once for all of them.
+func (r *Reader) Sources(ctx context.Context, sources []*Candidate, class Class) ([]*Candidate, error) {
+	in, err := r.listing(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*Candidate, 0, len(sources))
+	for _, src := range sources {
+		sn := r.Node(src.Key())
+		if sn == nil {
+			return nil, Fail("node %s no longer exists", src.Key())
+		}
+		c, why := r.candidate(ctx, sn, class, in)
+		if c == nil {
+			return nil, Fail("%s", why)
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+
+// discardEvents is the recorder of a reader for checks.
+type discardEvents struct{}
+
+func (discardEvents) Publish(...events.Event) {}
