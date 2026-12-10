@@ -25,6 +25,7 @@ import (
 	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
@@ -42,8 +43,10 @@ import (
 	"sigs.k8s.io/karpenter/pkg/events"
 	operatorlogging "sigs.k8s.io/karpenter/pkg/operator/logging"
 	pkgscheduling "sigs.k8s.io/karpenter/pkg/scheduling"
+	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
 	nodepoolutils "sigs.k8s.io/karpenter/pkg/utils/nodepool"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
+	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
 )
 
 var errCandidateDeleting = fmt.Errorf("candidate is deleting")
@@ -52,6 +55,10 @@ var errCandidateDeleting = fmt.Errorf("candidate is deleting")
 type SimulationOptions struct {
 	// IncludeBlockedCandidatePods includes candidate pods even when they cannot currently be evicted.
 	IncludeBlockedCandidatePods bool
+	// IncludeRecreatedBlockedPods includes the candidates' pods that cannot currently be evicted, and those on
+	// SourceNodes, if a controller recreates them (recreatedByController). An eventual move's drain deletes them at
+	// its deadline, and they need a home then.
+	IncludeRecreatedBlockedPods bool
 	// Record records where the simulation places each pod (Results.Recorded, placementRecord).
 	Record bool
 	// Replay replays a record instead of simulating afresh (placementRecord, replayInput).
@@ -60,7 +67,8 @@ type SimulationOptions struct {
 	// static NodePool isn't reactively scheduled, so a simulation places pods on its NodeClaims only through these.
 	Static []*scheduling.NodeClaimTemplate
 	// SourceNodes are the names of a move's sources that are already deleting (before its step 2): a replay judges the
-	// pods on them as the sources' pods, as it does a candidate's.
+	// pods on them as the sources' pods, as it does a candidate's, and the pods whose eviction is blocked on them are
+	// included as a candidate's are (includesBlocked).
 	SourceNodes sets.Set[string]
 }
 
@@ -99,6 +107,43 @@ func (s *Reader) onDestinations(r *replayInput, candidates []*Candidate) *replay
 	return &in
 }
 
+// recreatingControllers are the controllers that recreate a pod once it is deleted (recreatedByController).
+var recreatingControllers = []schema.GroupVersionKind{
+	{Group: "apps", Version: "v1", Kind: "ReplicaSet"},
+	{Group: "apps", Version: "v1", Kind: "StatefulSet"},
+	{Version: "v1", Kind: "ReplicationController"},
+}
+
+// recreatedByController reports whether a controller recreates the pod once it is deleted: its controller is a
+// ReplicaSet (a Deployment's), a StatefulSet or a ReplicationController. A Job's pod finishes on its own and a pod with
+// no owner isn't recreated, so neither needs a new home; a DaemonSet's pod is never moved.
+func recreatedByController(p *corev1.Pod) bool {
+	return podutils.IsControlledBy(p, recreatingControllers)
+}
+
+// includesBlocked reports whether a simulation with these options includes a source's reschedulable pod whose eviction
+// is blocked now, by a PDB that allows no disruptions or by do-not-disrupt. It is the one rule for which of those pods a
+// move plans room for, at planning and at each destinations check.
+func (o SimulationOptions) includesBlocked(p *corev1.Pod) bool {
+	return o.IncludeBlockedCandidatePods || (o.IncludeRecreatedBlockedPods && recreatedByController(p))
+}
+
+// blockedSourceNodePods are the reschedulable pods on the deleting SourceNodes that the simulation includes
+// (includesBlocked) and deletingNodePods, the deleting nodes' pods that can be evicted now, leave out.
+func blockedSourceNodePods(ctx context.Context, kubeClient client.Client, simulationOpts SimulationOptions, deletingNodePods []*corev1.Pod) ([]*corev1.Pod, error) {
+	if simulationOpts.SourceNodes.Len() == 0 || (!simulationOpts.IncludeBlockedCandidatePods && !simulationOpts.IncludeRecreatedBlockedPods) {
+		return nil, nil
+	}
+	pods, err := nodeutils.GetPods(ctx, kubeClient, sets.List(simulationOpts.SourceNodes)...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get pods from deleting sources, %w", err)
+	}
+	evictable := sets.New(lo.Map(deletingNodePods, func(p *corev1.Pod, _ int) types.UID { return p.UID })...)
+	return lo.Filter(pods, func(p *corev1.Pod, _ int) bool {
+		return !evictable.Has(p.UID) && podutils.IsReschedulable(p) && simulationOpts.includesBlocked(p)
+	}), nil
+}
+
 // simulateScheduling is Simulate against given nodes, pending pods and PDBs (read now if nil).
 func simulateScheduling(ctx context.Context, kubeClient client.Client, provisioner *provisioning.Provisioner, clk clock.Clock, recorder events.Recorder,
 	nodes state.StateNodes, pendingPods []*corev1.Pod, pdbs *pdb.Limits, schedulerOpts []scheduling.Options, simulationOpts SimulationOptions, candidates ...*Candidate,
@@ -129,10 +174,10 @@ func simulateScheduling(ctx context.Context, kubeClient client.Client, provision
 			return candidate.reschedulablePods
 		})
 	} else {
-		// Don't provision capacity for pods which will not get evicted due to fully blocking PDBs.
-		// Since Karpenter doesn't know when these pods will be successfully evicted, spinning up capacity until
-		// these pods are evicted is wasteful. Repair opts out because its bounded drain owns when those pods leave,
-		// while replacement planning must still account for their demand.
+		// Don't provision capacity for pods which will not get evicted due to fully blocking PDBs, unless the
+		// simulation includes them (includesBlocked). Since Karpenter doesn't know when these pods will be successfully
+		// evicted, spinning up capacity until these pods are evicted is wasteful. Repair opts out because its bounded
+		// drain owns when those pods leave, while replacement planning must still account for their demand.
 		if pdbs == nil {
 			limits, err := pdb.NewLimits(ctx, kubeClient)
 			if err != nil {
@@ -142,7 +187,7 @@ func simulateScheduling(ctx context.Context, kubeClient client.Client, provision
 		}
 		candidatePods = lo.FlatMap(candidates, func(candidate *Candidate, _ int) []*corev1.Pod {
 			return lo.Filter(candidate.reschedulablePods, func(p *corev1.Pod, _ int) bool {
-				return pdbs.IsCurrentlyReschedulable(p, clk, recorder)
+				return pdbs.IsCurrentlyReschedulable(p, clk, recorder) || simulationOpts.includesBlocked(p)
 			})
 		})
 	}
@@ -157,6 +202,11 @@ func simulateScheduling(ctx context.Context, kubeClient client.Client, provision
 	if err != nil {
 		return scheduling.Results{}, fmt.Errorf("failed to get pods from deleting nodes, %w", err)
 	}
+	blockedOnSources, err := blockedSourceNodePods(ctx, kubeClient, simulationOpts, deletingNodePods)
+	if err != nil {
+		return scheduling.Results{}, err
+	}
+	deletingNodePods = append(deletingNodePods, blockedOnSources...)
 	pods = append(pods, deletingNodePods...)
 
 	var opts []scheduling.Options

@@ -86,8 +86,10 @@ func (d *Drift) Generate(ctx context.Context, budgets BudgetsLeft, candidates ..
 		}
 		// Simulate rescheduling the candidate's pods. When they can't be replaced-first and the candidate holds a full
 		// reservation, this reports terminate-first (RFC #3203): delete the candidate and let reactive provisioning
-		// refill the freed slot. See SimulateSchedulingWithReservedFallback.
-		results, terminateFirst, err := SimulateSchedulingWithReservedFallback(ctx, d.planningReader(), candidate, options.FromContext(ctx).FeatureGates.TerminateFirstDrift, SimulationOptions{})
+		// refill the freed slot. See SimulateSchedulingWithReservedFallback. The pods whose eviction is blocked that a
+		// controller recreates are included: the drain deletes them at the NodeClaim's terminationGracePeriod.
+		results, terminateFirst, err := SimulateSchedulingWithReservedFallback(ctx, d.planningReader(), candidate,
+			options.FromContext(ctx).FeatureGates.TerminateFirstDrift, SimulationOptions{IncludeRecreatedBlockedPods: true})
 		if err != nil {
 			// if a candidate is now deleting, just retry
 			if errors.Is(err, errCandidateDeleting) {

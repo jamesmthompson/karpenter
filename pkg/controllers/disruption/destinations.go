@@ -179,6 +179,7 @@ func (ch Checks) destinationsBeforeUnbind(ctx context.Context, s *Reader, m *Mov
 	sim, opts := m.simulationOptions(), m.reservationOptions()
 	if record, why := m.placementRecord().onNodes(m, s); why == "" {
 		results, err := s.Simulate(ctx, pdbs, opts, SimulationOptions{Static: sim.Static, SourceNodes: sourceNodes,
+			IncludeBlockedCandidatePods: sim.IncludeBlockedCandidatePods, IncludeRecreatedBlockedPods: sim.IncludeRecreatedBlockedPods,
 			Replay: &replayInput{record: record, destinationsOnly: true}})
 		if err == nil {
 			why = replayFailure(results, record)
@@ -193,7 +194,8 @@ func (ch Checks) destinationsBeforeUnbind(ctx context.Context, s *Reader, m *Mov
 		countf("destinations/fallback/%s", reasonKind(why))
 	}
 	count("destinations/simulations")
-	results, err := s.Simulate(ctx, pdbs, opts, SimulationOptions{Static: sim.Static})
+	results, err := s.Simulate(ctx, pdbs, opts, SimulationOptions{Static: sim.Static, SourceNodes: sourceNodes,
+		IncludeBlockedCandidatePods: sim.IncludeBlockedCandidatePods, IncludeRecreatedBlockedPods: sim.IncludeRecreatedBlockedPods})
 	if err != nil {
 		return failed(err)
 	}
@@ -235,6 +237,8 @@ func (ch Checks) replay(ctx context.Context, s *Reader, m *Move, pdbs *pdb.Limit
 // simulation is how the destinations check simulates the move: as its method planned it.
 //   - A move made to save cost (consolidation) doesn't place pods on nodes still within their consolidateAfter.
 //   - A repair move simulates all of its sources' reschedulable pods, even those whose eviction is blocked now.
+//   - An eventual move (drift) simulates those of its sources' pods whose eviction is blocked now that a controller
+//     recreates (includesBlocked): its drain deletes them at its deadline.
 //   - A terminate-first move whose source holds a full reservation simulates with the source's slot credited back, in
 //     strict mode, as SimulateSchedulingWithReservedFallback's second pass does.
 //   - A static NodePool isn't reactively scheduled, so the move's static NodeClaims, launches or refills, are opened
@@ -265,6 +269,7 @@ func (m *Move) reservationOptions() []pscheduling.Options {
 func (m *Move) simulationOptions() SimulationOptions {
 	return SimulationOptions{
 		IncludeBlockedCandidatePods: m.Class() == RepairDisruptionClass,
+		IncludeRecreatedBlockedPods: m.Class() == EventualDisruptionClass,
 		Static: lo.FilterMap(m.newNodes(), func(nc *pscheduling.NodeClaim, _ int) (*pscheduling.NodeClaimTemplate, bool) {
 			return &nc.NodeClaimTemplate, nc.IsStaticNodeClaim
 		}),

@@ -27,8 +27,10 @@ import (
 	"github.com/samber/lo"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
@@ -615,6 +617,115 @@ var _ = Describe("Drift", func() {
 			Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
 			Expect(ExpectNodes(ctx, env.Client)).To(HaveLen(1))
 			ExpectExists(ctx, env.Client, nodeClaim)
+		})
+		Context("Pods whose eviction is blocked", func() {
+			// A drifted NodeClaim with a terminationGracePeriod drains to its deadline, when the pods whose eviction is
+			// blocked are deleted. Drift plans room for those a controller will recreate, and only for those.
+			var rs *appsv1.ReplicaSet
+			var podLabels map[string]string
+			BeforeEach(func() {
+				nodeClaim.Spec.TerminationGracePeriod = &metav1.Duration{Duration: 5 * time.Minute}
+				rs = test.ReplicaSet()
+				ExpectApplied(ctx, env.Client, rs)
+				Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(rs), rs)).To(Succeed())
+				podLabels = map[string]string{"blocked": "true"}
+			})
+			ownedBy := func(apiVersion, kind, name string, uid types.UID) []metav1.OwnerReference {
+				return []metav1.OwnerReference{{APIVersion: apiVersion, Kind: kind, Name: name, UID: uid, Controller: new(true), BlockOwnerDeletion: new(true)}}
+			}
+			// pdbBlocked is a Deployment's pod (through its ReplicaSet) under a PDB that allows no disruptions.
+			pdbBlocked := func() *corev1.Pod {
+				return test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: podLabels,
+					OwnerReferences: ownedBy("apps/v1", "ReplicaSet", rs.Name, rs.UID)}})
+			}
+			budget := func() *policyv1.PodDisruptionBudget {
+				return test.PodDisruptionBudget(test.PDBOptions{Labels: podLabels, MaxUnavailable: fromInt(0)})
+			}
+			// binds are the pods the planned move binds, by UID, to the name of the existing node they are placed on, or ""
+			// on a NodeClaim the move launches.
+			binds := func() map[types.UID]string {
+				moves := queue.GetMoves()
+				Expect(moves).To(HaveLen(1))
+				out := map[types.UID]string{}
+				for _, a := range moves[0].Of(disruption.BindPod) {
+					out[a.Pod.UID] = lo.TernaryF(a.Dest == nil, func() string { return "" }, func() string { return a.Dest.Name() })
+				}
+				return out
+			}
+			It("should size the replacement for a PDB-blocked Deployment pod", func() {
+				pod := pdbBlocked()
+				ExpectApplied(ctx, env.Client, nodeClaim, node, nodePool, pod, budget())
+				ExpectManualBinding(ctx, env.Client, pod, node)
+				ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+
+				ExpectSingletonReconciled(ctx, disruptionController)
+
+				// The pod is deleted at the deadline and recreated: the move launches a replacement with room for it.
+				Expect(binds()).To(HaveKeyWithValue(pod.UID, ""))
+				Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(2))
+			})
+			It("should not plan room for a do-not-disrupt pod owned by a Job", func() {
+				blocked := pdbBlocked()
+				jobPod := test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{
+					Annotations:     map[string]string{v1.DoNotDisruptAnnotationKey: "true"},
+					OwnerReferences: ownedBy("batch/v1", "Job", "job", "job-uid"),
+				}})
+				ExpectApplied(ctx, env.Client, nodeClaim, node, nodePool, blocked, jobPod, budget())
+				ExpectManualBinding(ctx, env.Client, blocked, node)
+				ExpectManualBinding(ctx, env.Client, jobPod, node)
+				ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+
+				ExpectSingletonReconciled(ctx, disruptionController)
+
+				// The Job's pod finishes on its own; only the Deployment's pod gets room.
+				b := binds()
+				Expect(b).To(HaveKeyWithValue(blocked.UID, ""))
+				Expect(b).ToNot(HaveKey(jobPod.UID))
+			})
+			It("should not plan room for a blocked pod with no owner", func() {
+				blocked := pdbBlocked()
+				orphan := test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: podLabels}})
+				ExpectApplied(ctx, env.Client, nodeClaim, node, nodePool, blocked, orphan, budget())
+				ExpectManualBinding(ctx, env.Client, blocked, node)
+				ExpectManualBinding(ctx, env.Client, orphan, node)
+				ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+
+				ExpectSingletonReconciled(ctx, disruptionController)
+
+				// Nothing recreates the pod with no owner, so it needs no new home.
+				b := binds()
+				Expect(b).To(HaveKeyWithValue(blocked.UID, ""))
+				Expect(b).ToNot(HaveKey(orphan.UID))
+			})
+			It("should place a blocked Deployment pod on an existing node with room without launching", func() {
+				nodeClaim2, node2 := test.NodeClaimAndNode(v1.NodeClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							v1.NodePoolLabelKey:            nodePool.Name,
+							corev1.LabelInstanceTypeStable: mostExpensiveInstance.Name,
+							v1.CapacityTypeLabelKey:        mostExpensiveOffering.Requirements.Get(v1.CapacityTypeLabelKey).Any(),
+							corev1.LabelTopologyZone:       mostExpensiveOffering.Requirements.Get(corev1.LabelTopologyZone).Any(),
+						},
+					},
+					Status: v1.NodeClaimStatus{
+						ProviderID: test.RandomProviderID(),
+						Allocatable: map[corev1.ResourceName]resource.Quantity{
+							corev1.ResourceCPU:  resource.MustParse("32"),
+							corev1.ResourcePods: resource.MustParse("100"),
+						},
+					},
+				})
+				pod := pdbBlocked()
+				ExpectApplied(ctx, env.Client, nodeClaim, node, nodeClaim2, node2, nodePool, pod, budget())
+				ExpectManualBinding(ctx, env.Client, pod, node)
+				ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node, node2}, []*v1.NodeClaim{nodeClaim, nodeClaim2})
+
+				ExpectSingletonReconciled(ctx, disruptionController)
+
+				// The move counts the room on node2 for the pod and launches nothing.
+				Expect(binds()).To(HaveKeyWithValue(pod.UID, node2.Name))
+				Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(2))
+			})
 		})
 		It("should not drift nodes with pods that have a duration-based do-not-disrupt annotation that is still active", func() {
 			pod := test.Pod(test.PodOptions{
