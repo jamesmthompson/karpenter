@@ -109,7 +109,7 @@ var _ = Describe("Termination", func() {
 	})
 
 	Context("Reconciliation", func() {
-		It("should delete nodes", func() {
+		It("should delete nodes", Label("P5.15"), func() {
 			ExpectApplied(ctx, env.Client, node, nodeClaim)
 			Expect(env.Client.Delete(ctx, node)).To(Succeed())
 			node = ExpectNodeExists(ctx, env.Client, node.Name)
@@ -149,7 +149,7 @@ var _ = Describe("Termination", func() {
 			ExpectNotRequeued(ExpectObjectReconciled(ctx, env.Client, terminationController, node))
 			ExpectExists(ctx, env.Client, node)
 		})
-		It("should delete nodeclaims associated with nodes", func() {
+		It("should delete nodeclaims associated with nodes", Label("P3.28"), func() {
 			ExpectApplied(ctx, env.Client, node, nodeClaim, nodeClaim)
 			Expect(env.Client.Delete(ctx, node)).To(Succeed())
 			node = ExpectNodeExists(ctx, env.Client, node.Name)
@@ -199,7 +199,7 @@ var _ = Describe("Termination", func() {
 				ExpectNotFound(ctx, env.Client, node)
 			}
 		})
-		It("should exclude nodes from load balancers when terminating", func() {
+		It("should exclude nodes from load balancers when terminating", Label("P0.20", "P3.28"), func() {
 			labels := map[string]string{"foo": "bar"}
 			pod := test.Pod(test.PodOptions{
 				ObjectMeta: metav1.ObjectMeta{
@@ -222,7 +222,7 @@ var _ = Describe("Termination", func() {
 			node = ExpectNodeExists(ctx, env.Client, node.Name)
 			Expect(node.Labels[corev1.LabelNodeExcludeBalancers]).Should(Equal("karpenter"))
 		})
-		It("should not evict pods that tolerate karpenter disruption taint with equal operator", func() {
+		It("should not evict pods that tolerate karpenter disruption taint with equal operator", Label("P0.34", "P3.27"), func() {
 			podEvict := test.Pod(test.PodOptions{NodeName: node.Name, ObjectMeta: metav1.ObjectMeta{OwnerReferences: defaultOwnerRefs}})
 			podSkip := test.Pod(test.PodOptions{
 				NodeName:    node.Name,
@@ -253,7 +253,7 @@ var _ = Describe("Termination", func() {
 			ExpectNotRequeued(ExpectObjectReconciled(ctx, env.Client, terminationController, node)) // InstanceTerminationValidation
 			ExpectNotFound(ctx, env.Client, node)
 		})
-		It("should not evict pods that tolerate karpenter disruption taint with exists operator", func() {
+		It("should not evict pods that tolerate karpenter disruption taint with exists operator", Label("P3.27"), func() {
 			podEvict := test.Pod(test.PodOptions{NodeName: node.Name, ObjectMeta: metav1.ObjectMeta{OwnerReferences: defaultOwnerRefs}})
 			podSkip := test.Pod(test.PodOptions{
 				NodeName:    node.Name,
@@ -365,7 +365,7 @@ var _ = Describe("Termination", func() {
 			ExpectNotRequeued(ExpectObjectReconciled(ctx, env.Client, terminationController, node)) // InstanceTerminationValidation
 			ExpectNotFound(ctx, env.Client, node)
 		})
-		It("should fail to evict pods that violate a PDB", func() {
+		It("should fail to evict pods that violate a PDB", Label("P3.30", "P3.31", "P6.13"), func() {
 			minAvailable := intstr.FromInt32(1)
 			labelSelector := map[string]string{test.RandomName(): test.RandomName()}
 			pdb := test.PodDisruptionBudget(test.PDBOptions{
@@ -412,7 +412,7 @@ var _ = Describe("Termination", func() {
 			ExpectNotRequeued(ExpectObjectReconciled(ctx, env.Client, terminationController, node)) // InstanceTerminationValidation
 			ExpectNotFound(ctx, env.Client, node)
 		})
-		It("should evict pods in order and wait until pods are fully deleted", func() {
+		It("should evict pods in order and wait until pods are fully deleted", Label("P3.29"), func() {
 			daemonEvict := test.DaemonSet()
 			daemonNodeCritical := test.DaemonSet(test.DaemonSetOptions{PodOptions: test.PodOptions{PriorityClassName: "system-node-critical"}})
 			daemonClusterCritical := test.DaemonSet(test.DaemonSetOptions{PodOptions: test.PodOptions{PriorityClassName: "system-cluster-critical"}})
@@ -482,7 +482,7 @@ var _ = Describe("Termination", func() {
 			ExpectNotRequeued(ExpectObjectReconciled(ctx, env.Client, terminationController, node)) // InstanceTerminationValidation
 			ExpectNotFound(ctx, env.Client, node)
 		})
-		It("should evict non-critical pods first", func() {
+		It("should evict non-critical pods first", Label("P3.29"), func() {
 			podEvict := test.Pod(test.PodOptions{NodeName: node.Name, ObjectMeta: metav1.ObjectMeta{OwnerReferences: defaultOwnerRefs}})
 			podNodeCritical := test.Pod(test.PodOptions{NodeName: node.Name, PriorityClassName: "system-node-critical", ObjectMeta: metav1.ObjectMeta{OwnerReferences: defaultOwnerRefs}})
 			podClusterCritical := test.Pod(test.PodOptions{NodeName: node.Name, PriorityClassName: "system-cluster-critical", ObjectMeta: metav1.ObjectMeta{OwnerReferences: defaultOwnerRefs}})
@@ -520,7 +520,7 @@ var _ = Describe("Termination", func() {
 			ExpectNotRequeued(ExpectObjectReconciled(ctx, env.Client, terminationController, node)) // InstanceTerminationValidation
 			ExpectNotFound(ctx, env.Client, node)
 		})
-		It("should not evict static pods", func() {
+		It("should not evict static pods", Label("P3.27"), func() {
 			podEvict := test.Pod(test.PodOptions{NodeName: node.Name, ObjectMeta: metav1.ObjectMeta{OwnerReferences: defaultOwnerRefs}})
 			ExpectApplied(ctx, env.Client, node, nodeClaim, podEvict)
 
@@ -561,7 +561,7 @@ var _ = Describe("Termination", func() {
 			ExpectNotRequeued(ExpectObjectReconciled(ctx, env.Client, terminationController, node)) // InstanceTerminationValidation
 			ExpectNotFound(ctx, env.Client, node)
 		})
-		It("should not delete nodes until all pods are deleted", func() {
+		It("should not delete nodes until all pods are deleted", Label("P3.31"), func() {
 			pods := test.Pods(2, test.PodOptions{NodeName: node.Name, ObjectMeta: metav1.ObjectMeta{OwnerReferences: defaultOwnerRefs}})
 			ExpectApplied(ctx, env.Client, node, nodeClaim, pods[0], pods[1])
 			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrained).IsUnknown()).To(BeTrue())
@@ -606,7 +606,7 @@ var _ = Describe("Termination", func() {
 			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrained).IsTrue()).To(BeTrue())
 		})
-		It("should delete nodes with no underlying instance even if not fully drained", func() {
+		It("should delete nodes with no underlying instance even if not fully drained", Label("P3.28", "P6.12"), func() {
 			pods := test.Pods(2, test.PodOptions{NodeName: node.Name, ObjectMeta: metav1.ObjectMeta{OwnerReferences: defaultOwnerRefs}})
 			ExpectApplied(ctx, env.Client, node, nodeClaim, pods[0], pods[1])
 
@@ -640,7 +640,7 @@ var _ = Describe("Termination", func() {
 			ExpectNotRequeued(ExpectObjectReconciled(ctx, env.Client, terminationController, node))
 			ExpectNotFound(ctx, env.Client, node)
 		})
-		It("should not delete nodes with no underlying instance if the node is still Ready", func() {
+		It("should not delete nodes with no underlying instance if the node is still Ready", Label("P3.28", "P6.12"), func() {
 			pods := test.Pods(2, test.PodOptions{NodeName: node.Name, ObjectMeta: metav1.ObjectMeta{OwnerReferences: defaultOwnerRefs}})
 			ExpectApplied(ctx, env.Client, node, nodeClaim, pods[0], pods[1])
 
@@ -672,7 +672,7 @@ var _ = Describe("Termination", func() {
 			ExpectObjectReconciled(ctx, env.Client, terminationController, node)
 			ExpectExists(ctx, env.Client, node)
 		})
-		It("should bypass pods which are stuck terminating past their grace period", func() {
+		It("should bypass pods which are stuck terminating past their grace period", Label("P3.34"), func() {
 			pod := test.Pod(test.PodOptions{NodeName: node.Name, ObjectMeta: metav1.ObjectMeta{OwnerReferences: defaultOwnerRefs}})
 			env.Clock.SetTime(time.Now()) // make our fake clock match the pod creation time
 			ExpectApplied(ctx, env.Client, node, nodeClaim, pod)
@@ -748,7 +748,7 @@ var _ = Describe("Termination", func() {
 				g.Expect(pod.DeletionTimestamp.IsZero()).To(BeTrue())
 			}, ReconcilerPropagationTime, RequestInterval).Should(Succeed())
 		})
-		It("should preemptively delete pods to satisfy their terminationGracePeriodSeconds", func() {
+		It("should preemptively delete pods to satisfy their terminationGracePeriodSeconds", Label("P3.32", "P6.11"), func() {
 			nodeClaim.Spec.TerminationGracePeriod = &metav1.Duration{Duration: time.Second * 300}
 			nodeClaim.Annotations = map[string]string{
 				v1.NodeClaimTerminationTimestampAnnotationKey: env.Clock.Now().Add(nodeClaim.Spec.TerminationGracePeriod.Duration).Format(time.RFC3339),
@@ -774,7 +774,7 @@ var _ = Describe("Termination", func() {
 			pod = ExpectExists(ctx, env.Client, pod)
 			Expect(pod.DeletionTimestamp.IsZero()).To(BeFalse())
 		})
-		It("should not gate past-deadline pods behind graceful eviction of earlier tiers", func() {
+		It("should not gate past-deadline pods behind graceful eviction of earlier tiers", Label("P3.29", "P6.11"), func() {
 			// Regression guard: a critical pod past its force-delete threshold must be
 			// enqueued even when a non-critical pod is still a graceful-eviction candidate
 			// in an earlier tier. Otherwise, a PDB on the non-critical pod could hold up a
@@ -807,7 +807,7 @@ var _ = Describe("Termination", func() {
 			podCritical = ExpectExists(ctx, env.Client, podCritical)
 			Expect(podCritical.DeletionTimestamp.IsZero()).To(BeFalse())
 		})
-		It("should only delete pods when their terminationGracePeriodSeconds is less than the the node's remaining terminationGracePeriod", func() {
+		It("should only delete pods when their terminationGracePeriodSeconds is less than the the node's remaining terminationGracePeriod", Label("P3.32"), func() {
 			nodeClaim.Spec.TerminationGracePeriod = &metav1.Duration{Duration: time.Second * 300}
 			nodeClaim.Annotations = map[string]string{
 				v1.NodeClaimTerminationTimestampAnnotationKey: env.Clock.Now().Add(nodeClaim.Spec.TerminationGracePeriod.Duration).Format(time.RFC3339),
@@ -842,7 +842,7 @@ var _ = Describe("Termination", func() {
 			Expect(pod.DeletionTimestamp.IsZero()).To(BeFalse())
 
 		})
-		It("should update deletion timestamp for terminating pods when it is after node deletion timestamp", func() {
+		It("should update deletion timestamp for terminating pods when it is after node deletion timestamp", Label("P3.32"), func() {
 			nodeClaim.Spec.TerminationGracePeriod = &metav1.Duration{Duration: time.Second * 300}
 			env.Clock.SetTime(time.Now())
 			// Use env.Clock for annotation so the terminator's injected-clock computation is consistent.
@@ -877,7 +877,7 @@ var _ = Describe("Termination", func() {
 			Expect(*pod.DeletionGracePeriodSeconds).To(BeNumerically("~", 210, 15))
 		})
 
-		It("should not finish draining until minDrainTime has passed", func() {
+		It("should not finish draining until minDrainTime has passed", Label("P3.36", "P5.14"), func() {
 			ExpectApplied(ctx, env.Client, node, nodeClaim)
 			Expect(env.Client.Delete(ctx, node)).To(Succeed())
 			node = ExpectNodeExists(ctx, env.Client, node.Name)
@@ -905,8 +905,8 @@ var _ = Describe("Termination", func() {
 			ExpectNotRequeued(ExpectObjectReconciled(ctx, env.Client, terminationController, node))
 			ExpectNotFound(ctx, env.Client, node)
 		})
-		Context("VolumeAttachments", func() {
-			It("should wait for volume attachments", func() {
+		Context("VolumeAttachments", Label("P3.35"), func() {
+			It("should wait for volume attachments", Label("P6.13"), func() {
 				va := test.VolumeAttachment(test.VolumeAttachmentOptions{
 					NodeName:   node.Name,
 					VolumeName: "foo",
@@ -975,7 +975,7 @@ var _ = Describe("Termination", func() {
 				ExpectNotRequeued(ExpectObjectReconciled(ctx, env.Client, terminationController, node)) // InstanceTerminationFinalization
 				ExpectNotFound(ctx, env.Client, node)
 			})
-			It("should wait for volume attachments until the nodeclaim's termination grace period expires", func() {
+			It("should wait for volume attachments until the nodeclaim's termination grace period expires", Label("P0.17", "P6.11"), func() {
 				va := test.VolumeAttachment(test.VolumeAttachmentOptions{
 					NodeName:   node.Name,
 					VolumeName: "foo",
@@ -1007,7 +1007,7 @@ var _ = Describe("Termination", func() {
 		})
 	})
 	Context("Metrics", func() {
-		It("should fire the terminationSummary metric when deleting nodes", func() {
+		It("should fire the terminationSummary metric when deleting nodes", Label("P0.24"), func() {
 			ExpectApplied(ctx, env.Client, node, nodeClaim)
 			Expect(env.Client.Delete(ctx, node)).To(Succeed())
 			node = ExpectNodeExists(ctx, env.Client, node.Name)
@@ -1021,7 +1021,7 @@ var _ = Describe("Termination", func() {
 			Expect(ok).To(BeTrue())
 			Expect(m.GetSummary().GetSampleCount()).To(BeNumerically("==", 1))
 		})
-		It("should fire the nodesTerminated counter metric when deleting nodes", func() {
+		It("should fire the nodesTerminated counter metric when deleting nodes", Label("P0.24"), func() {
 			ExpectApplied(ctx, env.Client, node, nodeClaim)
 			Expect(env.Client.Delete(ctx, node)).To(Succeed())
 			node = ExpectNodeExists(ctx, env.Client, node.Name)
@@ -1035,7 +1035,7 @@ var _ = Describe("Termination", func() {
 			Expect(ok).To(BeTrue())
 			Expect(lo.FromPtr(m.GetCounter().Value)).To(BeNumerically("==", 1))
 		})
-		It("should fire the lifetime duration histogram metric when deleting nodes", func() {
+		It("should fire the lifetime duration histogram metric when deleting nodes", Label("P0.24"), func() {
 			ExpectApplied(ctx, env.Client, node, nodeClaim)
 			Expect(env.Client.Delete(ctx, node)).To(Succeed())
 			node = ExpectNodeExists(ctx, env.Client, node.Name)

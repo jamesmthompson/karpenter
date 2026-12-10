@@ -95,7 +95,7 @@ var _ = Describe("PodEvents", func() {
 			NodeName: node.Name,
 		})
 	})
-	It("should set the nodeclaim lastPodEvent", func() {
+	It("should set the nodeclaim lastPodEvent", Label("P0.18", "P2.8"), func() {
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node, pod)
 		timeToCheck := env.Clock.Now().Truncate(time.Second)
 		ExpectObjectReconciled(ctx, env.Client, podEventsController, pod)
@@ -123,7 +123,7 @@ var _ = Describe("PodEvents", func() {
 		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 		Expect(nodeClaim.Status.LastPodEventTime.Time).To(BeEquivalentTo(timeToCheck))
 	})
-	It("should only set the nodeclaim lastPodEvent once within the dedupe timeframe", func() {
+	It("should only set the nodeclaim lastPodEvent once within the dedupe timeframe", Label("P0.18", "P2.8", "P7.15"), func() {
 		ExpectApplied(ctx, env.Client, nodePool, node, nodeClaim, pod)
 		timeToCheck := env.Clock.Now().Truncate(time.Second)
 		ExpectObjectReconciled(ctx, env.Client, podEventsController, pod)

@@ -63,7 +63,7 @@ var _ = Describe("ScoreMove", func() {
 	})
 
 	Context("when the move is marginal or harmful", func() {
-		It("should reject a marginal move", func() {
+		It("should reject a marginal move", Label("P4.10"), func() {
 			savings := 2.42       // m7i.xlarge - m7i.large
 			disruptionCost := 9.0 // 1.0 per-node + 8 pods
 			result := disruption.ScoreMove(savings, disruptionCost, defaultTotals, v1.BalancedK)
@@ -159,7 +159,7 @@ var _ = Describe("ScoreMove", func() {
 			Expect(result.Approved()).To(BeFalse())
 		})
 
-		It("should reject when nodepool cost is zero", func() {
+		It("should reject when nodepool cost is zero", Label("P4.10"), func() {
 			zeroTotals := disruption.NodePoolTotals{TotalCost: 0, TotalDisruptionCost: 90}
 			result := disruption.ScoreMove(4.84, 5.0, zeroTotals, v1.BalancedK)
 			Expect(result.Approved()).To(BeFalse())

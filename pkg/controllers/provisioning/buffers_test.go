@@ -270,7 +270,7 @@ var _ = Describe("computeProvisioningCondition with scalableRef buffer", func() 
 	})
 })
 
-var _ = Describe("filterVirtualPodErrors", func() {
+var _ = Describe("filterVirtualPodErrors", Label("P1.31"), func() {
 	It("should remove virtual pods from error map", func() {
 		cb := test.ReadyBuffer("web", 2)
 		virtualPods := virtualpods.BuildVirtualPods(cb, corev1.PodTemplateSpec{})
@@ -319,7 +319,7 @@ var _ = Describe("filterVirtualPodErrors", func() {
 	})
 })
 
-var _ = Describe("filterVirtualPodMapping", func() {
+var _ = Describe("filterVirtualPodMapping", Label("P1.31"), func() {
 	It("should remove virtual pods from pod slices", func() {
 		cb := test.ReadyBuffer("web", 2)
 		virtualPods := virtualpods.BuildVirtualPods(cb, corev1.PodTemplateSpec{})

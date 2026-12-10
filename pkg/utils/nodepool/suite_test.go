@@ -60,7 +60,7 @@ var _ = AfterEach(func() {
 
 var _ = Describe("NodePoolUtils", func() {
 	Context("OrderByWeight", func() {
-		It("should order the NodePools by weight", func() {
+		It("should order the NodePools by weight", Label("P1.11"), func() {
 			// Generate 10 NodePools that have random weights, some might have the same weights
 			nps := lo.Times(10, func(_ int) *v1.NodePool {
 				return test.NodePool(v1.NodePool{
@@ -78,7 +78,7 @@ var _ = Describe("NodePoolUtils", func() {
 				lastWeight = int(lo.FromPtr(np.Spec.Weight))
 			}
 		})
-		It("should order the NodePools by name when the weights are the same", func() {
+		It("should order the NodePools by name when the weights are the same", Label("P1.11"), func() {
 			// Generate 10 NodePools with the same weight
 			nps := lo.Times(10, func(_ int) *v1.NodePool {
 				return test.NodePool(v1.NodePool{

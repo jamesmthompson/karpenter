@@ -139,7 +139,7 @@ var _ = Describe("Disruption", func() {
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).IsTrue()).To(BeTrue())
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable).IsTrue()).To(BeTrue())
 	})
-	It("should not set consolidatable condition for Static Nodepool", func() {
+	It("should not set consolidatable condition for Static Nodepool", Label("P2.7"), func() {
 		nodePool = test.StaticNodePool()
 		nodePool.Spec.Replicas = new(int64(1))
 		nodeClaim, node = test.NodeClaimAndNode(v1.NodeClaim{

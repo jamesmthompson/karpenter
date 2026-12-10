@@ -170,7 +170,7 @@ var _ = Describe("Reserved Instance Types/Full-but-available (capacity-availabil
 		Expect(results.NewNodeClaims[0].Requirements.Get(v1.CapacityTypeLabelKey).Has(v1.CapacityTypeOnDemand)).To(BeTrue())
 	})
 
-	It("strict (provisioning): a reserved-only pool with a full reservation fails to schedule instead of launching on-demand", func() {
+	It("strict (provisioning): a reserved-only pool with a full reservation fails to schedule instead of launching on-demand", Label("P1.27"), func() {
 		// A reserved-ONLY NodePool (capacity-type In [reserved], no on-demand/spot fallback) whose reservation is full
 		// but Available. There is no non-reserved fallback, so strict must not create a NodeClaim that would be launched
 		// on-demand — this is the reserved-only mislaunch guard.
@@ -232,7 +232,7 @@ var _ = Describe("Reserved Instance Types/Full-but-available (capacity-availabil
 	}
 
 	Context("fallback: full reservation falls through across NodePools", func() {
-		It("falls through to a lower-weight on-demand NodePool when the higher-weight reserved NodePool's reservation is full", func() {
+		It("falls through to a lower-weight on-demand NodePool when the higher-weight reserved NodePool's reservation is full", Label("P1.27"), func() {
 			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{newReservedType(reservedOffering("r-full", true, 0))}
 			reserved := reservedOnlyNodePool("reserved-type")
 			reserved.Spec.Weight = new(int32(100))

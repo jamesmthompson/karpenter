@@ -111,7 +111,7 @@ var _ = Describe("Finalizer", func() {
 		nodePool = test.NodePool()
 	})
 	Context("TerminationFinalizer", func() {
-		It("should add the finalizer if it doesn't exist", func() {
+		It("should add the finalizer if it doesn't exist", Label("P0.21"), func() {
 			nodeClaim := test.NodeClaim(v1.NodeClaim{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{

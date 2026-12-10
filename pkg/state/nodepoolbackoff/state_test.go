@@ -66,7 +66,7 @@ var _ = Describe("State", func() {
 		Expect(backedOff).To(BeFalse())
 	})
 
-	It("arms an exponentially-growing, jittered window on consecutive failures", func() {
+	It("arms an exponentially-growing, jittered window on consecutive failures", Label("P0.3", "P5.10"), func() {
 		for _, expected := range []time.Duration{base, 2 * base, 4 * base, 8 * base} {
 			expireWindow(spark)
 			Expect(backoff.Fail(spark, fakeClock.Now())).To(BeTrue())

@@ -88,7 +88,7 @@ var _ = Describe("CEL/Validation", func() {
 			nodePool.Spec.Template.Spec.ExpireAfter = MustParseNillableDuration("Never")
 			Expect(env.Client.Create(ctx, nodePool)).To(Succeed())
 		})
-		DescribeTable("should succeed on a valid expireAfter", func(value string) {
+		DescribeTable("should succeed on a valid expireAfter", Label("P0.15"), func(value string) {
 			u := lo.Must(runtime.DefaultUnstructuredConverter.ToUnstructured(nodePool))
 			lo.Must0(unstructured.SetNestedField(u, value, "spec", "template", "spec", "expireAfter"))
 			obj := &unstructured.Unstructured{}
@@ -113,11 +113,11 @@ var _ = Describe("CEL/Validation", func() {
 			Entry("invalid unit", "1hr"),
 			Entry("partial match", "FooNever"),
 		)
-		It("should succeed on a disabled consolidateAfter", func() {
+		It("should succeed on a disabled consolidateAfter", Label("P0.11"), func() {
 			nodePool.Spec.Disruption.ConsolidateAfter = MustParseNillableDuration("Never")
 			Expect(env.Client.Create(ctx, nodePool)).To(Succeed())
 		})
-		DescribeTable("should succeed on a valid consolidateAfter", func(value string) {
+		DescribeTable("should succeed on a valid consolidateAfter", Label("P0.11"), func(value string) {
 			u := lo.Must(runtime.DefaultUnstructuredConverter.ToUnstructured(nodePool))
 			lo.Must0(unstructured.SetNestedField(u, value, "spec", "disruption", "consolidateAfter"))
 			obj := &unstructured.Unstructured{}
@@ -161,7 +161,7 @@ var _ = Describe("CEL/Validation", func() {
 			nodePool.Spec.Disruption.ConsolidationPolicy = ConsolidationPolicyWhenEmpty
 			Expect(env.Client.Create(ctx, nodePool)).To(Succeed())
 		})
-		It("should default consolidateAfter to '0s' when omitted on a dynamic NodePool", func() {
+		It("should default consolidateAfter to '0s' when omitted on a dynamic NodePool", Label("P0.11"), func() {
 			u := lo.Must(runtime.DefaultUnstructuredConverter.ToUnstructured(nodePool))
 			unstructured.RemoveNestedField(u, "spec", "disruption", "consolidateAfter")
 			obj := &unstructured.Unstructured{}
@@ -173,7 +173,7 @@ var _ = Describe("CEL/Validation", func() {
 			Expect(ok).To(BeTrue())
 			Expect(value).To(Equal("0s"))
 		})
-		DescribeTable("should succeed on a valid consolidationPolicy", func(value string) {
+		DescribeTable("should succeed on a valid consolidationPolicy", Label("P0.12"), func(value string) {
 			raw := lo.Must(runtime.DefaultUnstructuredConverter.ToUnstructured(nodePool))
 			lo.Must0(unstructured.SetNestedField(raw, value, "spec", "disruption", "consolidationPolicy"))
 			unstructuredPool := &unstructured.Unstructured{}
@@ -185,7 +185,7 @@ var _ = Describe("CEL/Validation", func() {
 			Entry("WhenEmptyOrUnderutilized", "WhenEmptyOrUnderutilized"),
 			Entry("Balanced", "Balanced"),
 		)
-		DescribeTable("should fail on an invalid consolidationPolicy", func(value string) {
+		DescribeTable("should fail on an invalid consolidationPolicy", Label("P0.12"), func(value string) {
 			raw := lo.Must(runtime.DefaultUnstructuredConverter.ToUnstructured(nodePool))
 			lo.Must0(unstructured.SetNestedField(raw, value, "spec", "disruption", "consolidationPolicy"))
 			unstructuredPool := &unstructured.Unstructured{}
@@ -238,7 +238,7 @@ var _ = Describe("CEL/Validation", func() {
 			}}
 			Expect(env.Client.Create(ctx, nodePool)).ToNot(Succeed())
 		})
-		It("should fail when creating a budget with a seconds duration", func() {
+		It("should fail when creating a budget with a seconds duration", Label("P0.13"), func() {
 			nodePool.Spec.Disruption.Budgets = []Budget{{
 				Nodes:    "10",
 				Schedule: new("* * * * *"),
@@ -258,13 +258,13 @@ var _ = Describe("CEL/Validation", func() {
 			}}
 			Expect(env.Client.Create(ctx, nodePool)).ToNot(Succeed())
 		})
-		It("should fail when creating a budget with a value percent with more than 3 digits", func() {
+		It("should fail when creating a budget with a value percent with more than 3 digits", Label("P0.13"), func() {
 			nodePool.Spec.Disruption.Budgets = []Budget{{
 				Nodes: "1000%",
 			}}
 			Expect(env.Client.Create(ctx, nodePool)).ToNot(Succeed())
 		})
-		It("should fail when creating a budget with a cron but no duration", func() {
+		It("should fail when creating a budget with a cron but no duration", Label("P0.13"), func() {
 			nodePool.Spec.Disruption.Budgets = []Budget{{
 				Nodes:    "10",
 				Schedule: new("* * * * *"),
@@ -621,7 +621,7 @@ var _ = Describe("CEL/Validation", func() {
 			}
 			Expect(env.Client.Create(ctx, nodePool)).ToNot(Succeed())
 		})
-		It("should error when minValues is more than 50", func() {
+		It("should error when minValues is more than 50", Label("P0.32"), func() {
 			nodePool.Spec.Template.Spec.Requirements = []NodeSelectorRequirementWithMinValues{
 				{Key: v1.LabelInstanceTypeStable, Operator: v1.NodeSelectorOpExists, MinValues: new(51)},
 			}
@@ -740,7 +740,7 @@ var _ = Describe("CEL/Validation", func() {
 			}
 		})
 	})
-	Context("TerminationGracePeriod", func() {
+	Context("TerminationGracePeriod", Label("P0.15"), func() {
 		DescribeTable("should succeed on a valid terminationGracePeriod", func(value string) {
 			u := lo.Must(runtime.DefaultUnstructuredConverter.ToUnstructured(nodePool))
 			lo.Must0(unstructured.SetNestedField(u, value, "spec", "template", "spec", "terminationGracePeriod"))
@@ -790,7 +790,7 @@ var _ = Describe("CEL/Validation", func() {
 			Expect(env.Client.Create(ctx, nodePool)).ToNot(Succeed())
 		})
 	})
-	Context("Replicas", func() {
+	Context("Replicas", Label("P0.14"), func() {
 		Context("Valid Replicas Values", func() {
 			It("should succeed when replicas is set to a positive value", func() {
 				nodePool.Spec.Replicas = new(int64(5))
@@ -818,7 +818,7 @@ var _ = Describe("CEL/Validation", func() {
 			})
 		})
 
-		DescribeTable("should fail for incompatible fields",
+		DescribeTable("should fail for incompatible fields", Label("P0.14", "P0.32"),
 			func(modify func(*NodePool)) {
 				modify(nodePool)
 				nodePool.Spec.Replicas = new(int64(10))
@@ -942,7 +942,7 @@ var _ = Describe("CEL/Validation", func() {
 				Expect(nodePool.RuntimeValidate(ctx)).To(Succeed())
 			})
 
-			It("should fail when changing the NodePool from static to dynamic", func() {
+			It("should fail when changing the NodePool from static to dynamic", Label("P0.14"), func() {
 				// Create NodePool without replicas
 				nodePool.Spec.Replicas = new(int64(3))
 				Expect(env.Client.Create(ctx, nodePool)).To(Succeed())
@@ -952,7 +952,7 @@ var _ = Describe("CEL/Validation", func() {
 				Expect(env.Client.Update(ctx, nodePool)).ToNot(Succeed())
 			})
 
-			It("should fail when changing the NodePool from dynamic to static", func() {
+			It("should fail when changing the NodePool from dynamic to static", Label("P0.14"), func() {
 				// Create NodePool without replicas
 				Expect(env.Client.Create(ctx, nodePool)).To(Succeed())
 

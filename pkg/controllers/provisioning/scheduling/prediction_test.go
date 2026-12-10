@@ -82,7 +82,7 @@ var _ = Describe("PredictedRequests", func() {
 		Expect(result.Cpu().Cmp(resource.MustParse("100m"))).To(Equal(0))
 	})
 
-	It("should resolve pod through replicaset to deployment and replace requests with predicted values", func() {
+	It("should resolve pod through replicaset to deployment and replace requests with predicted values", Label("P1.32"), func() {
 		dep := test.Deployment()
 		ExpectApplied(ctx, env.Client, dep)
 

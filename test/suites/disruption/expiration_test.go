@@ -49,7 +49,7 @@ var _ = Describe("Expiration", func() {
 		})
 		selector = labels.SelectorFromSet(dep.Spec.Selector.MatchLabels)
 	})
-	It("should expire the node after the expiration is reached", func() {
+	It("should expire the node after the expiration is reached", Label("P3.26"), func() {
 		// Disable Drift to prevent Karpenter from continually expiring nodes
 		// This test initially launches a node with an expiration. After removing the expireAfter value,
 		// drift will be induced on all nodes owned by the nodepool. The replacement node for the expired node
@@ -93,7 +93,7 @@ var _ = Describe("Expiration", func() {
 		env.EventuallyExpectCreatedNodeCount("==", 1)
 		env.EventuallyExpectHealthyPodCount(selector, numPods)
 	})
-	It("should replace expired node with a single node and schedule all pods", func() {
+	It("should replace expired node with a single node and schedule all pods", Label("P3.26"), func() {
 		// Disable Drift to prevent Karpenter from continually expiring nodes
 		// This test initially launches a node with an expiration. After removing the expireAfter value,
 		// drift will be induced on all nodes owned by the nodepool. The replacement node for the expired node

@@ -121,7 +121,7 @@ var _ = AfterEach(func() {
 
 var _ = Describe("Static Provisioning Controller", func() {
 	Context("Reconcile", func() {
-		It("should handle CreateNodeClaims errors gracefully", func() {
+		It("should handle CreateNodeClaims errors gracefully", Label("P1.33"), func() {
 			nodePool := test.StaticNodePool()
 			nodePool.Spec.Replicas = new(int64(1))
 			ExpectApplied(ctx, env.Client, nodePool)
@@ -247,7 +247,7 @@ var _ = Describe("Static Provisioning Controller", func() {
 			Expect(env.Client.List(ctx, nodeClaims)).To(Succeed())
 			Expect(nodeClaims.Items).To(HaveLen(2))
 		})
-		It("should create nodeclaims when current node count is less than desired replicas", func() {
+		It("should create nodeclaims when current node count is less than desired replicas", Label("P1.29", "P6.4"), func() {
 			nodePool := test.StaticNodePool()
 			nodePool.Spec.Replicas = new(int64(2))
 			ExpectApplied(ctx, env.Client, nodePool)
@@ -267,7 +267,7 @@ var _ = Describe("Static Provisioning Controller", func() {
 				Expect(nc.Labels).To(HaveKeyWithValue(v1.NodePoolLabelKey, nodePool.Name))
 			}
 		})
-		It("should create additional nodeclaims to reach desired replicas", func() {
+		It("should create additional nodeclaims to reach desired replicas", Label("P6.4"), func() {
 			nodePool := test.StaticNodePool()
 			nodePool.Spec.Replicas = new(int64(3))
 			// Create 2 nodes and nodeclaims that belong to this nodepool (exceeds desired replicas of 1)
@@ -353,7 +353,7 @@ var _ = Describe("Static Provisioning Controller", func() {
 			Expect(existingNodeClaims.Items).To(HaveLen(3))
 			ExpectStateNodePoolCount(cluster, nodePool.Name, 3, 0, 0)
 		})
-		It("should not create additional nodeclaims when node limits are reached", func() {
+		It("should not create additional nodeclaims when node limits are reached", Label("P1.29", "P6.4"), func() {
 			nodePool := test.StaticNodePool()
 			nodePool.Spec.Replicas = new(int64(3))
 			nodePool.Spec.Limits = v1.Limits{
@@ -524,7 +524,7 @@ var _ = Describe("Static Provisioning Controller", func() {
 			}).WithTimeout(40 * time.Second).Should(Equal(numNodeClaims))
 			ExpectStateNodePoolCount(cluster, nodePool.Name, numNodeClaims, 0, 0)
 		})
-		It("handles concurrent reconciliation without exceeding NodePool limits", func() {
+		It("handles concurrent reconciliation without exceeding NodePool limits", Label("P1.29"), func() {
 			nodePool := test.StaticNodePool()
 			nodePool.Spec.Limits = v1.Limits{
 				corev1.ResourceName("nodes"): resource.MustParse("10"),
@@ -551,7 +551,7 @@ var _ = Describe("Static Provisioning Controller", func() {
 				ExpectStateNodePoolCount(cluster, nodePool.Name, 10, 0, 0)
 			}, 5*time.Second)
 		})
-		It("should wait for cluster to be synced and not over provision", func() {
+		It("should wait for cluster to be synced and not over provision", Label("P1.4"), func() {
 			nodePool := test.StaticNodePool()
 			nodePool.Spec.Limits = v1.Limits{
 				corev1.ResourceName("nodes"): resource.MustParse("10"),

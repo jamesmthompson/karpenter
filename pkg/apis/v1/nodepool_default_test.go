@@ -57,7 +57,7 @@ var _ = Describe("CEL/Default", func() {
 		}
 	})
 	Context("Defaults/TopLevel", func() {
-		It("should default the disruption stanza when undefined", func() {
+		It("should default the disruption stanza when undefined", Label("P0.10", "P0.12"), func() {
 			Expect(env.Client.Create(ctx, nodePool)).To(Succeed())
 			Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(nodePool), nodePool)).To(Succeed())
 			Expect(nodePool.Spec.Disruption).ToNot(BeNil())
@@ -70,7 +70,7 @@ var _ = Describe("CEL/Default", func() {
 		})
 	})
 	Context("Defaults/Budgets", func() {
-		It("should default reasons to exclude Unhealthy when unset", func() {
+		It("should default reasons to exclude Unhealthy when unset", Label("P0.13"), func() {
 			nodePool.Spec.Disruption.Budgets = []Budget{{Nodes: "0"}}
 			Expect(env.Client.Create(ctx, nodePool)).To(Succeed())
 			Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(nodePool), nodePool)).To(Succeed())

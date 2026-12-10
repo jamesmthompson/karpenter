@@ -123,7 +123,7 @@ var _ = Describe("Termination", func() {
 				ExpectExists(ctx, env.Client, nodeClaim)
 			}
 		},
-		Entry("should delete the node and the CloudProvider NodeClaim when NodeClaim deletion is triggered", true),
+		Entry("should delete the node and the CloudProvider NodeClaim when NodeClaim deletion is triggered", Label("P0.26"), true),
 		Entry("should ignore NodeClaims which aren't managed by this Karpenter instance", false),
 	)
 	It("shouldn't mark the root condition of the NodeClaim as unknown when setting the Termination condition", func() {
@@ -213,7 +213,7 @@ var _ = Describe("Termination", func() {
 		Expect(result.Requeue).To(BeFalse())
 		ExpectNotFound(ctx, env.Client, nodeClaim)
 	})
-	It("should not remove the finalizer and terminate the NodeClaim if the cloudProvider instance is still around", func() {
+	It("should not remove the finalizer and terminate the NodeClaim if the cloudProvider instance is still around", Label("P0.21"), func() {
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
 		ExpectObjectReconciled(ctx, env.Client, nodeClaimController, nodeClaim)
 
@@ -347,7 +347,7 @@ var _ = Describe("Termination", func() {
 
 		Expect(nodeClaim.ObjectMeta.Annotations).To(BeNil())
 	})
-	It("should annotate the node if the NodeClaim has a terminationGracePeriod", func() {
+	It("should annotate the node if the NodeClaim has a terminationGracePeriod", Label("P3.33"), func() {
 		nodeClaim.Spec.TerminationGracePeriod = &metav1.Duration{Duration: time.Second * 300}
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
 		ExpectObjectReconciled(ctx, env.Client, nodeClaimController, nodeClaim)
@@ -370,7 +370,7 @@ var _ = Describe("Termination", func() {
 		_, annotationExists := nodeClaim.Annotations[v1.NodeClaimTerminationTimestampAnnotationKey]
 		Expect(annotationExists).To(BeTrue())
 	})
-	It("should not change the annotation if the NodeClaim has a terminationGracePeriod and the annotation already exists", func() {
+	It("should not change the annotation if the NodeClaim has a terminationGracePeriod and the annotation already exists", Label("P3.33"), func() {
 		nodeClaim.Spec.TerminationGracePeriod = &metav1.Duration{Duration: time.Second * 300}
 		nodeClaim.Annotations = map[string]string{
 			v1.NodeClaimTerminationTimestampAnnotationKey: "2024-04-01T12:00:00-05:00",
