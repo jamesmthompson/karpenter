@@ -19,7 +19,7 @@ then, in full, keeping nothing from earlier runs ("How a predicate is evaluated 
 | predicate, evaluated before each step | `Move.Predicate`, a list of named checks (`disruption.Check`, checks.go), each run before the steps it lists (`StepLaunch`, `StepUnbind`, `StepRemove`), reading the cluster through a `disruption.Reader` (reader.go) |
 | stage 1, candidate identification | `disruption.Reader` (`Candidates`, `Totals`, `Budgets`), read by each method as it starts generating (`Controller.generateFrom`) |
 | stage 2, move generation (black-box generators) | every `disruption.Method`'s `Generate`; `ProvisioningCopy.Move`, which wraps the provisioner's simulation |
-| stage 3, move optimization | the Balanced check in each generator and predicate; `Executor.Execute` scores the moves against the NodePools' totals and puts them in `disruption.ExecutionOrder` (order.go) |
+| stage 3, move optimization | the Balanced check in each generator and predicate; `Executor.Execute` puts the moves in `disruption.ExecutionOrder` (order.go), with the scores their generators computed |
 | stage 4, execution; parallel when footprints are disjoint | `disruption.Executor.Execute` |
 | the three steps of a move (close, create and mark deleting; unbind; remove) | `disruption.Queue.Start` (step 1), and `waitOrTerminate` and `drainAndRemove` (drain.go), which read the move's actions and check its predicate before steps 2 and 3 |
 | cleanup when a move stops partway | `Queue.reopen` (drain.go): the queued evictions, the drain's record, the taint and DisruptionReason come off every source the move hasn't deleted |
@@ -186,10 +186,11 @@ includes the 15s validation wait.
    check, decides whether a move is acceptable at all; among acceptable moves, the one that saves more goes first.
    This keeps a small move with a high ratio from blocking a much larger one it conflicts with: in the benchmark, a
    single-node delete ranked by ratio deferred a 101-node merge. The provisioning move saves nothing, so it comes last.
-4. Ties break by score (the Balanced score, `ScorePools`, the lowest across the NodePools a move deletes from,
-   computed for the moves with the cost bit that delete something and tie with another in savings, also in NodePools
-   without the Balanced policy),
-   then lower disruption cost, then ID.
+4. Ties break by score, then lower disruption cost, then ID. The score is the one the move's generator computed
+   (`Move.Score`, set by `approveBalanced`): the lowest Balanced score across the Balanced NodePools a single-node or
+   multi-node consolidation move deletes from, when it was generated. It is not computed again against the NodePools'
+   current totals, and it is 0 for emptiness moves, for moves in NodePools without the Balanced policy and for moves
+   of other reasons, so among those a savings tie goes to disruption cost.
 
 Today the method's position (emptiness, then multi-node, then single-node) decides which consolidation runs; here the
 acceptable move that saves the most wins, whichever method made it.

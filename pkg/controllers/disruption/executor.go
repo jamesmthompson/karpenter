@@ -159,8 +159,9 @@ func (o Outcome) String() string {
 	return fmt.Sprintf("started=%d stopped=%d deferred=%d failed=%d", len(o.Started), len(o.Stopped), len(o.Deferred), len(o.Failed))
 }
 
-// Execute is one execution round: stage 3 and 4 for one plan. It scores the moves with the cost bit against the
-// NodePools' totals now, puts the plan in ExecutionOrder, and walks that order:
+// Execute is one execution round: stage 3 and 4 for one plan. It puts the plan in ExecutionOrder, which breaks ties
+// with the scores the moves' generators computed (Move.Score), not with scores against the NodePools' totals now, and
+// walks that order:
 //
 //   - A move with no delay runs as soon as the moves ranked above it that it can't run alongside have finished.
 //   - A move with a delay waits until its delay has passed since it was generated (Move.CreatedAt), then runs its
