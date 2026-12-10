@@ -20,6 +20,7 @@ limitations under the License.
 package planner
 
 import (
+	"context"
 	"time"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
@@ -68,3 +69,33 @@ func (f Facts) Budget() v1.DisruptionReason {
 	}
 	return f.Reason
 }
+
+// Method is a way of disrupting nodes: emptiness, a consolidation, drift, repair. It says which nodes are its
+// candidates and generates moves for them; the framework does the rest.
+type Method interface {
+	Facts() Facts
+	// ShouldDisrupt says whether a node is a candidate of this method, and if not, why. Planning publishes why
+	// (Unconsolidatable or DisruptionBlocked); the sources check calls it again and publishes nothing.
+	ShouldDisrupt(ctx context.Context, c *Candidate) (ok bool, why string)
+	// Generate adds the method's moves to the plan.
+	Generate(ctx context.Context, p *Plan, candidates []*Candidate) error
+}
+
+// Finisher is implemented by a method that records what became of its moves (drift's back-off).
+type Finisher interface {
+	Finished(ctx context.Context, m *Move, o Outcome)
+}
+
+// Outcome is what became of a move.
+type Outcome string
+
+const (
+	// Completed: every source was removed, or rebooted.
+	Completed Outcome = "completed"
+	// LaunchFailed: before the drain started, a launch was deleted or wasn't initialized in time.
+	LaunchFailed Outcome = "launch-failed"
+	// Stopped: a check failed, and the move reopened its sources.
+	Stopped Outcome = "stopped"
+	// Failed: an error carrying out a step ended the move.
+	Failed Outcome = "failed"
+)

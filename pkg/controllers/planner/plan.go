@@ -1,0 +1,317 @@
+/*
+Copyright The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package planner
+
+import (
+	"context"
+	"iter"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/samber/lo"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
+)
+
+// Plan is what one method generates in a pass: the moves it adds, against the budget the pass leaves it. Its methods
+// are all a method calls to plan; each runs the rules that apply to every move, so a method writes none of them.
+type Plan struct {
+	pass   *Pass
+	method Method
+	facts  Facts
+	state  *methodState
+	// budgets are what the budgets for facts.Budget() have left in the pass: read when the plan starts, less the
+	// sources of the moves before it and of the moves it took.
+	budgets Budgets
+	// totals are the Balanced NodePools' totals, read once, when a move first needs them.
+	totals map[string]Totals
+	moves  []*Move
+	// refused: the budget refused a source (Allows, Covered or Add), so finding nothing doesn't mean there is nothing.
+	refused bool
+	// swept: the method's search reached the end, so finding nothing means there is nothing. A method that doesn't use
+	// Each or StopAt searched everything.
+	swept bool
+}
+
+// Moves are the moves the plan took, in order.
+func (p *Plan) Moves() []*Move { return p.moves }
+
+// Method is the method the plan is for.
+func (p *Plan) Method() Method { return p.method }
+
+// Reader reads the cluster as checks read it: NodePools, budgets, totals.
+func (p *Plan) Reader() *Reader { return p.pass.reader }
+
+// OutOfTime reports whether the pass's time budget is spent. Only a Search method has one.
+func (p *Plan) OutOfTime() bool { return p.facts.Search && p.pass.outOfTime() }
+
+// Allows reports whether the plan could take a move that removes sources: the budget left in the pass covers them,
+// and every check that reads only the sources passes on deleting them: the method's own checks and, for sources with
+// pods to move under the Underutilized budget, Balanced (a delete saves the most, so a source that fails it here fails
+// it in any move). A method calls it before simulating, to skip a simulation. A refusal for budget is recorded.
+func (p *Plan) Allows(ctx context.Context, sources ...*Candidate) bool {
+	if p.budgets.covers(sources, p.facts.Budget()) != nil {
+		p.refused = true
+		return false
+	}
+	m := p.own(Delete(sources...))
+	if isBalanced(m) {
+		if approved, _, _ := balancedVerdict(SumPrice(sources), sources, p.balancedTotals(ctx)); !approved {
+			return false
+		}
+	}
+	return p.ownChecksPass(ctx, m)
+}
+
+// Covered returns, in order, the candidates the budget left in the pass covers together: each is kept if the budget
+// covers it with those kept before it. It takes nothing from the budget. Leaving one out is a refusal for budget.
+func (p *Plan) Covered(_ context.Context, cs []*Candidate) []*Candidate {
+	left := Budgets(lo.Assign(map[string]int{}, p.budgets))
+	out := lo.Filter(cs, func(c *Candidate, _ int) bool {
+		if left.covers([]*Candidate{c}, p.facts.Budget()) != nil {
+			return false
+		}
+		left.charge([]*Candidate{c})
+		return true
+	})
+	if len(out) < len(cs) {
+		p.refused = true
+	}
+	return out
+}
+
+// Add takes a move into the plan if it passes the checks planning runs: the budget left in the pass covers its
+// sources, its launches are within their NodePools' limits, the Balanced rule approves it, and its method's checks
+// pass. It sets the move's facts and score, publishes the planning events, and charges the budget. It reports whether
+// the plan took the move. The sources, destinations and empty checks run only before the steps: the move was just
+// planned from the sources and the simulation.
+func (p *Plan) Add(ctx context.Context, m *Move) bool {
+	p.own(m)
+	m.CreatedAt = p.pass.reader.Clock.Now()
+	if err := p.budgets.covers(m.Sources(), p.facts.Budget()); err != nil {
+		p.refused = true
+		log.FromContext(ctx).V(1).Info("not proposing a move, the budget left in the pass doesn't cover it", "move", m.String(), "reason", err)
+		return false
+	}
+	if len(m.Sources()) > 0 && len(m.Launches()) > 0 {
+		if err := launchesWithinLimits(ctx, p.pass.reader, m); err != nil {
+			log.FromContext(ctx).V(1).Info("not proposing a move, its launches would exceed NodePool limits", "move", m.String(), "reason", err)
+			return false
+		}
+	}
+	if isBalanced(m) {
+		totals := p.balancedTotals(ctx)
+		approved, scores, lowest := balancedVerdict(m.Savings(), m.Sources(), totals)
+		logScores(ctx, m, scores, totals)
+		m.Score = lowest
+		p.publishApproved(m, scores)
+		if !approved {
+			return false
+		}
+	}
+	if !p.ownChecksPass(ctx, m) {
+		return false
+	}
+	if isBalanced(m) {
+		for _, c := range m.Sources() {
+			p.pass.recorder.Publish(disruptionevents.ConsolidationCandidate(c.Node, c.NodeClaim, m.StringForNode(c), m.Savings())...)
+		}
+	}
+	p.budgets.charge(m.Sources())
+	p.moves = append(p.moves, m)
+	return true
+}
+
+// Blocked publishes why a candidate the method considered can't be disrupted.
+func (p *Plan) Blocked(c *Candidate, why string) {
+	if c.NodeClaim != nil {
+		p.pass.recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim, why)...)
+	}
+}
+
+// Resume returns where the method's last search stopped (StopAt), and forgets it; nil if it didn't stop. It is for a
+// search that isn't a loop over a list (multi-node's binary search); a loop uses Each.
+func (p *Plan) Resume() any {
+	r := p.state.resume
+	p.state.resume = nil
+	return r
+}
+
+// StopAt records that the time budget stopped the method's search at resume: the next pass's Resume returns it.
+func (p *Plan) StopAt(resume any) {
+	p.state.resume = resume
+	p.swept = false
+	p.pass.stopped(p.facts)
+}
+
+// EachOption changes how Each iterates.
+type EachOption func(*eachOptions)
+
+type eachOptions struct{ atMost int }
+
+// AtMost stops Each after n items; the next pass resumes after the last.
+func AtMost(n int) EachOption { return func(o *eachOptions) { o.atMost = n } }
+
+// Each iterates items, named by key, from where the method's last pass stopped, through the end and round to the
+// start. It stops when the pass's time budget runs out, before the item it stops at, or after AtMost(n) items,
+// recording where the next pass starts. A loop that breaks starts over next pass. A search covers the items once all
+// of them were reached since the cluster last changed, over as many passes as it takes; only then can the method
+// have found nothing.
+func Each[T any](p *Plan, items []T, key func(T) string, opts ...EachOption) iter.Seq[T] {
+	o := eachOptions{}
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return func(yield func(T) bool) {
+		st := p.state
+		start := 0
+		if k, ok := st.resume.(eachResume); ok {
+			start = max(lo.IndexOf(lo.Map(items, func(it T, _ int) string { return key(it) }), string(k)), 0)
+		}
+		st.resume = nil
+		// A Search method's sweep spans passes (Pass.Generate starts it); any other method's is this pass.
+		seen := st.seen
+		if !p.facts.Search || seen == nil {
+			seen = sets.New[string]()
+		}
+		defer func() {
+			p.swept = lo.EveryBy(items, func(it T) bool { return seen.Has(key(it)) })
+		}()
+		for n := range len(items) {
+			it := items[(start+n)%len(items)]
+			if p.OutOfTime() {
+				st.resume = eachResume(key(it))
+				p.pass.stopped(p.facts)
+				return
+			}
+			if o.atMost > 0 && n == o.atMost {
+				st.resume = eachResume(key(it))
+				return
+			}
+			seen.Insert(key(it))
+			if !yield(it) {
+				return
+			}
+		}
+	}
+}
+
+// eachResume is the key of the item Each starts at next.
+type eachResume string
+
+// own makes a move the plan's method's.
+func (p *Plan) own(m *Move) *Move {
+	if m.ID == uuid.Nil {
+		m.ID = uuid.New()
+	}
+	m.Facts, m.method = p.facts, p.method
+	return m
+}
+
+// ownChecksPass runs the method's checks before step 1 on m, publishing a failing check's events.
+func (p *Plan) ownChecksPass(ctx context.Context, m *Move) bool {
+	for _, c := range p.facts.Checks {
+		if !c.RunsBefore(Step1) {
+			continue
+		}
+		err := c.Run(ctx, p.pass.reader, m)
+		if err == nil {
+			continue
+		}
+		if f, ok := lo.ErrorsAs[*Failure](err); ok {
+			p.pass.recorder.Publish(f.Events()...)
+			log.FromContext(ctx).V(1).Info("not proposing a move, a check failed", "check", c.Name, "move", m.String(), "reason", err)
+		} else {
+			log.FromContext(ctx).Error(err, "failed running a check", "check", c.Name)
+		}
+		return false
+	}
+	return true
+}
+
+// balancedTotals are the Balanced NodePools' totals, read once for the plan. If they can't be read, no NodePool has
+// any, and the Balanced rule approves nothing in a Balanced NodePool.
+func (p *Plan) balancedTotals(ctx context.Context) map[string]Totals {
+	if p.totals == nil {
+		totals, err := p.pass.reader.Totals(ctx)
+		if err != nil {
+			log.FromContext(ctx).Error(err, "failed reading NodePool totals")
+		}
+		p.totals = lo.Ternary(totals == nil, map[string]Totals{}, totals)
+	}
+	return p.totals
+}
+
+// publishApproved publishes the Balanced approvals of a move: for one source, its NodePool's; for several, each
+// approving NodePool's.
+func (p *Plan) publishApproved(m *Move, scores map[string]Score) {
+	sources := m.Sources()
+	for pool, s := range scores {
+		if !s.Approved() {
+			continue
+		}
+		if len(sources) == 1 {
+			p.pass.recorder.Publish(disruptionevents.ConsolidationApproved(sources[0].Node, sources[0].NodeClaim, s.Value(), s.Threshold(), s.K,
+				s.SavingsFraction*100, s.DisruptionFraction*100)...)
+			continue
+		}
+		if c, ok := lo.Find(sources, func(c *Candidate) bool { return c.NodePool.Name == pool }); ok {
+			p.pass.recorder.Publish(disruptionevents.ConsolidationApprovedMultiNode(c.NodePool, s.Value(), s.Threshold(), s.K,
+				s.SavingsFraction*100, s.DisruptionFraction*100))
+		}
+	}
+}
+
+// finish records in the method's state what the plan found: a Search method that reached the end of its search, was
+// never refused for budget and added no move found nothing, and skips generating until the cluster changes.
+func (p *Plan) finish() {
+	if !p.facts.Search {
+		return
+	}
+	st := p.state
+	if p.refused || len(p.moves) > 0 {
+		st.clean = false
+		return
+	}
+	if p.swept && st.clean {
+		st.idle, st.idleAt = true, st.sweepAt
+	}
+}
+
+// methodState is what the planner keeps about a method between passes.
+type methodState struct {
+	// resume is where the last pass stopped: an eachResume, a method's StopAt value, or nil.
+	resume any
+	// A sweep is a search over the method's items since the cluster's consolidation state was sweepAt; seen are the
+	// items it reached, and clean says no pass in it was refused for budget or added a move.
+	sweepAt time.Time
+	seen    sets.Set[string]
+	clean   bool
+	// idle: the method found nothing at consolidation state idleAt, and skips generating until it changes.
+	idle   bool
+	idleAt time.Time
+}
+
+// startSweep starts a new sweep unless one is going on with the cluster unchanged and nothing found.
+func (st *methodState) startSweep(at time.Time) {
+	if st.seen != nil && st.clean && st.sweepAt.Equal(at) {
+		return
+	}
+	st.sweepAt, st.seen, st.clean = at, sets.New[string](), true
+}

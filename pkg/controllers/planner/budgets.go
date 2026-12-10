@@ -66,6 +66,16 @@ func (b Budgets) covers(sources []*Candidate, reason v1.DisruptionReason) error 
 	return nil
 }
 
+// charge subtracts what sources need from the NodePools in the budgets, down to 0: moves already planned in the pass
+// hold that much. It checks nothing.
+func (b Budgets) charge(sources []*Candidate) {
+	for pool, n := range need(sources) {
+		if left, ok := b[pool]; ok {
+			b[pool] = max(left-n, 0)
+		}
+	}
+}
+
 // PoolBudgets returns each managed NodePool's budget for reason, from the counts cluster state keeps for each
 // NodePool (state.Cluster.BudgetCount), not a recount: recounting at every read made a 5,000-node pass 70-97% slower.
 // The counts are right only if every change to cluster state recounts the nodes it touched; state/budgets_test.go
@@ -82,8 +92,8 @@ func (r *Reader) PoolBudgets(ctx context.Context, reason v1.DisruptionReason) (m
 func (r *Reader) poolBudgetsOf(pools map[string]*v1.NodePool, reason v1.DisruptionReason) map[string]PoolBudget {
 	out := make(map[string]PoolBudget, len(pools))
 	for name, np := range pools {
-		count := r.cluster.BudgetCount(name)
-		out[name] = PoolBudget{NodePool: np, Allowed: np.MustGetAllowedDisruptions(r.clock, count.Nodes, reason), Nodes: count.Nodes,
+		count := r.Cluster.BudgetCount(name)
+		out[name] = PoolBudget{NodePool: np, Allowed: np.MustGetAllowedDisruptions(r.Clock, count.Nodes, reason), Nodes: count.Nodes,
 			Busy: count.DisruptingFor(reason)}
 	}
 	return out

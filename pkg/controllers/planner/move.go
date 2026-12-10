@@ -153,9 +153,72 @@ type Move struct {
 	// judged.
 	Score float64
 
+	// method is the method that made the move; its ShouldDisrupt is the sources check's filter. Plan.Add sets it.
+	method Method
+
 	mu sync.Mutex
 	// claimed are existing nodes a passing destinations check placed the move's pods on.
 	claimed sets.Set[string]
+	// removed are the keys of the sources step 3 removed.
+	removed sets.Set[string]
+}
+
+// Delete is a move that removes sources: it closes and removes each, and unbinds the pods that would move, with no
+// destination planned. It is the move for sources with no pods to move; for sources with pods, a simulation's move
+// plans their destinations (Simulation.Move).
+func Delete(sources ...*Candidate) *Move {
+	m := &Move{ID: uuid.New()}
+	for _, c := range sources {
+		m.Actions = append(m.Actions, Action{Kind: CloseNode, Source: c})
+	}
+	for _, c := range sources {
+		m.Actions = append(m.Actions, Action{Kind: RemoveNode, Source: c})
+	}
+	for _, c := range sources {
+		for _, p := range c.ReschedulablePods() {
+			m.Actions = append(m.Actions, Action{Kind: UnbindPod, Pod: p, Node: c.Key()})
+		}
+	}
+	return m
+}
+
+// Reboot is a move that hands a node to the reboot controller.
+func Reboot(c *Candidate) *Move {
+	return &Move{ID: uuid.New(), Actions: []Action{{Kind: RebootNode, Source: c}}}
+}
+
+// ActiveSources are the sources step 3 hasn't removed, in order.
+func (m *Move) ActiveSources() []*Candidate {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return lo.Filter(m.Sources(), func(c *Candidate, _ int) bool { return !m.removed.Has(c.Key()) })
+}
+
+// MarkRemoved records that step 3 removed a source.
+func (m *Move) MarkRemoved(src *Candidate) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.removed == nil {
+		m.removed = sets.New[string]()
+	}
+	m.removed.Insert(src.Key())
+}
+
+// DrainBound is how long the drain of a source may take before what it couldn't evict is deleted, or nil for no
+// deadline. A graceful move has none: it gives up after the drain timeout instead. An eventual move is bounded by the
+// NodeClaim's terminationGracePeriod, and any move by DrainWithin, whichever is shorter.
+func (m *Move) DrainBound(src *Candidate) *time.Duration {
+	if m.Facts.Class == Graceful {
+		return nil
+	}
+	var bound *time.Duration
+	if tgp := src.NodeClaim.Spec.TerminationGracePeriod; tgp != nil {
+		bound = lo.ToPtr(tgp.Duration)
+	}
+	if b := m.DrainWithin; b != nil && (bound == nil || *b < *bound) {
+		bound = b
+	}
+	return bound
 }
 
 // Of returns the move's actions of a kind.
@@ -262,6 +325,15 @@ func (m *Move) String() string {
 	return fmt.Sprintf("%s/%s: %s: nodepools=[%s]: [%s] (savings: $%.2f)", m.Facts.Reason, m.ID, m.Decision(), nodePools, sources, m.Savings())
 }
 
+// StringForNode names the move as one of its sources sees it: the move, or for a move with several sources, the
+// node and how many there are.
+func (m *Move) StringForNode(c *Candidate) string {
+	if n := len(m.Sources()); n != 1 {
+		return fmt.Sprintf("%s: [%s] (part of %d-node consolidation)", m.Decision(), c.Name(), n)
+	}
+	return m.String()
+}
+
 // Footprint is everything a move touches that another move could also touch, derived from its actions.
 type Footprint struct {
 	// Sources are the keys of the nodes the move closes.
@@ -343,7 +415,12 @@ func MaxLaunchPrice(nc *pscheduling.NodeClaim) float64 {
 
 // CheapestLaunchPrice is the least a NodeClaim can launch at, per hour, or 0 if it has no launchable offering.
 func CheapestLaunchPrice(nc *pscheduling.NodeClaim) float64 {
-	offerings := launchableOfferings(nc.InstanceTypeOptions, nc.Requirements)
+	return cheapestPrice(nc.InstanceTypeOptions, nc.Requirements)
+}
+
+// cheapestPrice is the least a launch of its with reqs can cost, per hour, or 0 if it has no launchable offering.
+func cheapestPrice(its []*cloudprovider.InstanceType, reqs scheduling.Requirements) float64 {
+	offerings := launchableOfferings(its, reqs)
 	if len(offerings) == 0 {
 		return 0
 	}

@@ -67,7 +67,7 @@ func nodesOf(np *v1.NodePool, n int, podsFor func(i int) []*corev1.Pod, nodeClai
 }
 
 func reader(busy planner.Busy) *planner.Reader {
-	return planner.NewReader(cluster, env.Client, cloudProvider, env.Clock, busy)
+	return planner.NewReader(clients(), busy, nil)
 }
 
 var _ = Describe("Reader", func() {
