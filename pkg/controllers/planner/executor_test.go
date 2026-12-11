@@ -19,6 +19,7 @@ package planner_test
 import (
 	"context"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -344,8 +345,10 @@ var _ = Describe("Parallel emptiness", func() {
 		drift.Facts.Priority = planner.PriorityDrift
 		// A move on the cost move's node holds it back, awaiting admission, while the drift move's plan is ranked.
 		holding := make(chan struct{})
+		// Shadow mode (-tags test_instrument) runs a failed check again, so the check closes holding once.
+		var closeOnce sync.Once
 		slow := driftFakeMove("slow", []string{cost.Sources()[0].Key()}, func(context.Context) error {
-			close(holding)
+			closeOnce.Do(func() { close(holding) })
 			time.Sleep(500 * time.Millisecond)
 			return planner.Fail("stopped")
 		})

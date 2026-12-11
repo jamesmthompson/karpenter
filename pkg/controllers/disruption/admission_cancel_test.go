@@ -19,6 +19,7 @@ package disruption_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -35,10 +36,11 @@ import (
 // gatedDelete is a drift-like method that deletes one node. Its check (at planning and before step 1) counts its runs,
 // and while hold is set it closes entered, waits for hold to close, and fails: a move it made stays admitted until then.
 type gatedDelete struct {
-	node    string
-	hold    chan struct{}
-	entered chan struct{}
-	runs    atomic.Int32
+	node        string
+	hold        chan struct{}
+	entered     chan struct{}
+	enteredOnce sync.Once
+	runs        atomic.Int32
 }
 
 func (g *gatedDelete) Facts() planner.Facts {
@@ -48,7 +50,8 @@ func (g *gatedDelete) Facts() planner.Facts {
 			if g.hold == nil {
 				return nil
 			}
-			close(g.entered)
+			// Shadow mode (-tags test_instrument) runs a failed check again, so the check closes entered once.
+			g.enteredOnce.Do(func() { close(g.entered) })
 			<-g.hold
 			return planner.Fail("released")
 		}}}}
