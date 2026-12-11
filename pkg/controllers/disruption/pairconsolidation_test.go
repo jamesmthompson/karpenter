@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sync/atomic"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -244,6 +245,32 @@ var _ = Describe("PairConsolidation", func() {
 		Expect(failing.left.Load()).To(BeNumerically("<", 1))
 		Expect(p.Moves()).To(HaveLen(1))
 		Expect(counterValue("karpenter_voluntary_disruption_generation_errors_total", errorsLabels) - counted).To(Equal(1.0))
+	})
+
+	It("builds its estimate inside the time budget, and stops there when the budget runs out", Label("P5.3"), func() {
+		large, xlarge := instanceType("large", "8", 2.0), instanceType("xlarge", "16", 3.5)
+		cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{large, xlarge}
+		ExpectSingletonReconciled(ctx, pricingController)
+		// Any two of the 11 nodes' pods fit one xlarge, cheaper than two large. On the clock that moves a second each
+		// time it is read, the estimate reads it once per group and once per node it pairs (12 s). A budget of 8 s
+		// lets pair start (budgets of 2 s and more do) and runs out in the estimate: built without reading the
+		// budget, the estimate would finish and the first pair be simulated and taken (budgets of 5 s and more).
+		for range 11 {
+			nodeWithPod(large, "y", nil, nil)
+		}
+		pair := plannerMethod[*disruption.PairConsolidation]()
+		memory := planner.NewMemory()
+
+		ps := budgetedPass(8*time.Second, memory)
+		p, err := ps.Generate(ctx, pair, nil)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(p.Moves()).To(BeEmpty())
+		Expect(ps.StoppedIn()).To(ConsistOf("pair"))
+		Expect(memory.FoundNothing(pair, cluster.ConsolidationState())).To(BeFalse())
+		// With the budget to finish, the next pass builds the estimate and takes a pair.
+		p, err = budgetedPass(time.Hour, memory).Generate(ctx, pair, nil)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(p.Moves()).To(HaveLen(1))
 	})
 
 	It("doesn't simulate pairs of different zones or NodePools", func() {

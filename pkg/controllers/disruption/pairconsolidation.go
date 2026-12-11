@@ -57,7 +57,14 @@ func (pc *PairConsolidation) ShouldDisrupt(ctx context.Context, c *planner.Candi
 // fails is logged and counted, and the search goes on: an error returned would end the round, and with it the other
 // consolidation methods' moves.
 func (pc *PairConsolidation) Generate(ctx context.Context, p *planner.Plan, candidates []*planner.Candidate) error {
-	for pr := range planner.Each(p, pc.pairs(ctx, p, candidates), pair.key, planner.AtMost(50)) {
+	pairs, ok := pc.pairs(ctx, p, candidates)
+	if !ok {
+		// The time budget ran out building the estimate: the method stopped, and the next pass resumes where its last
+		// search stopped.
+		p.StopAt(p.Resume())
+		return nil
+	}
+	for pr := range planner.Each(p, pairs, pair.key, planner.AtMost(50)) {
 		added, err := pc.consolidate(ctx, p, pr.a, pr.b)
 		if err != nil {
 			p.Errored(ctx, err, "failed computing pair consolidation", "pair", pr.key())
@@ -78,13 +85,17 @@ type pair struct {
 func (pr pair) key() string { return pr.a.Key() + "|" + pr.b.Key() }
 
 // pairs are the pairs of one NodePool and zone, among the first 100 of each in consolidation order (at most 4,950
-// estimates), that the plan allows and that are estimated to save, highest estimate first.
-func (pc *PairConsolidation) pairs(ctx context.Context, p *planner.Plan, candidates []*planner.Candidate) []pair {
+// estimates), that the plan allows and that are estimated to save, highest estimate first. Building them counts
+// against the pass's time budget: it reports false if the budget ran out first.
+func (pc *PairConsolidation) pairs(ctx context.Context, p *planner.Plan, candidates []*planner.Candidate) ([]pair, bool) {
 	var out []pair
 	groups := lo.GroupBy(pc.order(candidates), func(c *planner.Candidate) string { return c.NodePool.Name + "/" + c.Zone() })
 	for _, group := range groups {
 		if len(group) < 2 {
 			continue
+		}
+		if p.OutOfTime() {
+			return nil, false
 		}
 		group = lo.Slice(group, 0, 100)
 		its, err := p.Reader().InstanceTypes(ctx, group[0].NodePool)
@@ -98,6 +109,9 @@ func (pc *PairConsolidation) pairs(ctx context.Context, p *planner.Plan, candida
 		daemons := lo.Map(group, func(c *planner.Candidate, _ int) corev1.ResourceList { return c.DaemonSetRequests() })
 		need := corev1.ResourceList{}
 		for i, a := range group {
+			if p.OutOfTime() {
+				return nil, false
+			}
 			for j := i + 1; j < len(group); j++ {
 				b := group[j]
 				// The budget covers both, and deleting both, the best a pair can do, passes Balanced.
@@ -116,7 +130,7 @@ func (pc *PairConsolidation) pairs(ctx context.Context, p *planner.Plan, candida
 	slices.SortStableFunc(out, func(x, y pair) int {
 		return cmp.Or(cmp.Compare(y.estimate, x.estimate), strings.Compare(x.key(), y.key()))
 	})
-	return out
+	return out, true
 }
 
 // pairEstimate estimates what replacing a pair of one NodePool and zone with one node saves, with the filters the
