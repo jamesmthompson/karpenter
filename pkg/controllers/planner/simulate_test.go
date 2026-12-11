@@ -18,16 +18,22 @@ package planner_test
 
 import (
 	"context"
+	"fmt"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
+	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
@@ -131,5 +137,52 @@ var _ = Describe("Simulate", func() {
 		Expect(move).ToNot(BeNil())
 		Expect(move.Launches()).To(HaveLen(1), "the other node is within its consolidateAfter")
 		Expect(move.Footprint().Destinations.Len()).To(Equal(0))
+	})
+
+	// A pod spread over zones, with no other pod the spread counts, ties every zone. Each zone has its own instance
+	// type, so a launch in another zone than the plan's launches other instance types, and the destinations check
+	// stops the move.
+	Context("zones tied for a topology spread", func() {
+		spread := map[string]string{"app": "tied-spread"}
+		var facts planner.Facts
+		BeforeEach(func() {
+			cloudProvider.InstanceTypes = lo.Map([]int{1, 2, 3}, func(i int, _ int) *cloudprovider.InstanceType {
+				return fake.NewInstanceType(fmt.Sprintf("zonal-%d", i), func(c *fake.InstanceTypeConfig) {
+					c.Offerings = cloudprovider.Offerings{{Available: true, Compatible: true, Price: 1, Requirements: scheduling.NewLabelRequirements(map[string]string{
+						v1.CapacityTypeLabelKey: v1.CapacityTypeOnDemand, corev1.LabelTopologyZone: fmt.Sprintf("test-zone-%d", i)})}}
+				})
+			})
+			facts = planner.Facts{Reason: v1.DisruptionReasonDrifted, Class: planner.Eventual}
+			nodesOf(nodePool, 1, func(int) []*corev1.Pod {
+				return []*corev1.Pod{test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Labels: spread},
+					TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{MaxSkew: 1, TopologyKey: corev1.LabelTopologyZone,
+						WhenUnsatisfiable: corev1.DoNotSchedule, LabelSelector: &metav1.LabelSelector{MatchLabels: spread}}}})}
+			})
+		})
+		launchZone := func(m *planner.Move) string {
+			Expect(m).ToNot(BeNil())
+			Expect(m.Launches()).To(HaveLen(1))
+			zones := m.Launches()[0].NodeClaim.Requirements.Get(corev1.LabelTopologyZone).Values()
+			Expect(zones).To(HaveLen(1))
+			return zones[0]
+		}
+
+		It("rechecks a move with its plan's tie order, so a fresh destinations check makes the plan's choice", func() {
+			// Without the move's own order, a fresh check picks the plan's zone 1 time in 3.
+			for range 10 {
+				_, move := simulated(facts, "")
+				launchZone(move)
+				move.ForgetPlacementRecord()
+				Expect(check(move, planner.CheckDestinations).Run(ctx, reader(nil), move)).To(Succeed())
+			}
+		})
+		It("gives each move its own tie order, so moves' choices differ", func() {
+			zones := sets.New[string]()
+			for range 20 {
+				_, move := simulated(facts, "")
+				zones.Insert(launchZone(move))
+			}
+			Expect(zones.Len()).To(BeNumerically(">", 1))
+		})
 	})
 })

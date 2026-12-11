@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -62,16 +63,21 @@ type settings struct {
 	recreatedBlocked bool
 	// credited are the reservations whose slot a terminate-first move's sources free, credited back in strict mode.
 	credited []string
+	// tieSeed orders the topology domains tied for a topology spread (pscheduling.TieOrder). Each move has its own,
+	// chosen at random, so its planning simulation and every later check of it break ties the same way, and different
+	// moves' choices still vary.
+	tieSeed uint64
 }
 
-// settingsFor are the settings of a method's moves before any terminate-first verdict.
-func settingsFor(f Facts) settings {
-	return settings{consolidation: f.Budget() == v1.DisruptionReasonUnderutilized, allBlocked: f.Class == Repair, recreatedBlocked: f.Class == Eventual}
+// settingsFor are the settings of a method's moves before any terminate-first verdict, with tieSeed.
+func settingsFor(f Facts, tieSeed uint64) settings {
+	return settings{consolidation: f.Budget() == v1.DisruptionReasonUnderutilized, allBlocked: f.Class == Repair, recreatedBlocked: f.Class == Eventual,
+		tieSeed: tieSeed}
 }
 
 // schedulerOptions are the settings' scheduler options.
 func (s settings) schedulerOptions() []pscheduling.Options {
-	var opts []pscheduling.Options
+	opts := []pscheduling.Options{pscheduling.TieOrder(s.tieSeed)}
 	if s.consolidation {
 		opts = append(opts, pscheduling.IsConsolidationSimulation)
 	}
@@ -305,7 +311,7 @@ func (p *Plan) Simulate(ctx context.Context, sources []*Candidate, opts ...Simul
 	}
 	ctx, cancel := p.simulationContext(ctx)
 	defer cancel()
-	s := &Simulation{sources: sources, settings: settingsFor(p.facts)}
+	s := &Simulation{sources: sources, settings: settingsFor(p.facts, rand.Uint64())}
 	results, err := p.pass.planning.simulate(ctx, nil, simulation{settings: s.settings, record: true}, sources...)
 	if done, err := p.skipped(ctx, s, err); done {
 		return s, err

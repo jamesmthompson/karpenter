@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"sort"
 
 	"github.com/awslabs/operatorpkg/option"
@@ -47,6 +48,8 @@ type Topology struct {
 	// itself. This is used to allow us to store one topology group that tracks the topology of many pods instead of
 	// having a 1<->1 mapping between topology groups and pods owned/selected by that group.
 	topologyGroups map[uint64]*TopologyGroup
+	// tieSeed orders the domains tied for a topology spread (TieOrder), for every group of the topology.
+	tieSeed uint64
 	// Anti-affinity works both ways (if a zone has a pod foo with anti-affinity to a pod bar, we can't schedule bar to
 	// that zone, even though bar has no anti affinity terms on it. For this to work, we need to separately track the
 	// topologies of pods with anti-affinity terms, so we can prevent scheduling the pods they have anti-affinity to
@@ -76,9 +79,11 @@ func NewTopology(
 	pods []*corev1.Pod,
 	opts ...Options,
 ) (*Topology, error) {
+	resolved := option.Resolve(opts...)
 	t := &Topology{
 		kubeClient:            kubeClient,
-		preferencePolicy:      option.Resolve(opts...).preferencePolicy,
+		preferencePolicy:      resolved.preferencePolicy,
+		tieSeed:               lo.FromPtrOr(resolved.tieOrder, rand.Uint64()),
 		cluster:               cluster,
 		stateNodes:            stateNodes,
 		domainGroups:          buildDomainGroups(nodePools, instanceTypes),
@@ -185,6 +190,7 @@ func (t *Topology) Update(ctx context.Context, p *corev1.Pod) error {
 			if err := t.countDomains(ctx, tg); err != nil {
 				return err
 			}
+			tg.tieSeed = t.tieSeed
 			t.topologyGroups[hash] = tg
 		} else {
 			tg = existing

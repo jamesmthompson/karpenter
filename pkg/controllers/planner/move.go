@@ -17,6 +17,7 @@ limitations under the License.
 package planner
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"slices"
@@ -161,7 +162,7 @@ type Move struct {
 	Score float64
 
 	// settings are how the move's pods are simulated, kept from the simulation that planned it; nil for a move no
-	// simulation planned, which is simulated with its method's settings (settingsFor).
+	// simulation planned, which is simulated with its method's settings (settingsFor) and a tie order from its ID.
 	settings *settings
 
 	// method is the method that made the move; its ShouldDisrupt is the sources check's filter. Plan.Add sets it.
@@ -184,7 +185,8 @@ func (m *Move) simulationSettings() settings {
 	if m.settings != nil {
 		return *m.settings
 	}
-	return settingsFor(m.Facts)
+	// The ID is random, so it gives the move a random tie order of its own that every check of the move shares.
+	return settingsFor(m.Facts, binary.BigEndian.Uint64(m.ID[:8]))
 }
 
 func (m *Move) placementRecord() *placementRecord {

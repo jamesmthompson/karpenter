@@ -70,6 +70,8 @@ type TopologyGroup struct {
 	owners       map[types.UID]struct{} // Pods that have this topology as a scheduling rule
 	domains      map[string]int32       // TODO(ellistarn) explore replacing with a minheap
 	emptyDomains sets.Set[string]       // domains for which we know that no pod exists
+	// tieSeed orders the domains tied for a topology spread (Topology.tieSeed, TieOrder).
+	tieSeed uint64
 }
 
 func NewTopologyGroup(
@@ -223,15 +225,15 @@ func hashSelector(selector *metav1.LabelSelector) uint64 {
 
 // nextDomainTopologySpread returns a scheduling.Requirement that includes a node domain that a pod should be scheduled to,
 // along with the number of valid domains that satisfied the maxSkew constraint.
-// If there are multiple eligible domains, we return any random domain that satisfies the `maxSkew` configuration.
+// If there are multiple eligible domains, we return the one with the fewest pods; among domains tied for the fewest,
+// the first in the group's tie order (spreadChoice).
 // If there are no eligible domains, we return a `DoesNotExist` requirement, implying that we could not satisfy the topologySpread requirement.
 func (t *TopologyGroup) nextDomainTopologySpread(pod *corev1.Pod, podDomains, nodeDomains *scheduling.Requirement) (*scheduling.Requirement, sets.Set[string]) {
 	// min count is calculated across all domains
 	min := t.domainMinCount(podDomains)
 	selfSelecting := t.selects(pod)
 
-	minDomain := ""
-	minCount := int32(math.MaxInt32)
+	choice := spreadChoice{seed: t.tieSeed}
 	validDomains := sets.New[string]()
 
 	// We special-case kubernetes.io/hostname primarily for new NodeClaims since their domain won't be registered until we Add() them
@@ -262,10 +264,7 @@ func (t *TopologyGroup) nextDomainTopologySpread(pod *corev1.Pod, podDomains, no
 				}
 				if count-min <= t.maxSkew {
 					validDomains.Insert(domain)
-					if count < minCount {
-						minDomain = domain
-						minCount = count
-					}
+					choice.offer(domain, count)
 				}
 			}
 		}
@@ -281,19 +280,59 @@ func (t *TopologyGroup) nextDomainTopologySpread(pod *corev1.Pod, podDomains, no
 				}
 				if count-min <= t.maxSkew {
 					validDomains.Insert(domain)
-					if count < minCount {
-						minDomain = domain
-						minCount = count
-					}
+					choice.offer(domain, count)
 				}
 			}
 		}
 	}
-	// An empty string is a valid domain value, so minDomain cannot indicate whether a domain was selected
+	// An empty string is a valid domain value, so the chosen domain cannot indicate whether a domain was selected
 	if validDomains.Len() == 0 {
 		return scheduling.NewRequirement(t.Key, corev1.NodeSelectorOpDoesNotExist), validDomains
 	}
-	return scheduling.NewRequirement(t.Key, corev1.NodeSelectorOpIn, minDomain), validDomains
+	return scheduling.NewRequirement(t.Key, corev1.NodeSelectorOpIn, choice.domain), validDomains
+}
+
+// spreadChoice is the domain a topology spread chooses among those offered: the one with the fewest pods, and among
+// those tied for the fewest, the first in the order seed gives (tieRank). The domains are offered in map order, which
+// varies from run to run, so without an order of its own a tie would be broken at random.
+type spreadChoice struct {
+	seed   uint64
+	domain string
+	count  int32
+	any    bool
+	// rank is domain's tieRank, once a tie needed it (ranked).
+	rank   uint64
+	ranked bool
+}
+
+func (c *spreadChoice) offer(domain string, count int32) {
+	switch {
+	case !c.any || count < c.count:
+		c.domain, c.count, c.any, c.ranked = domain, count, true, false
+	case count == c.count:
+		if !c.ranked {
+			c.rank, c.ranked = tieRank(c.seed, c.domain), true
+		}
+		if r := tieRank(c.seed, domain); r < c.rank || (r == c.rank && domain < c.domain) {
+			c.domain, c.rank = domain, r
+		}
+	}
+}
+
+// tieRank is domain's place in the tie order of seed: an FNV-1a hash of the domain started from the seed, mixed by
+// splitmix64's finalizer so that nearby seeds give unrelated orders.
+func tieRank(seed uint64, domain string) uint64 {
+	h := seed ^ 14695981039346656037
+	for i := 0; i < len(domain); i++ {
+		h ^= uint64(domain[i])
+		h *= 1099511628211
+	}
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	h ^= h >> 31
+	return h
 }
 
 func (t *TopologyGroup) domainMinCount(domains *scheduling.Requirement) int32 {

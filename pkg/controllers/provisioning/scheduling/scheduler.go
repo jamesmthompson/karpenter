@@ -109,6 +109,16 @@ type options struct {
 	leftOut []string
 	// static are the templates of the static NodeClaims opened before scheduling (OpenStaticNodeClaims).
 	static []*NodeClaimTemplate
+	// tieOrder orders the domains tied for a topology spread (TieOrder); nil picks a random order for the simulation.
+	tieOrder *uint64
+}
+
+// TieOrder makes the simulation choose among topology domains tied for a topology spread in the order seed gives.
+// Simulations with the same seed break the same ties the same way; without it, each simulation (each provisioning
+// batch) has an order of its own, chosen at random. A disruption move simulates with its own seed at planning and at
+// each later check, so a check doesn't break a tie another way than the plan did.
+func TieOrder(seed uint64) Options {
+	return func(opts *options) { opts.tieOrder = &seed }
 }
 
 // OpenStaticNodeClaims opens a NodeClaim from each template before any pod is scheduled, so pods may be placed on it:
