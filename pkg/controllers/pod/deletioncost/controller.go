@@ -27,6 +27,7 @@ import (
 	"github.com/awslabs/operatorpkg/singleton"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 	controllerruntime "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -35,10 +36,10 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
-	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
+	nodepoolutils "sigs.k8s.io/karpenter/pkg/utils/nodepool"
 	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
 )
 
@@ -113,8 +114,7 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 		return reconciler.Result{RequeueAfter: reconcileInterval}, nil
 	}
 
-	// Shared with consolidation so both resolve instance types identically.
-	nodePoolMap, nodePoolToInstanceTypesMap, err := disruption.BuildNodePoolMap(ctx, c.kubeClient, c.cloudProvider)
+	nodePoolMap, nodePoolToInstanceTypesMap, err := buildNodePoolMap(ctx, c.kubeClient, c.cloudProvider)
 	if err != nil {
 		return reconciler.Result{}, fmt.Errorf("building node pool map, %w", err)
 	}
@@ -209,4 +209,39 @@ func podHasDesiredAnnotation(pod *corev1.Pod, rank int, cleanup bool) bool {
 		return !has
 	}
 	return pod.Annotations[corev1.PodDeletionCost] == strconv.Itoa(rank)
+}
+
+// buildNodePoolMap returns the managed NodePools by name, and the instance types each offers by name. A NodePool whose
+// instance types can't be listed is left out of the second map, and its nodes can't be priced.
+func buildNodePoolMap(ctx context.Context, kubeClient client.Client, cloudProvider cloudprovider.CloudProvider) (map[string]*v1.NodePool, map[string]map[string]*cloudprovider.InstanceType, error) {
+	nodePoolMap := map[string]*v1.NodePool{}
+	nodePools, err := nodepoolutils.ListManaged(ctx, kubeClient, cloudProvider)
+	if err != nil {
+		return nil, nil, fmt.Errorf("listing node pools, %w", err)
+	}
+
+	nodePoolToInstanceTypesMap := map[string]map[string]*cloudprovider.InstanceType{}
+	for _, np := range nodePools {
+		nodePoolMap[np.Name] = np
+
+		nodePoolInstanceTypes, err := cloudProvider.GetInstanceTypes(ctx, np)
+		if err != nil {
+			if cloudprovider.IsUnevaluatedNodePoolError(err) {
+				log.FromContext(ctx).WithValues("NodePool", klog.KObj(np)).Error(err, "skipping, node overlays are not applied")
+				continue
+			}
+			// don't error out on building the node pool, we just won't be able to handle any nodes that
+			// were created by it
+			log.FromContext(ctx).Error(err, "failed listing instance types", "nodepool", np.Name)
+			continue
+		}
+		if len(nodePoolInstanceTypes) == 0 {
+			continue
+		}
+		nodePoolToInstanceTypesMap[np.Name] = map[string]*cloudprovider.InstanceType{}
+		for _, it := range nodePoolInstanceTypes {
+			nodePoolToInstanceTypesMap[np.Name][it.Name] = it
+		}
+	}
+	return nodePoolMap, nodePoolToInstanceTypesMap, nil
 }

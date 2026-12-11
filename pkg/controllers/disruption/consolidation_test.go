@@ -1080,9 +1080,7 @@ var _ = Describe("Consolidation", func() {
 			ExpectManualBinding(ctx, env.Client, pod, node)
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
 
-			candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, func(context.Context, *disruption.Candidate) bool { return true },
-				disruption.GracefulDisruptionClass, queue)
-			Expect(err).ToNot(HaveOccurred())
+			candidates := listCandidates(planner.Graceful)
 			Expect(candidates).To(HaveLen(1))
 			Expect(candidates[0].Price).To(Equal(0.001))
 		})

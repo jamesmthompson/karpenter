@@ -19,6 +19,7 @@ package deletioncost
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/awslabs/operatorpkg/status"
@@ -31,7 +32,7 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
-	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	disruptionutils "sigs.k8s.io/karpenter/pkg/utils/disruption"
 	nodepoolutils "sigs.k8s.io/karpenter/pkg/utils/nodepool"
@@ -69,9 +70,9 @@ func RankNodes(ctx context.Context, kubeClient client.Client, clk clock.Clock, n
 	normal := groups[partitionNormal]
 	cleanupOnly := groups[partitionCleanupOnly]
 
+	counts := state.CountBudgets(slices.Values(nodes))
 	budgetFor := func(reason v1.DisruptionReason) map[string]int {
-		numNodes, disrupting := disruption.NodePoolStatsFromNodes(nodes, reason)
-		return disruption.NodePoolBudgetMap(ctx, clk, nodePoolMap, numNodes, disrupting, reason)
+		return planner.BudgetsLeft(clk, nodePoolMap, counts, reason)
 	}
 	driftBudget := budgetFor(v1.DisruptionReasonDrifted)
 	consolidationBudget := budgetFor(v1.DisruptionReasonUnderutilized)

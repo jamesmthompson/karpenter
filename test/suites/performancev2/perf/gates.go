@@ -27,6 +27,7 @@ import (
 	"github.com/samber/lo"
 
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 )
 
@@ -98,7 +99,7 @@ var (
 		Measures: "Single-node consolidation replace decisions during the phase.",
 		OnBreach: "More one-at-a-time replaces: a weaker multi-node pass, or replacements consolidated again.",
 		Value: func(r *Result) float64 {
-			return float64(r.Counter(decisionsTotal, map[string]string{disruption.ConsolidationTypeLabel: disruption.SingleNodeConsolidationType.Name, "decision": string(disruption.ReplaceDecision)}))
+			return float64(r.Counter(decisionsTotal, map[string]string{disruption.ConsolidationTypeLabel: disruption.SingleNodeConsolidationType.Name, "decision": string(planner.ReplaceDecision)}))
 		}}
 	ConsolidationTimedOut = Metric{Name: "consolidation_timed_out", Kind: KindOutcome, Unit: "bool", Upper: true,
 		Measures: "1 if consolidation hadn't settled by the phase's timeout.",

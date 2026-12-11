@@ -30,10 +30,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/test"
@@ -62,6 +64,17 @@ func counterValue(name string, labels map[string]string) float64 {
 		return 0
 	}
 	return lo.FromPtr(m.Counter.Value)
+}
+
+// expectStepResult reconciles, once, the planner move in flight that has nodeClaim as a source, and returns the
+// result.
+func expectStepResult(nodeClaim *v1.NodeClaim) reconcile.Result {
+	GinkgoHelper()
+	m := moveFor(nodeClaim)
+	Expect(m).ToNot(BeNil())
+	result, err := steps().Reconcile(ctx, m)
+	Expect(err).ToNot(HaveOccurred())
+	return result
 }
 
 // histogramCount is the sample count of the histogram named name with the labels given, 0 if it doesn't exist.
@@ -102,7 +115,7 @@ var _ = Describe("Disruption pass properties", func() {
 	// consolidationDelete sets up two nodes, the second with one pod that fits on the first, and runs a pass that
 	// starts the single-node consolidation delete of the second. It returns the move, its source's NodeClaim, and the
 	// pod it moves.
-	consolidationDelete := func() (*disruption.Move, *v1.NodeClaim, *corev1.Pod) {
+	consolidationDelete := func() (*planner.Move, *v1.NodeClaim, *corev1.Pod) {
 		_, nodes := applyNodes(2)
 		bindPodTo(nodes[0], nil)
 		bindPodTo(nodes[0], nil)
@@ -110,7 +123,7 @@ var _ = Describe("Disruption pass properties", func() {
 		ExpectPodsStateUpdated(ExpectNodePods(nodes[0].Name)...)
 		ExpectPodsStateUpdated(moved)
 		ExpectSingletonReconciled(ctx, disruptionController)
-		moves := queue.GetMoves()
+		moves := steps().Moves()
 		Expect(moves).To(HaveLen(1))
 		Expect(moves[0].Launches()).To(BeEmpty())
 		Expect(moves[0].Sources()).To(HaveLen(1))
@@ -150,36 +163,36 @@ var _ = Describe("Disruption pass properties", func() {
 	It("retries a move's drain after a failed write, one second later, and finishes the move once the write succeeds", Label("P5.9"), func() {
 		move, sourceNC, moved := consolidationDelete()
 
-		// The API server fails every patch the queue sends: the Drained condition can't be written, so the drain
-		// doesn't start. The move stays queued and is polled again in a second.
+		// The API server fails every patch the steps send: the Drained condition can't be written, so the drain
+		// doesn't start. The move stays in flight and is polled again in a second.
 		brownout := &atomic.Bool{}
 		brownout.Store(true)
-		queue.SetKubeClient(&writeErrorClient{Client: env.Client, fail: brownout})
-		DeferCleanup(func() { queue.SetKubeClient(env.Client) })
+		steps().KubeClient = &writeErrorClient{Client: env.Client, fail: brownout}
+		DeferCleanup(func() { steps().KubeClient = env.Client })
 		env.Clock.Step(termination.MinDrainTime)
 		for range 3 {
-			result := ExpectObjectReconciled(ctx, env.Client, queue, sourceNC)
+			result := expectStepResult(sourceNC)
 			Expect(result.RequeueAfter).To(Equal(time.Second))
-			Expect(move.DrainStarted()).To(BeFalse())
-			Expect(queue.GetMoves()).To(ConsistOf(move))
+			Expect(drainStarted(sourceNC)).To(BeFalse())
+			Expect(steps().Moves()).To(ConsistOf(move))
 			Expect(evictionQueue.Has(moved)).To(BeFalse())
 		}
 
 		// The API recovers: the next poll starts the drain, and the move removes the source once it is empty.
 		brownout.Store(false)
-		result := ExpectObjectReconciled(ctx, env.Client, queue, sourceNC)
+		result := expectStepResult(sourceNC)
 		Expect(result.RequeueAfter).To(Equal(time.Second))
-		Expect(move.DrainStarted()).To(BeTrue())
+		Expect(drainStarted(sourceNC)).To(BeTrue())
 		Expect(evictionQueue.Has(moved)).To(BeTrue())
 		ExpectEvictionsCompleted(move)
-		result = ExpectObjectReconciled(ctx, env.Client, queue, sourceNC)
+		result = expectStepResult(sourceNC)
 		Expect(result.RequeueAfter).To(BeZero())
-		Expect(queue.GetMoves()).To(BeEmpty())
+		Expect(steps().Moves()).To(BeEmpty())
 		Expect(ExpectExists(ctx, env.Client, sourceNC).DeletionTimestamp.IsZero()).To(BeFalse())
 	})
 
 	It("requeues a pass at once, without an error, when a write in the pass hits an API conflict", Label("P5.9"), func() {
-		// A node left tainted by an earlier move that no queued move owns: the pass's cleanup removes the taint.
+		// A node left tainted by an earlier move that no move in flight owns: the pass's cleanup removes the taint.
 		_, nodes := applyNodes(1)
 		node := ExpectExists(ctx, env.Client, nodes[0])
 		node.Spec.Taints = append(node.Spec.Taints, v1.DisruptedNoScheduleTaint)
@@ -189,7 +202,8 @@ var _ = Describe("Disruption pass properties", func() {
 
 		conflict := &atomic.Bool{}
 		conflict.Store(true)
-		c := newController(&nodeConflictClient{Client: env.Client, fail: conflict}, prov, queue, false)
+		c := disruption.NewController(ctx, env.Clock, &nodeConflictClient{Client: env.Client, fail: conflict}, prov, cloudProvider, recorder, cluster, nodePoolBackoff, clusterCost,
+			disruption.WithExecutor(newExecutor()), noWait())
 		result, err := c.Reconcile(ctx)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(result).To(Equal(reconciler.Result{Requeue: true}))
@@ -205,16 +219,16 @@ var _ = Describe("Disruption pass properties", func() {
 	It("returns from a pass only once its waiting move has finished step 1, and then requeues at once", Label("P5.12", "P0.1"), func() {
 		_, nodes := applyNodes(1)
 		// The consolidation methods' moves wait their 15 s delay.
-		c := newController(env.Client, prov, queue, true)
+		c := newRealController()
 		done := reconcileInBackground(c)
 		Eventually(env.Clock.HasWaiters, 10*time.Second).Should(BeTrue())
 		// The empty node's delete is waiting: the pass hasn't returned, and nothing is written yet.
 		Consistently(done, time.Second).ShouldNot(Receive())
-		Expect(queue.HasAny(providerID(nodes[0]))).To(BeFalse())
+		Expect(c.Executor().Steps().HasAny(providerID(nodes[0]))).To(BeFalse())
 
 		result := reconcileUntilDone(done, 15*time.Second)
-		// When the pass returns, the move has finished step 1: its source is closed and queued.
-		Expect(queue.HasAny(providerID(nodes[0]))).To(BeTrue())
+		// When the pass returns, the move has finished step 1: its source is closed and in flight.
+		Expect(c.Executor().Steps().HasAny(providerID(nodes[0]))).To(BeTrue())
 		Expect(ExpectExists(ctx, env.Client, nodes[0]).Spec.Taints).To(ContainElement(v1.DisruptedNoScheduleTaint))
 		Expect(result).To(Equal(reconciler.Result{RequeueAfter: singleton.RequeueImmediately}))
 	})
@@ -226,12 +240,12 @@ var _ = Describe("Disruption pass properties", func() {
 		result, err := disruptionController.Reconcile(ctx)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(result).To(Equal(reconciler.Result{RequeueAfter: 10 * time.Second}))
-		Expect(queue.GetMoves()).To(BeEmpty())
+		Expect(steps().Moves()).To(BeEmpty())
 	})
 
 	It("returns from a pass once its waiting move is stopped, and requeues after the 10 s polling period", Label("P5.12", "P0.1"), func() {
 		_, nodes := applyNodes(1)
-		c := newController(env.Client, prov, queue, true)
+		c := newRealController()
 		done := reconcileInBackground(c)
 		Eventually(env.Clock.HasWaiters, 10*time.Second).Should(BeTrue())
 		Consistently(done, time.Second).ShouldNot(Receive())
@@ -240,7 +254,7 @@ var _ = Describe("Disruption pass properties", func() {
 		pod := bindPodTo(nodes[0], nil)
 		ExpectPodsStateUpdated(pod)
 		result := reconcileUntilDone(done, 15*time.Second)
-		Expect(queue.HasAny(providerID(nodes[0]))).To(BeFalse())
+		Expect(c.Executor().Steps().HasAny(providerID(nodes[0]))).To(BeFalse())
 		Expect(ExpectExists(ctx, env.Client, nodes[0]).Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
 		Expect(result).To(Equal(reconciler.Result{RequeueAfter: 10 * time.Second}))
 	})
@@ -265,19 +279,19 @@ var _ = Describe("Disruption pass properties", func() {
 		_, found = FindMetricWithLabelValues(podsDisrupted, poolLabels)
 		Expect(found).To(BeFalse())
 		Expect(recorder.Calls(events.DisruptionTerminating)).To(BeZero())
-		Expect(move.DrainStarted()).To(BeFalse())
+		Expect(drainStarted(sourceNC)).To(BeFalse())
 
 		// Still before the drain: waiting out MinDrainTime emits nothing.
-		ExpectObjectReconciled(ctx, env.Client, queue, sourceNC)
-		Expect(move.DrainStarted()).To(BeFalse())
+		ExpectStepReconciled(sourceNC)
+		Expect(drainStarted(sourceNC)).To(BeFalse())
 		Expect(recorder.Calls(events.DisruptionTerminating)).To(BeZero())
 		_, found = FindMetricWithLabelValues(nodeClaimsDisrupted, poolLabels)
 		Expect(found).To(BeFalse())
 
 		// The drain starts: the event and the two counters appear, the NodeClaim is not deleted yet.
 		env.Clock.Step(termination.MinDrainTime)
-		ExpectObjectReconciled(ctx, env.Client, queue, sourceNC)
-		Expect(move.DrainStarted()).To(BeTrue())
+		ExpectStepReconciled(sourceNC)
+		Expect(drainStarted(sourceNC)).To(BeTrue())
 		Expect(recorder.Calls(events.DisruptionTerminating)).To(BeNumerically(">", 0))
 		Expect(counterValue(nodeClaimsDisrupted, poolLabels)).To(Equal(1.0))
 		Expect(counterValue(podsDisrupted, poolLabels)).To(Equal(1.0))
@@ -288,8 +302,8 @@ var _ = Describe("Disruption pass properties", func() {
 		// The drain finishes: the NodeClaim is deleted and the drain's duration observed, once.
 		ExpectEvictionsCompleted(move)
 		Expect(evictionQueue.Has(moved)).To(BeFalse())
-		ExpectObjectReconciled(ctx, env.Client, queue, sourceNC)
-		Expect(queue.GetMoves()).To(BeEmpty())
+		ExpectStepReconciled(sourceNC)
+		Expect(steps().Moves()).To(BeEmpty())
 		Expect(ExpectExists(ctx, env.Client, sourceNC).DeletionTimestamp.IsZero()).To(BeFalse())
 		Expect(histogramCount(drainDuration, reasonLabels)).To(Equal(drainsBefore + 1))
 		Expect(counterValue(nodeClaimsDisrupted, poolLabels)).To(Equal(1.0))
@@ -322,7 +336,7 @@ var _ = Describe("Disruption pass properties", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(result).To(Equal(reconciler.Result{RequeueAfter: time.Second}))
 		}
-		Expect(queue.GetMoves()).To(BeEmpty())
+		Expect(steps().Moves()).To(BeEmpty())
 		Expect(ExpectExists(ctx, env.Client, leftNodes[0]).Spec.Taints).To(ContainElement(v1.DisruptedNoScheduleTaint))
 		Expect(ExpectExists(ctx, env.Client, nodes[0]).Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
 
@@ -332,7 +346,7 @@ var _ = Describe("Disruption pass properties", func() {
 		Expect(cluster.Synced(ctx)).To(BeTrue())
 		ExpectSingletonReconciled(ctx, disruptionController)
 		Expect(ExpectExists(ctx, env.Client, leftNodes[0]).Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
-		Expect(queue.HasAny(providerID(nodes[0]))).To(BeTrue())
+		Expect(steps().HasAny(providerID(nodes[0]))).To(BeTrue())
 	})
 
 	It("keeps the budget of a move waiting its 15 s delay from a lower-ranked move that doesn't wait", Label("P3.5"), func() {
@@ -340,42 +354,39 @@ var _ = Describe("Disruption pass properties", func() {
 		ExpectApplied(ctx, env.Client, nodePool)
 		_, nodes := applyNodes(2)
 
-		delayed := disruption.NewEmptiness(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue), disruption.WithDelay(15*time.Second))
-		prompt := disruption.NewEmptiness(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue), disruption.WithDelay(0))
-		candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, delayed.ShouldDisrupt, disruption.GracefulDisruptionClass, queue)
+		delayed := disruption.NewEmptiness(cluster, disruption.WithDelay(15*time.Second))
+		prompt := disruption.NewEmptiness(cluster, disruption.WithDelay(0))
+		Expect(candidatesOf(delayed)).To(HaveLen(2))
+		first, err := generate(onlyNodes(delayed, nodes[0].Name))
 		Expect(err).ToNot(HaveOccurred())
-		Expect(candidates).To(HaveLen(2))
-		byNode := lo.KeyBy(candidates, func(c *disruption.Candidate) string { return c.Node.Name })
-		first, err := delayed.Generate(ctx, disruption.BudgetsLeft{nodePool.Name: 1}, byNode[nodes[0].Name])
-		Expect(err).ToNot(HaveOccurred())
-		second, err := prompt.Generate(ctx, disruption.BudgetsLeft{nodePool.Name: 1}, byNode[nodes[1].Name])
+		second, err := generate(onlyNodes(prompt, nodes[1].Name))
 		Expect(err).ToNot(HaveOccurred())
 		Expect(first).To(HaveLen(1))
 		Expect(second).To(HaveLen(1))
 		// The waiting move ranks above the one that doesn't wait.
 		first[0].Score, second[0].Score = 2, 1
-		Expect(disruption.ExecutionOrder([]*disruption.Move{second[0], first[0]})).To(Equal([]*disruption.Move{first[0], second[0]}))
+		Expect(planner.Rank([]*planner.Move{second[0], first[0]})).To(Equal([]*planner.Move{first[0], second[0]}))
 
-		executor := disruption.NewExecutor(disruption.NewChecks(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost))
-		done := make(chan disruption.Outcome, 1)
+		executor := disruptionController.Executor()
+		done := make(chan planner.Result, 1)
 		go func() {
 			defer GinkgoRecover()
-			done <- executor.Execute(ctx, []*disruption.Move{second[0], first[0]})
+			done <- executor.Execute(ctx, []*planner.Move{second[0], first[0]})
 		}()
 		Eventually(env.Clock.HasWaiters, 10*time.Second).Should(BeTrue())
-		// While the higher-ranked delete waits, the lower-ranked one, which doesn't wait, can't take the budget.
-		Consistently(func() bool { return queue.HasAny(providerID(nodes[1])) }, time.Second).Should(BeFalse())
-		Expect(executor.Awaiting(second[0])).To(BeTrue())
-		Expect(queue.HasAny(providerID(nodes[0]))).To(BeFalse())
+		// While the higher-ranked delete waits, the lower-ranked one, which doesn't wait, can't take the budget: it
+		// awaits admission.
+		Consistently(func() bool { return steps().HasAny(providerID(nodes[1])) }, time.Second).Should(BeFalse())
+		Expect(steps().HasAny(providerID(nodes[0]))).To(BeFalse())
 
 		env.Clock.Step(15 * time.Second)
-		var out disruption.Outcome
+		var out planner.Result
 		Eventually(done, 10*time.Second).Should(Receive(&out))
 		// The waiting delete takes the budget; the other is stopped by its budget check.
 		Expect(out.Started).To(ConsistOf(first[0]))
 		Expect(out.Stopped).To(HaveKey(second[0]))
-		Expect(disruption.PredicateCheck(out.Stopped[second[0]])).To(Equal(disruption.CheckBudget))
-		Expect(queue.HasAny(providerID(nodes[0]))).To(BeTrue())
-		Expect(queue.HasAny(providerID(nodes[1]))).To(BeFalse())
+		Expect(planner.StoppedBy(out.Stopped[second[0]])).To(Equal(planner.CheckBudget))
+		Expect(steps().HasAny(providerID(nodes[0]))).To(BeTrue())
+		Expect(steps().HasAny(providerID(nodes[1]))).To(BeFalse())
 	})
 })

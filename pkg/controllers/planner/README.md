@@ -18,14 +18,32 @@ the disruption methods are written against; nothing in it names a method. The me
   destinations; step 2 waits for the launches and drains each source; step 3 removes each source once empty. A stop
   reopens every source not yet removed. `resume.go` picks up drains a restart interrupted.
 - **Plan and pass** (`plan.go`, `pass.go`): a pass is one run of the disruption controller. Methods generate in two
-  rounds (`Rounds`); the first round's moves start executing at once, the second generates against what the first
-  leaves. Search methods share the pass's time budget, resume where they stopped and skip while nothing changed.
+  rounds (`Rounds`, listed in `disruption/methods.go`). In the first round (repair or legacy repair, static drift,
+  drift, emptiness) the methods that aren't Search methods generate each on its own, so where two of their moves
+  share a node ranking decides, not the order they generate in; the Search methods (emptiness) generate after them,
+  against the budget and nodes their moves take. The first round's moves start executing at once; the second round
+  (multi-node, single-node and pair consolidation) generates meanwhile, against what the first leaves. Search methods
+  share the pass's time budget, resume where they stopped, skip while nothing changed since they found nothing, and
+  don't generate when no NodePool has budget left for them.
 - **Executor** (`executor.go`, `order.go`): ranks moves (priority bits, then pending pods, savings, score, disruption
   cost, ID), runs moves together only if their footprints don't overlap, counts budgets rather than holding them, and
   defers a move that shares a node or pod with one that started earlier in the pass.
 - **Provisioning as a move** (`provisioning.go`): each provisioner batch is a move of add-node and bind-pod actions
   with no sources, so no checks and nothing to undo; the executor starts it at once. Provisioning and disruption
   share one executor.
+
+## Writing a method
+
+A method implements `Method` (`method.go`): `Facts` (its reason, budget reason, class, priority bits, delay, whether it
+is a Search method, its metric label and its own checks), `ShouldDisrupt` (whether a node is its candidate, and if not
+why; planning publishes why, the sources check calls it again and publishes nothing) and `Generate`, which adds moves
+to the plan. In `Generate` it calls only the plan: `Allows` (the budget left covers the sources and the checks that
+read only sources pass on deleting them), `Covered`, `Simulate`, `Add` (which runs the budget, limits, Balanced and the
+method's checks, publishes the planning events and charges the budget), `Blocked`, `Each`/`AtMost` for a search over
+a list, and `Resume`/`StopAt` for one that isn't. It builds moves with `Simulation.Move`, `Delete`, `Reboot` or
+`ReplaceFromTemplate`. A method that records outcomes (drift's back-off) implements `Finisher`; one that reports more
+as a source is disrupted (repair's per-condition metric) implements `Reporter`; one whose moves reboot implements
+`Rebooter`. `disruption/drift.go` is the shortest complete example.
 
 ## One function per rule
 
@@ -40,6 +58,12 @@ formula.
 | Balanced | `balancedVerdict` (`balanced.go`) | `Plan.Allows` (the delete bound), `Plan.Add` (the score), the balanced check (through `balancedNow`) |
 | NodePool limits | `launchesWithinLimits` (`checks.go`), on `provisioning.LimitsAllow` | `Plan.Add`, the limits check; provisioning's `Create` calls `LimitsAllow` |
 | A method's own rule | its `Check.Run` | `Plan.Allows` and `Plan.Add` at planning, and before the steps the check lists |
+| consolidateAfter, the consolidation candidate rule | `underutilized` (`disruption/consolidation.go`) | `ShouldDisrupt` of single-node, multi-node and pair consolidation, so the sources check too |
+| Cheaper replacement, spot-to-spot, pinning to spot | `consolidate` / `cheaperReplacement` (`disruption/consolidation.go`), `CapLaunchPrice` | the three consolidation methods |
+| Drift back-off | `DriftBackoff.Check` and `Record` (`disruption/backoff.go`) | drift and static drift, at planning and before step 1; their `Finished` |
+| Static replacement rule | `staticPool.decide` and `staticCheck` (`disruption/static.go`) | static drift and repair |
+| Unhealthy cutoff | `breakerCheck` / `unhealthyPools` (`disruption/repair.go`) | repair and legacy repair, at planning and before step 1 |
+| Budget left for pod deletion cost | `BudgetsLeft` / `poolBudget` (`budgets.go`) | the planner's budget reads, and `pod/deletioncost` |
 
 ## Stored values
 

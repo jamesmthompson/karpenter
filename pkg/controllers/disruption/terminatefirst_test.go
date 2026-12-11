@@ -141,7 +141,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
 			Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
-			ExpectMetricCounterValue(planner.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "drifted", disruption.TerminateFirstReasonDim.Name: string(disruption.TerminateFirstStaticAtLimit)})
+			ExpectMetricCounterValue(planner.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "drifted", disruption.TerminateFirstReasonDim.Name: string(planner.TerminateFirstStaticAtLimit)})
 			Expect(cmds[0].Launches()).To(HaveLen(0))
 		})
 
@@ -232,7 +232,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 				cmds := steps().Moves()
 				Expect(cmds).To(HaveLen(1))
 				Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
-				ExpectMetricCounterValue(planner.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "drifted", disruption.TerminateFirstReasonDim.Name: string(disruption.TerminateFirstNoReservedCapacity)})
+				ExpectMetricCounterValue(planner.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "drifted", disruption.TerminateFirstReasonDim.Name: string(planner.TerminateFirstNoReservedCapacity)})
 				Expect(cmds[0].Launches()).To(HaveLen(0))
 				// The delete-only path must not hold the limits.nodes slot it never uses.
 				Expect(cluster.NodePoolState.ReserveNodeCount(nodePool.Name, 2, 1)).To(BeEquivalentTo(int64(1)))
@@ -551,7 +551,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
 			Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
-			ExpectMetricCounterValue(planner.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "drifted", disruption.TerminateFirstReasonDim.Name: string(disruption.TerminateFirstNoReservedCapacity)})
+			ExpectMetricCounterValue(planner.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "drifted", disruption.TerminateFirstReasonDim.Name: string(planner.TerminateFirstNoReservedCapacity)})
 			Expect(cmds[0].Launches()).To(HaveLen(0))
 			// The delete-only move is built from the pass-2 (credit-back) simulation: pass 2 places the pod on the credited
 			// reservation, a new node, so the move binds it there; pass-1/empty results would leave it unplaced.
@@ -860,8 +860,8 @@ func newPlannerControllerOn(cp cloudprovider.CloudProvider, methods ...planner.M
 	evictionQueue = terminator.NewQueue(env.Clock, env.Client, recorder)
 	clients := plannerClients(env.Clock)
 	clients.CloudProvider = cp
-	return disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-		disruption.WithMethods(), disruption.WithExecutor(planner.Install(clients, recorder)), disruption.WithRounds(planner.Rounds{Second: methods}))
+	return disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, nodePoolBackoff, clusterCost,
+		disruption.WithExecutor(planner.Install(clients, recorder)), disruption.WithRounds(planner.Rounds{Second: methods}))
 }
 
 // deviceLabel is a node label no node has, for a pod that no node can take.

@@ -18,10 +18,14 @@ package disruption
 
 import (
 	"context"
+	"fmt"
 
+	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/awslabs/operatorpkg/status"
 	"github.com/samber/lo"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/klog/v2"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -29,6 +33,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
+	pkgscheduling "sigs.k8s.io/karpenter/pkg/scheduling"
 )
 
 // This file is the rule for replacing a node of a static NodePool, the one place it is written. Static drift and
@@ -174,4 +179,60 @@ func (p *staticPool) staticMove(pl *planner.Plan, c *planner.Candidate, replacin
 		pl.Blocked(c, blocked)
 	}
 	return nil
+}
+
+// templateCompatible reports whether the NodePool template could launch into the offering. An offering outside its
+// instance type's zones can never launch.
+func templateCompatible(nct *scheduling.NodeClaimTemplate, it *cloudprovider.InstanceType, o *cloudprovider.Offering) bool {
+	return templateCompatibleInstanceType(nct, it) && templateCompatibleOffering(nct, it, o)
+}
+
+// templateCompatibleInstanceType is templateCompatible's instance-type half.
+func templateCompatibleInstanceType(nct *scheduling.NodeClaimTemplate, it *cloudprovider.InstanceType) bool {
+	return nct.Requirements.IsCompatible(it.Requirements, pkgscheduling.AllowUndefinedWellKnownLabels)
+}
+
+// templateCompatibleOffering is templateCompatible's offering half.
+func templateCompatibleOffering(nct *scheduling.NodeClaimTemplate, it *cloudprovider.InstanceType, o *cloudprovider.Offering) bool {
+	return it.Requirements.Get(corev1.LabelTopologyZone).Has(o.Zone()) &&
+		nct.Requirements.IsCompatible(o.Requirements, pkgscheduling.AllowUndefinedWellKnownLabels)
+}
+
+// staticReservations reports whether a static NodePool's replacement can only land in full capacity reservations, so
+// pre-spinning it would fail to launch until a reserved node frees its slot, and which compatible reservations are still
+// offered (Available, even if full). A compatible non-reserved offering, even a transiently unavailable one, means the
+// replacement doesn't depend on a reservation slot, so the NodePool waits for that capacity rather than terminating
+// first. A non-reserved offering that isn't Compatible can never launch, so it doesn't count. A static
+// replacement is the bare NodePool template, so this is an offering lookup rather than a scheduling simulation.
+func staticReservations(ctx context.Context, cloudProvider cloudprovider.CloudProvider, np *v1.NodePool, nct *scheduling.NodeClaimTemplate) (bool, sets.Set[string], error) {
+	its, err := cloudProvider.GetInstanceTypes(ctx, np)
+	if err != nil {
+		return false, nil, serrors.Wrap(fmt.Errorf("getting instance types, %w", err), "NodePool", klog.KObj(np))
+	}
+	offered := sets.New[string]()
+	for _, it := range its {
+		// Check the instance type once: nearly every offering passes the field check below.
+		if !templateCompatibleInstanceType(nct, it) {
+			continue
+		}
+		for _, o := range it.Offerings {
+			reserved := o.CapacityType() == v1.CapacityTypeReserved
+			if (!reserved && !o.Compatible) || !templateCompatibleOffering(nct, it, o) {
+				continue
+			}
+			if !reserved || o.Launchable() {
+				return false, nil, nil
+			}
+			if o.Available {
+				offered.Insert(o.ReservationID())
+			}
+		}
+	}
+	return true, offered, nil
+}
+
+// holdsOfferedReservation reports whether a node of the capacity type and reservation ID holds a slot in a reservation that's still offered, so
+// terminating it frees a slot its refill can launch into.
+func holdsOfferedReservation(capacityType, reservationID string, offered sets.Set[string]) bool {
+	return capacityType == v1.CapacityTypeReserved && offered.Has(reservationID)
 }

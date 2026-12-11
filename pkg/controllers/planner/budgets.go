@@ -23,8 +23,10 @@ import (
 
 	"github.com/samber/lo"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/utils/clock"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/controllers/state"
 )
 
 // This file is the disruption budget rule, the one place it is written: how a NodePool's budget is read (budgets),
@@ -103,11 +105,20 @@ func (r *Reader) poolBudgetsOf(pools map[string]*v1.NodePool, reason v1.Disrupti
 	shadowBudgetRead(r)
 	out := make(map[string]PoolBudget, len(pools))
 	for name, np := range pools {
-		count := r.Cluster.BudgetCount(name)
-		out[name] = PoolBudget{NodePool: np, Allowed: np.MustGetAllowedDisruptions(r.Clock, count.Nodes, reason), Nodes: count.Nodes,
-			Busy: count.DisruptingFor(reason)}
+		out[name] = poolBudget(np, r.Clock, r.Cluster.BudgetCount(name), reason)
 	}
 	return out
+}
+
+// poolBudget is a NodePool's budget for reason, given its counts.
+func poolBudget(np *v1.NodePool, clk clock.Clock, count state.BudgetCount, reason v1.DisruptionReason) PoolBudget {
+	return PoolBudget{NodePool: np, Allowed: np.MustGetAllowedDisruptions(clk, count.Nodes, reason), Nodes: count.Nodes, Busy: count.DisruptingFor(reason)}
+}
+
+// BudgetsLeft is what each NodePool's budget for reason has left, given counts of its nodes (state.CountBudgets), for
+// a reader with its own list of nodes (pod deletion cost).
+func BudgetsLeft(clk clock.Clock, pools map[string]*v1.NodePool, counts map[string]state.BudgetCount, reason v1.DisruptionReason) map[string]int {
+	return lo.MapValues(pools, func(np *v1.NodePool, name string) int { return poolBudget(np, clk, counts[name], reason).Left() })
 }
 
 // Budgets returns what each NodePool's budget for reason has left.

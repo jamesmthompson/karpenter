@@ -179,7 +179,7 @@ func (p *Plan) Resume() any {
 func (p *Plan) StopAt(resume any) {
 	p.state.resume = resume
 	p.swept = false
-	p.pass.stopped(p.facts)
+	p.pass.stopped(p)
 }
 
 // EachOption changes how Each iterates.
@@ -219,7 +219,7 @@ func Each[T any](p *Plan, items []T, key func(T) string, opts ...EachOption) ite
 			it := items[(start+n)%len(items)]
 			if p.OutOfTime() {
 				st.resume = eachResume(key(it))
-				p.pass.stopped(p.facts)
+				p.pass.stopped(p)
 				return
 			}
 			if o.atMost > 0 && n == o.atMost {
@@ -231,13 +231,19 @@ func Each[T any](p *Plan, items []T, key func(T) string, opts ...EachOption) ite
 			}
 			if p.interrupted {
 				st.resume = eachResume(key(it))
-				p.pass.stopped(p.facts)
+				p.pass.stopped(p)
 				return
 			}
 			seen.Insert(key(it))
 		}
 	}
 }
+
+// How far the time budget left a method behind (methodState.behind).
+const (
+	stoppedIn  = 1
+	notReached = 2
+)
 
 // eachResume is the key of the item Each starts at next.
 type eachResume string
@@ -339,6 +345,12 @@ func (p *Plan) finish() {
 }
 
 // methodState is what the planner keeps about a method between passes.
+// How far the time budget left a method behind (methodState.behind).
+const (
+	behindStopped    = 1
+	behindNotReached = 2
+)
+
 type methodState struct {
 	// resume is where the last pass stopped: an eachResume, a method's StopAt value, or nil.
 	resume any
@@ -350,6 +362,9 @@ type methodState struct {
 	// idle: the method found nothing at consolidation state idleAt, and skips generating until it changes.
 	idle   bool
 	idleAt time.Time
+	// behind is how far the time budget left the method behind the last time it was to generate: behindNotReached,
+	// behindStopped, or 0 if it ran to its end. Generating one after another, the methods furthest behind go first.
+	behind int
 }
 
 // startSweep starts a new sweep unless one is going on with the cluster unchanged and nothing found.

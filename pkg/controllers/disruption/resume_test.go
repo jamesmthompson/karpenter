@@ -27,9 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
-	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination"
-	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
 
@@ -48,18 +46,17 @@ var _ = Describe("A drain interrupted by a restart", Label("P5.18"), func() {
 		pod = bindPodTo(node, nil)
 		ExpectPodsStateUpdated(pod)
 		ExpectSingletonReconciled(ctx, disruptionController)
-		moves := queue.GetMoves()
+		moves := steps().Moves()
 		Expect(moves).To(HaveLen(1))
-		ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, moves[0])
+		ExpectMakeMoveLaunchesReady(ctx, env.Client, env.Clock, cluster, cloudProvider, moves[0])
 		env.Clock.Step(termination.MinDrainTime)
-		ExpectObjectReconciled(ctx, env.Client, queue, nc)
-		Expect(moves[0].DrainStarted()).To(BeTrue())
+		ExpectStepReconciled(nc)
+		Expect(drainStarted(nc)).To(BeTrue())
 		Expect(ExpectExists(ctx, env.Client, nc).Annotations).To(HaveKey(v1.NodeClaimTerminationTimestampAnnotationKey))
 
-		// The restart: the queue, its moves and cluster state's deletion marks are gone; the cluster keeps the drain's
-		// record.
-		*queue = lo.FromPtr(disruption.NewQueue(env.Client, recorder, cluster, env.Clock, prov, nodePoolBackoff, drainer, cloudProvider))
-		*evictionQueue = lo.FromPtr(terminator.NewQueue(env.Clock, env.Client, recorder))
+		// The restart: the controller, its executor and steps with their moves, the eviction queue (newController) and
+		// cluster state's deletion marks are gone; the cluster keeps the drain's record.
+		disruptionController = newController()
 		cluster.UnmarkForDeletion(nc.Status.ProviderID)
 		ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nc))
 		ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
@@ -71,13 +68,12 @@ var _ = Describe("A drain interrupted by a restart", Label("P5.18"), func() {
 	})
 	It("resumes the drain while the node is still closed, and removes the node once it is empty", Label("P5.11"), func() {
 		ExpectSingletonReconciled(ctx, disruptionController)
-		m := queue.MoveFor(nc.Status.ProviderID)
-		Expect(m).ToNot(BeNil())
-		Expect(m.DrainStarted()).To(BeTrue())
+		Expect(moveFor(nc)).ToNot(BeNil())
+		Expect(drainStarted(nc)).To(BeTrue())
 		// Marked deleting again before the pass counts budgets.
 		Expect(cluster.Node(nc.Status.ProviderID).MarkedForDeletion()).To(BeTrue())
-		ExpectQueueReconciled(nc)
-		Expect(queue.GetMoves()).To(BeEmpty())
+		ExpectStepsReconciled(nc)
+		Expect(steps().Moves()).To(BeEmpty())
 		ExpectNotFound(ctx, env.Client, pod)
 		Expect(ExpectExists(ctx, env.Client, nc).DeletionTimestamp.IsZero()).To(BeFalse())
 	})
@@ -85,8 +81,8 @@ var _ = Describe("A drain interrupted by a restart", Label("P5.18"), func() {
 		stuck := bindPodTo(node, map[string]string{deviceLabel: "nowhere"})
 		ExpectPodsStateUpdated(stuck)
 		ExpectSingletonReconciled(ctx, disruptionController)
-		ExpectObjectReconciled(ctx, env.Client, queue, nc)
-		Expect(queue.GetMoves()).To(BeEmpty())
+		ExpectStepReconciled(nc)
+		Expect(steps().Moves()).To(BeEmpty())
 		expectReopened(nc, node)
 		for _, p := range []*corev1.Pod{pod, stuck} {
 			Expect(ExpectExists(ctx, env.Client, p).DeletionTimestamp.IsZero()).To(BeTrue())
@@ -100,7 +96,7 @@ var _ = Describe("A drain interrupted by a restart", Label("P5.18"), func() {
 		ExpectApplied(ctx, env.Client, node)
 		ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
 		ExpectSingletonReconciled(ctx, disruptionController)
-		Expect(queue.MoveFor(nc.Status.ProviderID)).To(BeNil())
+		Expect(moveFor(nc)).To(BeNil())
 		expectReopened(nc, node)
 		Expect(ExpectExists(ctx, env.Client, pod).Spec.NodeName).To(Equal(node.Name))
 	})

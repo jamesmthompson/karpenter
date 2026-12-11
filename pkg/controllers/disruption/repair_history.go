@@ -25,6 +25,7 @@ import (
 	"k8s.io/utils/clock"
 
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/health"
 )
 
 const (
@@ -74,21 +75,19 @@ func (h *RebootHistory) RecordCommittedReboot(nodeClaimUID types.UID) {
 	h.recent.SetDefault(key, entry)
 }
 
-// Resolve applies recent reboot history to the candidate's current policy decision, escalating a reboot to replacement
-// once the NodeClaim has exhausted its reboot attempts. It returns whether the candidate still has a repair action.
-// Only the action changes: a reboot decision means no replacement policy is eligible, so the governing condition is
-// unchanged by the escalation.
-func (h *RebootHistory) Resolve(candidate *Candidate) bool {
-	candidate.RebootEscalated = false
-	if candidate.RepairPolicyResult.Action == "" {
-		return false
+// Resolve applies the NodeClaim's recent reboot history to its current policy result, escalating a reboot to a
+// replacement once the NodeClaim has exhausted its reboot attempts. It returns the decision, and whether there is a
+// repair action. Only the action changes: a reboot decision means no replacement policy is eligible, so the
+// governing condition is unchanged by the escalation.
+func (h *RebootHistory) Resolve(nodeClaimUID types.UID, result health.RepairResult) (repairDecision, bool) {
+	if result.Action == "" {
+		return repairDecision{}, false
 	}
-	if candidate.RepairPolicyResult.Action == cloudprovider.RebootNode &&
-		h.recentReboots(candidate.NodeClaim.UID, h.clock.Now()).count >= rebootsBeforeReplacement {
-		candidate.RepairPolicyResult.Action = cloudprovider.ReplaceNode
-		candidate.RebootEscalated = true
+	d := repairDecision{RepairResult: result}
+	if result.Action == cloudprovider.RebootNode && h.recentReboots(nodeClaimUID, h.clock.Now()).count >= rebootsBeforeReplacement {
+		d.Action, d.escalated = cloudprovider.ReplaceNode, true
 	}
-	return true
+	return d, true
 }
 
 func (h *RebootHistory) recentReboots(nodeClaimUID types.UID, now time.Time) rebootHistoryEntry {

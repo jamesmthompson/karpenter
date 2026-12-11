@@ -24,6 +24,7 @@ import (
 
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
@@ -240,6 +241,18 @@ func (r *Reader) NodePool(ctx context.Context, name string) (*v1.NodePool, error
 		return nil, err
 	}
 	return pools[name], nil
+}
+
+// NodeClaim reads the NodeClaim named name from the API server, as cluster state can lag; nil if there is none.
+func (r *Reader) NodeClaim(ctx context.Context, name string) (*v1.NodeClaim, error) {
+	nc := &v1.NodeClaim{}
+	if err := r.KubeClient.Get(ctx, client.ObjectKey{Name: name}, nc); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return nc, nil
 }
 
 // PDBs returns the PodDisruptionBudgets' limits.

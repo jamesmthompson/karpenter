@@ -48,19 +48,19 @@ var _ = Describe("Repair Method Registration", func() {
 	})
 
 	It("registers repair when the feature gate is enabled", func() {
-		methods := disruption.NewMethods(enabledCtx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
+		methods := roundMethods(disruption.NewRounds(enabledCtx, cluster, env.Client, env.Clock, cloudProvider, nodePoolBackoff))
 		Expect(repairMethodCount(methods)).To(Equal(1))
 	})
 
 	It("panics when repair is enabled on cluster state built without a matcher", func() {
 		withoutMatcher := state.NewCluster(env.Clock, env.Client, cloudProvider)
 		Expect(func() {
-			disruption.NewMethods(enabledCtx, env.Clock, withoutMatcher, env.Client, prov, cloudProvider, recorder, queue)
+			disruption.NewRounds(enabledCtx, withoutMatcher, env.Client, env.Clock, cloudProvider, nodePoolBackoff)
 		}).To(PanicWith("node repair requires cluster state built with a repair policy matcher"))
 	})
 
 	It("does not register repair when the feature gate is disabled", func() {
-		methods := disruption.NewMethods(disabledCtx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
+		methods := roundMethods(disruption.NewRounds(disabledCtx, cluster, env.Client, env.Clock, cloudProvider, nodePoolBackoff))
 		Expect(repairMethodCount(methods)).To(BeZero())
 	})
 
@@ -89,26 +89,12 @@ var _ = Describe("Repair Method Registration", func() {
 	})
 })
 
-func repairMethodCount(methods []disruption.Method) int {
-	count := 0
-	for _, method := range methods {
-		if _, ok := method.(*disruption.Repair); ok {
-			count++
-		}
-	}
-	return count
+func repairMethodCount(methods []planner.Method) int {
+	return lo.CountBy(methods, func(m planner.Method) bool { _, ok := m.(*disruption.Repair); return ok })
 }
 
-func NewMethodsWithRealValidator() []disruption.Method {
-	return disruption.NewMethods(ctx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)
-}
-
-// NewMethodsWithNopValidator are the methods not yet ported to the planner, which run on upstream's path, with the
-// no-op validator: none. Consolidation, emptiness, drift and static drift are planner methods (NewRounds), and repair
-// is registered only with its feature gate (NewMethodsWithRealValidator).
-func NewMethodsWithNopValidator() []disruption.Method {
-	return []disruption.Method{}
-}
+// roundMethods are the methods of both of the rounds.
+func roundMethods(r planner.Rounds) []planner.Method { return slices.Concat(r.First, r.Second) }
 
 func churn(nodes []*corev1.Node, nodeClaims []*v1.NodeClaim) {
 	var pods []*corev1.Pod
@@ -181,10 +167,10 @@ var _ = Describe("Priority between methods", func() {
 
 		// The planner pass's methods (NewRounds), with the first round's (static drift, drift, emptiness) in its order and
 		// reversed.
-		rounds := disruption.NewRounds(cluster, nodePoolBackoff, disruption.WithDelay(0))
+		rounds := newRounds(disruption.WithDelay(0))
 		for _, first := range [][]planner.Method{rounds.First, lo.Reverse(slices.Clone(rounds.First))} {
-			disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-				disruption.WithMethods(), disruption.WithExecutor(newExecutor()), disruption.WithRounds(planner.Rounds{First: first, Second: rounds.Second}))
+			disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, nodePoolBackoff, clusterCost,
+				disruption.WithExecutor(newExecutor()), disruption.WithRounds(planner.Rounds{First: first, Second: rounds.Second}))
 			ExpectSingletonReconciled(ctx, disruptionController)
 			moves := steps().Moves()
 			Expect(moves).To(HaveLen(1))

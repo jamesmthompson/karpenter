@@ -62,7 +62,7 @@ var _ = Describe("Generation budget", func() {
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaims[0], nodes[0])
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes[:1], nodeClaims[:1])
 		ps := budgetedPass(time.Hour, planner.NewMemory())
-		_, err := ps.Run(ctx, disruptionController.Executor(), disruption.NewRounds(cluster, nodePoolBackoff, disruption.WithDelay(0)), planner.DefaultOptions())
+		_, err := ps.Run(ctx, disruptionController.Executor(), newRounds(disruption.WithDelay(0)), planner.DefaultOptions())
 		Expect(err).ToNot(HaveOccurred())
 		Expect(ps.StoppedIn()).To(BeEmpty())
 		Expect(ps.NotReached()).To(BeEmpty())
@@ -76,7 +76,7 @@ var _ = Describe("Generation budget", func() {
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
 		resetCounters()
 		ps := budgetedPass(2*time.Second, planner.NewMemory())
-		_, err := ps.Run(ctx, disruptionController.Executor(), disruption.NewRounds(cluster, nodePoolBackoff, disruption.WithDelay(0)), planner.DefaultOptions())
+		_, err := ps.Run(ctx, disruptionController.Executor(), newRounds(disruption.WithDelay(0)), planner.DefaultOptions())
 		Expect(err).ToNot(HaveOccurred())
 		Expect(ps.StoppedIn()).To(BeEmpty())
 		// The second round's methods generate at once, so they reach the spent budget in any order.

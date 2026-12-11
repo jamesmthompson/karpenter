@@ -115,7 +115,7 @@ var _ = Describe("Plan", func() {
 		Expect(p2.Moves()).To(HaveLen(2), "the budget of 3 less the move planned before")
 	})
 
-	It("gives a move its method's facts and the checks its actions require, then its method's", func() {
+	It("gives a move its method's facts and the checks its actions require, then its method's", Label("P3.18"), func() {
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "100%"}}
 		ExpectApplied(ctx, env.Client, nodePool)
 		own := planner.Check{Name: "own", Run: func(context.Context, *planner.Reader, *planner.Move) error { return nil }}

@@ -316,7 +316,7 @@ var _ = Describe("Drift back-off", func() {
 			Expect(cmds[0].Launches()).To(HaveLen(1))
 
 			// The replacement initializes half a second before the timeout; the queue sees it just after.
-			env.Clock.Step(queue.GetMaxRetryDuration() - 500*time.Millisecond)
+			env.Clock.Step(steps().MaxRetryDuration() - 500*time.Millisecond)
 			ExpectMakeMoveLaunchesReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
 			env.Clock.Step(time.Second)
 			ExpectStepReconciled(nc)

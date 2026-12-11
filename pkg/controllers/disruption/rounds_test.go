@@ -79,10 +79,10 @@ func observed(delay time.Duration) (*disruption.Controller, map[string]*observed
 			return m
 		})
 	}
-	rounds := disruption.NewRounds(cluster, nodePoolBackoff, disruption.WithDelay(delay))
+	rounds := newRounds(disruption.WithDelay(delay))
 	rounds.First, rounds.Second = wrap(rounds.First), wrap(rounds.Second)
-	c := disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-		disruption.WithMethods(), disruption.WithExecutor(newExecutor()), disruption.WithRounds(rounds))
+	c := disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, nodePoolBackoff, clusterCost,
+		disruption.WithExecutor(newExecutor()), disruption.WithRounds(rounds))
 	return c, byType
 }
 

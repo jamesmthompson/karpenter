@@ -196,6 +196,9 @@ func (m *Move) setRecord(r *placementRecord) {
 	m.record = r
 }
 
+// ForgetPlacementRecord drops the move's record, so that its next destinations check simulates afresh. Tests call it.
+func (m *Move) ForgetPlacementRecord() { m.setRecord(nil) }
+
 // Delete is a move that removes sources: it closes and removes each, and unbinds the pods that would move, with no
 // destination planned. It is the move for sources with no pods to move; for sources with pods, a simulation's move
 // plans their destinations (Simulation.Move).

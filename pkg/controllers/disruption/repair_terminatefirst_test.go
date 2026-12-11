@@ -68,8 +68,7 @@ var _ = Describe("Repair/TerminateFirst", func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{
 			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, TerminationGracePeriod: lo.ToPtr(repairTGP), Action: cloudprovider.ReplaceNode},
 		})
-		repairController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-			disruption.WithMethods(disruption.NewRepair(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue))), disruption.WithRounds(planner.Rounds{}))
+		repairController, _ = newRepairOnlyController(func(*planner.Clients) {})
 	})
 
 	// staticNodePoolAtLimit: limit == replicas, so the pool is at its limit and can't stage a replacement.
@@ -93,17 +92,17 @@ var _ = Describe("Repair/TerminateFirst", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		cmds := queue.GetCommands()
+		cmds := steps().Moves()
 		Expect(cmds).To(HaveLen(1))
-		Expect(cmds[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
-		ExpectMetricCounterValue(disruption.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "unhealthy", disruption.TerminateFirstReasonDim.Name: string(disruption.TerminateFirstStaticAtLimit)})
-		Expect(cmds[0].Replacements).To(HaveLen(0))
+		Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
+		ExpectMetricCounterValue(planner.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "unhealthy", disruption.TerminateFirstReasonDim.Name: string(planner.TerminateFirstStaticAtLimit)})
+		Expect(cmds[0].Launches()).To(HaveLen(0))
 		// The drain bound and matched repair condition must be stamped on the terminate-first path too (not only on the
 		// replace-first path) — otherwise a TF drain of PDB/do-not-disrupt pods is unbounded and the per-condition repair
 		// metric is never emitted.
-		Expect(cmds[0].Candidates).To(HaveLen(1))
-		Expect(lo.FromPtr(cmds[0].Candidates[0].TerminationGracePeriod)).To(Equal(repairTGP))
-		Expect(cmds[0].Candidates[0].RepairPolicyResult.Condition).To(Equal(corev1.NodeConditionType("BadNode")))
+		Expect(cmds[0].Sources()).To(HaveLen(1))
+		Expect(lo.FromPtr(cmds[0].DrainBound(cmds[0].Sources()[0]))).To(Equal(repairTGP))
+		expectRepairConditionDisrupted(cmds[0], "bad_node")
 	})
 
 	// Below the limit there's room to stage a replacement, so repair replaces-first even with the gate on.
@@ -122,10 +121,10 @@ var _ = Describe("Repair/TerminateFirst", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		cmds := queue.GetCommands()
+		cmds := steps().Moves()
 		Expect(cmds).To(HaveLen(1))
-		Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
-		Expect(cmds[0].Replacements).To(HaveLen(1))
+		Expect(cmds[0].Decision()).To(Equal(planner.ReplaceDecision))
+		Expect(cmds[0].Launches()).To(HaveLen(1))
 	})
 
 	// Headroom must be judged with the NodePool's atomic reservation accounting, not a naive node count: an outstanding
@@ -150,10 +149,10 @@ var _ = Describe("Repair/TerminateFirst", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		cmds := queue.GetCommands()
+		cmds := steps().Moves()
 		Expect(cmds).To(HaveLen(1))
-		Expect(cmds[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
-		Expect(cmds[0].Replacements).To(HaveLen(0))
+		Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
+		Expect(cmds[0].Launches()).To(HaveLen(0))
 	})
 
 	// Gate off: a static NodePool at its limit is NOT terminate-first'd. It also can't pre-spin (at the limit), so it is
@@ -171,7 +170,7 @@ var _ = Describe("Repair/TerminateFirst", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		Expect(queue.GetCommands()).To(HaveLen(0))
+		Expect(steps().Moves()).To(HaveLen(0))
 		// Blocked (not silently skipped): at the limit with the gate off there's nothing repair can safely do.
 		Expect(recorder.Calls(events.DisruptionBlocked)).To(BeNumerically(">", 0))
 	})
@@ -191,7 +190,7 @@ var _ = Describe("Repair/TerminateFirst", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		Expect(queue.GetCommands()).To(HaveLen(0))
+		Expect(steps().Moves()).To(HaveLen(0))
 		// Blocked (not silently skipped): a NotReady pool can't be refilled, so terminating first would strand the workload.
 		Expect(recorder.Calls(events.DisruptionBlocked)).To(BeNumerically(">", 0))
 	})
@@ -216,7 +215,7 @@ var _ = Describe("Repair/TerminateFirst", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		Expect(queue.GetCommands()).To(HaveLen(0))
+		Expect(steps().Moves()).To(HaveLen(0))
 		// Skipped by the scale-down guard, NOT Blocked — distinguishes this from the at-limit/NotReady blocked cases.
 		Expect(recorder.Calls(events.DisruptionBlocked)).To(Equal(0))
 	})
@@ -271,7 +270,7 @@ var _ = Describe("Repair/TerminateFirst", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		Expect(queue.GetCommands()).To(HaveLen(0))
+		Expect(steps().Moves()).To(HaveLen(0))
 		// Blocked (not silently skipped): with the gate off the full reservation can't pre-spin, so repair is blocked.
 		Expect(recorder.Calls(events.DisruptionBlocked)).To(BeNumerically(">", 0))
 	})
@@ -299,10 +298,10 @@ var _ = Describe("Repair/TerminateFirst", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		cmds := queue.GetCommands()
+		cmds := steps().Moves()
 		Expect(cmds).To(HaveLen(1))
-		Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
-		Expect(cmds[0].Replacements).To(HaveLen(1))
+		Expect(cmds[0].Decision()).To(Equal(planner.ReplaceDecision))
+		Expect(cmds[0].Launches()).To(HaveLen(1))
 	})
 
 	// INV-F2-4: terminate-first is still paced — repair issues ONE command with ONE candidate per pass, even when several
@@ -327,10 +326,10 @@ var _ = Describe("Repair/TerminateFirst", func() {
 		env.Clock.Step(31 * time.Minute)
 
 		ExpectSingletonReconciled(ctx, repairController)
-		cmds := queue.GetCommands()
+		cmds := steps().Moves()
 		Expect(cmds).To(HaveLen(1))
-		Expect(cmds[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
-		Expect(cmds[0].Candidates).To(HaveLen(1))
+		Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
+		Expect(cmds[0].Sources()).To(HaveLen(1))
 	})
 
 	// INV-F2-3: a reserved NodePool whose reservation is full (Available=true, ReservationCapacity=0) with no fallback
@@ -387,24 +386,22 @@ var _ = Describe("Repair/TerminateFirst", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		cmds := queue.GetCommands()
+		cmds := steps().Moves()
 		Expect(cmds).To(HaveLen(1))
-		Expect(cmds[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
-		ExpectMetricCounterValue(disruption.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "unhealthy", disruption.TerminateFirstReasonDim.Name: string(disruption.TerminateFirstNoReservedCapacity)})
-		Expect(cmds[0].Replacements).To(HaveLen(0))
-		// The delete-only command must carry the pass-2 (credit-back) Results, not pass-1's: the credit-back NodeClaim
-		// models the reservation slot the candidate frees on termination, so dropping it or returning pass-1 Results
-		// would mis-report the reserved-bound pod as unschedulable.
-		Expect(cmds[0].Results.NewNodeClaims).To(HaveLen(1))
-		Expect(cmds[0].Results.NewNodeClaims[0].Requirements.Get(v1.CapacityTypeLabelKey).Has(v1.CapacityTypeReserved)).To(BeTrue())
-		Expect(cmds[0].Results.NewNodeClaims[0].Requirements.Get(cloudprovider.ReservationIDLabel).Has(reservationID)).To(BeTrue())
+		Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
+		ExpectMetricCounterValue(planner.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "unhealthy", disruption.TerminateFirstReasonDim.Name: string(planner.TerminateFirstNoReservedCapacity)})
+		Expect(cmds[0].Launches()).To(HaveLen(0))
+		// The delete-only move is built from the pass-2 (credit-back) simulation, not pass-1's: pass 2 places the
+		// reserved-bound pod on the slot the candidate frees, so the move binds it to a new node (which reactive
+		// provisioning launches); pass 1 would leave it unplaced.
+		Expect(newNodeBinds(cmds[0])).ToNot(BeEmpty())
 		// Drain bound and repair condition stamped on the terminate-first path too (M13/M14).
-		Expect(lo.FromPtr(cmds[0].Candidates[0].TerminationGracePeriod)).To(Equal(repairTGP))
-		Expect(cmds[0].Candidates[0].RepairPolicyResult.Condition).To(Equal(corev1.NodeConditionType("BadNode")))
+		Expect(lo.FromPtr(cmds[0].DrainBound(cmds[0].Sources()[0]))).To(Equal(repairTGP))
+		expectRepairConditionDisrupted(cmds[0], "bad_node")
 	})
 
 	DescribeTable("a dynamic reserved + on-demand NodePool whose reservation is full",
-		func(mutate func(), decision disruption.Decision) {
+		func(mutate func(), decision planner.Decision) {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{NodeRepair: new(true), ReservedCapacity: new(true), TerminateFirstRepair: new(true)}}))
 			mutate()
 			reservationID := "r-" + mostExpensiveInstance.Name
@@ -452,7 +449,7 @@ var _ = Describe("Repair/TerminateFirst", func() {
 
 			ExpectSingletonReconciled(ctx, repairController)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			if decision == "" {
 				Expect(cmds).To(HaveLen(0))
 				Expect(recorder.Calls(events.DisruptionBlocked)).To(BeNumerically(">", 0))
@@ -460,22 +457,22 @@ var _ = Describe("Repair/TerminateFirst", func() {
 			}
 			Expect(cmds).To(HaveLen(1))
 			Expect(cmds[0].Decision()).To(Equal(decision))
-			Expect(cmds[0].Replacements).To(HaveLen(lo.Ternary(decision == disruption.ReplaceDecision, 1, 0)))
+			Expect(cmds[0].Launches()).To(HaveLen(lo.Ternary(decision == planner.ReplaceDecision, 1, 0)))
 		},
 		Entry("blocks when on-demand is transiently unavailable", func() {
 			for _, o := range mostExpensiveInstance.Offerings {
 				o.Available = false
 			}
-		}, disruption.Decision("")),
+		}, planner.Decision("")),
 		Entry("terminates first when on-demand is not Compatible", func() {
 			for _, o := range mostExpensiveInstance.Offerings {
 				o.Available, o.Compatible = false, false
 			}
-		}, disruption.TerminateFirstDecision),
+		}, planner.TerminateFirstDecision),
 		Entry("terminates first when the instance type has no on-demand offering", func() {
 			mostExpensiveInstance.Offerings = nil
-		}, disruption.TerminateFirstDecision),
-		Entry("replaces-first when on-demand is available", func() {}, disruption.ReplaceDecision),
+		}, planner.TerminateFirstDecision),
+		Entry("replaces-first when on-demand is available", func() {}, planner.ReplaceDecision),
 	)
 
 	It("should carry a blocking pod in the terminate-first plan for a reserved NodePool whose reservation is full", func() {
@@ -524,13 +521,12 @@ var _ = Describe("Repair/TerminateFirst", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		cmds := queue.GetCommands()
+		cmds := steps().Moves()
 		Expect(cmds).To(HaveLen(1))
-		Expect(cmds[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
-		Expect(cmds[0].Replacements).To(HaveLen(0))
-		Expect(cmds[0].Results.NewNodeClaims).To(HaveLen(1))
-		Expect(cmds[0].Results.NewNodeClaims[0].Requirements.Get(cloudprovider.ReservationIDLabel).Has(reservationID)).To(BeTrue())
-		Expect(lo.Map(cmds[0].Results.NewNodeClaims[0].Pods, func(p *corev1.Pod, _ int) string { return p.Name })).To(ConsistOf(pod.Name))
+		Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
+		Expect(cmds[0].Launches()).To(HaveLen(0))
+		// Built from the credit-back simulation: the pod goes to the freed reservation slot, a new node.
+		Expect(newNodeBinds(cmds[0])).To(ConsistOf(pod.Name))
 	})
 
 	// A static NodePool with no node limit has unbounded headroom (nodeLimit defaults to MaxInt64), so repair always
@@ -550,10 +546,10 @@ var _ = Describe("Repair/TerminateFirst", func() {
 
 			ExpectSingletonReconciled(ctx, repairController)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
-			Expect(cmds[0].Replacements).To(HaveLen(1))
+			Expect(cmds[0].Decision()).To(Equal(planner.ReplaceDecision))
+			Expect(cmds[0].Launches()).To(HaveLen(1))
 		},
 		Entry("gate on", true),
 		Entry("gate off", false),
@@ -577,10 +573,10 @@ var _ = Describe("Repair/TerminateFirst", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		cmds := queue.GetCommands()
+		cmds := steps().Moves()
 		Expect(cmds).To(HaveLen(1))
-		Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
-		Expect(cmds[0].Replacements).To(HaveLen(1))
+		Expect(cmds[0].Decision()).To(Equal(planner.ReplaceDecision))
+		Expect(cmds[0].Launches()).To(HaveLen(1))
 	})
 
 	// Gate independence: repair reads TerminateFirstRepair, NOT TerminateFirstDrift. With the drift gate on but the repair
@@ -598,7 +594,7 @@ var _ = Describe("Repair/TerminateFirst", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		Expect(queue.GetCommands()).To(HaveLen(0))
+		Expect(steps().Moves()).To(HaveLen(0))
 		Expect(recorder.Calls(events.DisruptionBlocked)).To(BeNumerically(">", 0))
 	})
 
@@ -619,7 +615,7 @@ var _ = Describe("Repair/TerminateFirst", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 
-		Expect(queue.GetCommands()).To(HaveLen(0))
+		Expect(steps().Moves()).To(HaveLen(0))
 		Expect(recorder.Calls(events.DisruptionBlocked)).To(BeNumerically(">", 0))
 	})
 
@@ -684,11 +680,11 @@ var _ = Describe("Repair/TerminateFirst", func() {
 			nodePool := reservedStaticNodePool(v1.CapacityTypeReserved)
 			repairReservedNode(nodePool)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
-			ExpectMetricCounterValue(disruption.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "unhealthy", disruption.TerminateFirstReasonDim.Name: string(disruption.TerminateFirstNoReservedCapacity)})
-			Expect(cmds[0].Replacements).To(HaveLen(0))
+			Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
+			ExpectMetricCounterValue(planner.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "unhealthy", disruption.TerminateFirstReasonDim.Name: string(planner.TerminateFirstNoReservedCapacity)})
+			Expect(cmds[0].Launches()).To(HaveLen(0))
 			// The delete-only path must not hold the limits.nodes slot it never uses.
 			Expect(cluster.NodePoolState.ReserveNodeCount(nodePool.Name, 2, 1)).To(BeEquivalentTo(int64(1)))
 		})
@@ -703,9 +699,9 @@ var _ = Describe("Repair/TerminateFirst", func() {
 			withReservation(0)
 			repairReservedNode(reservedStaticNodePool(v1.CapacityTypeReserved, v1.CapacityTypeOnDemand))
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
+			Expect(cmds[0].Decision()).To(Equal(planner.ReplaceDecision))
 		})
 
 		It("should terminate-first when the template's on-demand offerings are not Compatible", func() {
@@ -716,10 +712,10 @@ var _ = Describe("Repair/TerminateFirst", func() {
 			withReservation(0)
 			repairReservedNode(reservedStaticNodePool(v1.CapacityTypeReserved, v1.CapacityTypeOnDemand))
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
-			Expect(cmds[0].Replacements).To(HaveLen(0))
+			Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
+			Expect(cmds[0].Launches()).To(HaveLen(0))
 		})
 
 		// e.g. a zone the type isn't offered in, or the NodeClass has no subnet in.
@@ -734,10 +730,10 @@ var _ = Describe("Repair/TerminateFirst", func() {
 			withReservation(0)
 			repairReservedNode(reservedStaticNodePool(v1.CapacityTypeReserved, v1.CapacityTypeOnDemand))
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Decision()).To(Equal(disruption.TerminateFirstDecision))
-			Expect(cmds[0].Replacements).To(HaveLen(0))
+			Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
+			Expect(cmds[0].Launches()).To(HaveLen(0))
 		})
 
 		// One NodePool's lookup failure must not stop repair for the rest of the cluster.
@@ -767,14 +763,13 @@ var _ = Describe("Repair/TerminateFirst", func() {
 			markUnhealthy(dynamicNode)
 			env.Clock.Step(31 * time.Minute)
 			erroring := &instanceTypesErrorCloudProvider{CloudProvider: cloudProvider, nodePools: []string{staticPool.Name}}
-			repairController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, queue, clusterCost,
-				disruption.WithMethods(disruption.NewRepair(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, erroring, recorder, queue))), disruption.WithRounds(planner.Rounds{}))
+			repairController, _ = newRepairOnlyController(func(c *planner.Clients) { c.CloudProvider = erroring })
 
 			ExpectSingletonReconciled(ctx, repairController)
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Candidates[0].NodeClaim.Name).To(Equal(dynamicNodeClaim.Name))
+			Expect(cmds[0].Sources()[0].NodeClaim.Name).To(Equal(dynamicNodeClaim.Name))
 		})
 
 		It("should block with the full-reservations reason when the static NodePool is NotReady", func() {
@@ -783,7 +778,7 @@ var _ = Describe("Repair/TerminateFirst", func() {
 			nodePool.StatusConditions().SetFalse(v1.ConditionTypeValidationSucceeded, "NotReady", "NotReady")
 			repairReservedNode(nodePool)
 
-			Expect(queue.GetCommands()).To(HaveLen(0))
+			Expect(steps().Moves()).To(HaveLen(0))
 			Expect(recorder.DetectedEvent("static NodePool's capacity reservations are full and cannot stage a replacement")).To(BeTrue())
 		})
 
@@ -793,7 +788,7 @@ var _ = Describe("Repair/TerminateFirst", func() {
 			withReservation(0)
 			repairNodeInReservation(reservedStaticNodePool(v1.CapacityTypeReserved), "r-canceled")
 
-			Expect(queue.GetCommands()).To(HaveLen(0))
+			Expect(steps().Moves()).To(HaveLen(0))
 			Expect(recorder.DetectedEvent("static NodePool's capacity reservations are full and cannot stage a replacement")).To(BeTrue())
 		})
 
@@ -802,7 +797,7 @@ var _ = Describe("Repair/TerminateFirst", func() {
 			mostExpensiveInstance.Offerings[len(mostExpensiveInstance.Offerings)-1].Available = false
 			repairReservedNode(reservedStaticNodePool(v1.CapacityTypeReserved))
 
-			Expect(queue.GetCommands()).To(HaveLen(0))
+			Expect(steps().Moves()).To(HaveLen(0))
 			Expect(recorder.DetectedEvent("static NodePool's capacity reservations are full and cannot stage a replacement")).To(BeTrue())
 		})
 
@@ -823,7 +818,7 @@ var _ = Describe("Repair/TerminateFirst", func() {
 			env.Clock.Step(31 * time.Minute)
 			ExpectSingletonReconciled(ctx, repairController)
 
-			Expect(queue.GetCommands()).To(HaveLen(0))
+			Expect(steps().Moves()).To(HaveLen(0))
 			Expect(recorder.DetectedEvent("static NodePool's capacity reservations are full and cannot stage a replacement")).To(BeTrue())
 		})
 
@@ -831,10 +826,10 @@ var _ = Describe("Repair/TerminateFirst", func() {
 			withReservation(1)
 			repairReservedNode(reservedStaticNodePool(v1.CapacityTypeReserved))
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
-			Expect(cmds[0].Replacements).To(HaveLen(1))
+			Expect(cmds[0].Decision()).To(Equal(planner.ReplaceDecision))
+			Expect(cmds[0].Launches()).To(HaveLen(1))
 		})
 
 		// GetInstanceTypes is NodeClass-scoped, so the full reservation only blocks a replacement when the template's
@@ -843,10 +838,10 @@ var _ = Describe("Repair/TerminateFirst", func() {
 			withReservation(0)
 			repairReservedNode(reservedStaticNodePool(v1.CapacityTypeReserved, v1.CapacityTypeOnDemand))
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
-			Expect(cmds[0].Replacements).To(HaveLen(1))
+			Expect(cmds[0].Decision()).To(Equal(planner.ReplaceDecision))
+			Expect(cmds[0].Launches()).To(HaveLen(1))
 		})
 
 		It("should replace-first regardless of the reservation when TerminateFirstRepair is disabled", func() {
@@ -854,10 +849,22 @@ var _ = Describe("Repair/TerminateFirst", func() {
 			withReservation(0)
 			repairReservedNode(reservedStaticNodePool(v1.CapacityTypeReserved))
 
-			cmds := queue.GetCommands()
+			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
-			Expect(cmds[0].Replacements).To(HaveLen(1))
+			Expect(cmds[0].Decision()).To(Equal(planner.ReplaceDecision))
+			Expect(cmds[0].Launches()).To(HaveLen(1))
 		})
 	})
 })
+
+// expectRepairConditionDisrupted starts the drain of the repair move m and expects its source counted as disrupted
+// on the repair condition it was planned for.
+func expectRepairConditionDisrupted(m *planner.Move, condition string) {
+	GinkgoHelper()
+	src := m.Sources()[0]
+	expectRepairDrainStarted(src.NodeClaim)
+	ExpectMetricCounterValue(disruption.NodeClaimsUnhealthyDisruptedTotal, 1, map[string]string{
+		disruption.RepairCondition.Name: condition,
+		metrics.NodePoolLabel:           src.NodePool.Name,
+	})
+}

@@ -384,11 +384,18 @@ type moveOptions struct {
 	launches    []*pscheduling.NodeClaim
 	launching   bool
 	drainWithin *time.Duration
+	removeFirst TerminateFirstReason
 }
 
 // Launching launches these NodeClaims, narrowed from the simulation's (CapLaunchPrice), instead of the simulation's.
 func Launching(ncs ...*pscheduling.NodeClaim) MoveOption {
 	return func(o *moveOptions) { o.launches, o.launching = ncs, true }
+}
+
+// RemoveFirst removes the sources before anything launches, for reason: the simulation's NodeClaims are the move's
+// refills, which provisioning launches once the sources are gone (legacy repair).
+func RemoveFirst(reason TerminateFirstReason) MoveOption {
+	return func(o *moveOptions) { o.removeFirst = reason }
 }
 
 // DrainWithin bounds the drain of each source (Move.DrainWithin).
@@ -410,7 +417,10 @@ func (s *Simulation) Move(opts ...MoveOption) *Move {
 	}
 	m := Delete(s.sources...)
 	m.TerminateFirst, m.DrainWithin, m.settings = s.terminateFirst, o.drainWithin, &s.settings
-	if s.terminateFirst != "" {
+	if o.removeFirst != "" && m.TerminateFirst == "" {
+		m.TerminateFirst = o.removeFirst
+	}
+	if m.TerminateFirst != "" {
 		m.Refills, launches = s.results.NewNodeClaims, nil
 	}
 	for _, nc := range launches {

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -126,12 +127,13 @@ func (ps *Pass) NotReached() []string {
 
 // stopped records that the time budget stopped a Search method partway, in the pass and in
 // ConsolidationTimeoutsTotal.
-func (ps *Pass) stopped(f Facts) {
+func (ps *Pass) stopped(p *Plan) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
-	ps.stoppedIn = append(ps.stoppedIn, f.Metric)
-	countf("generation-stopped-in/%s", f.Metric)
-	ConsolidationTimeoutsTotal.Inc(map[string]string{ConsolidationTypeLabel: f.Metric})
+	p.state.behind = behindStopped
+	ps.stoppedIn = append(ps.stoppedIn, p.facts.Metric)
+	countf("generation-stopped-in/%s", p.facts.Metric)
+	ConsolidationTimeoutsTotal.Inc(map[string]string{ConsolidationTypeLabel: p.facts.Metric})
 }
 
 // Generate runs one method: it lists the candidates of the method's class, leaves out the sources of the moves
@@ -152,6 +154,7 @@ func (ps *Pass) Generate(ctx context.Context, m Method, before []*Move) (*Plan, 
 		if ps.outOfTime() {
 			ps.mu.Lock()
 			ps.notReached = append(ps.notReached, facts.Metric)
+			p.state.behind = behindNotReached
 			countf("generation-not-reached/%s", facts.Metric)
 			ps.mu.Unlock()
 			return p, nil
@@ -192,10 +195,15 @@ func (ps *Pass) Generate(ctx context.Context, m Method, before []*Move) (*Plan, 
 		return ok
 	})
 	EligibleNodes.Set(float64(len(candidates)), map[string]string{metrics.ReasonLabel: strings.ToLower(string(facts.Reason))})
+	p.state.behind = 0
 	if err := m.Generate(ctx, p, candidates); err != nil {
 		return p, fmt.Errorf("generating %s moves, %w", facts.Reason, err)
 	}
-	p.finish()
+	// A method with no candidates isn't marked as having found nothing: a node that becomes its candidate without
+	// changing the cluster's consolidation state (turning Consolidatable) is tried the next pass.
+	if len(candidates) > 0 {
+		p.finish()
+	}
 	return p, nil
 }
 
@@ -335,8 +343,15 @@ func (ps *Pass) generateTogether(ctx context.Context, methods []Method, before [
 		ps.startTimeBudgetFor(m, opts)
 	}
 	plans, errs := make([]*Plan, len(methods)), make([]error, len(methods))
+	// One after another, the methods the time budget didn't reach last time go first, then those it stopped, so that
+	// one that spends the budget every pass doesn't keep those after it from ever generating.
+	order := lo.Range(len(methods))
+	sort.SliceStable(order, func(a, b int) bool {
+		return ps.memory.state(methods[order[a]]).behind > ps.memory.state(methods[order[b]]).behind
+	})
 	var wg sync.WaitGroup
-	for i, m := range methods {
+	for _, i := range order {
+		m := methods[i]
 		if !opts.ParallelGeneration {
 			plans[i], errs[i] = ps.Generate(ctx, m, before)
 			continue

@@ -259,8 +259,16 @@ func (s *Steps) maxRetryDuration() time.Duration {
 	s.mu.RLock()
 	n := len(s.byKey)
 	s.mu.RUnlock()
+	return RetryDurationFor(n)
+}
+
+// RetryDurationFor is how long a move waits for its launches with n sources in flight (maxRetryDuration).
+func RetryDurationFor(n int) time.Duration {
 	return lo.Clamp(retryDurationScale*time.Duration(n), minRetryDuration, maxRetryDuration)
 }
+
+// MaxRetryDuration is how long a move now waits for its launches (maxRetryDuration).
+func (s *Steps) MaxRetryDuration() time.Duration { return s.maxRetryDuration() }
 
 // Start carries out step 1 of a move whose checks before step 1 passed, and queues it for steps 2 and 3:
 //
@@ -404,10 +412,10 @@ func (s *Steps) finishStop(ctx context.Context, m *Move) (reconcile.Result, erro
 	return reconcile.Result{}, nil
 }
 
-// complete forgets a move. A move that removed nothing unmarks its sources; those it removed, or another controller
-// is deleting, stay marked.
+// complete forgets a move. A move that stopped, or completed having removed nothing, unmarks the sources it didn't
+// remove; those it removed, or another controller is deleting, stay marked.
 func (s *Steps) complete(m *Move) {
-	if !m.RemovedAny() {
+	if m.progress.stopped || !m.RemovedAny() {
 		s.Cluster.UnmarkForDeletion(lo.Map(m.ActiveSources(), func(c *Candidate, _ int) string { return c.ProviderID() })...)
 	}
 	s.mu.Lock()
@@ -913,6 +921,9 @@ func recordDisrupted(m *Move, c *Candidate) {
 	}
 	metrics.NodeClaimsDisruptedTotal.Inc(labels)
 	metrics.PodsDisruptionInitiatedTotal.Add(float64(len(c.ReschedulablePods())), labels)
+	if r, ok := m.method.(Reporter); ok {
+		r.Disrupted(m, c)
+	}
 }
 
 // recordDecision counts a move whose step 1 is done.

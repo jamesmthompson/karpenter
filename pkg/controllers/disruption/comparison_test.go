@@ -40,6 +40,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	staticdeprovisioning "sigs.k8s.io/karpenter/pkg/controllers/static/deprovisioning"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/test"
@@ -71,6 +72,63 @@ func (s *evictionHoldSubResource) Create(ctx context.Context, obj client.Object,
 	s.c.held.Store(true)
 	<-s.c.release
 	return s.SubResourceClient.Create(ctx, obj, sub, opts...)
+}
+
+// comparisonNodes are n NodeClaims and nodes of the cheapest instance type in nodePool, each with room for 32 CPUs,
+// Consolidatable, and with a finalizer that keeps a deleted NodeClaim readable, as the termination finalizer does.
+func comparisonNodes(nodePool *v1.NodePool, n int) ([]*v1.NodeClaim, []*corev1.Node) {
+	nodeClaims, nodes := test.NodeClaimsAndNodes(n, v1.NodeClaim{
+		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+			v1.NodePoolLabelKey:            nodePool.Name,
+			corev1.LabelInstanceTypeStable: leastExpensiveInstance.Name,
+			v1.CapacityTypeLabelKey:        leastExpensiveOffering.Requirements.Get(v1.CapacityTypeLabelKey).Any(),
+			corev1.LabelTopologyZone:       leastExpensiveOffering.Requirements.Get(corev1.LabelTopologyZone).Any(),
+		}},
+		Status: v1.NodeClaimStatus{Allocatable: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("32"), corev1.ResourcePods: resource.MustParse("100"),
+		}},
+	})
+	for _, nc := range nodeClaims {
+		nc.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
+		nc.Finalizers = append(nc.Finalizers, "test/keep")
+	}
+	return nodeClaims, nodes
+}
+
+// expectComparisonReopened expects the node open again: no taint, no DisruptionReason or drain record on its
+// NodeClaim, not marked for deletion, and none of its pods on the eviction queue.
+func expectComparisonReopened(nc *v1.NodeClaim, node *corev1.Node) {
+	GinkgoHelper()
+	Expect(ExpectExists(ctx, env.Client, node).Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
+	nc = ExpectExists(ctx, env.Client, nc)
+	Expect(nc.DeletionTimestamp.IsZero()).To(BeTrue())
+	Expect(nc.StatusConditions().Get(v1.ConditionTypeDisruptionReason)).To(BeNil())
+	Expect(nc.StatusConditions().Get(v1.ConditionTypeDrained)).To(BeNil())
+	Expect(nc.Annotations).ToNot(HaveKey(v1.NodeClaimTerminationTimestampAnnotationKey))
+	Expect(cluster.Node(nc.Status.ProviderID).MarkedForDeletion()).To(BeFalse(), "marked for deletion")
+	pods := comparisonNodePods(node.Name)
+	Expect(lo.SomeBy(pods, func(p *corev1.Pod) bool { return evictionQueue.Has(p) })).To(BeFalse(), "a pod on the eviction queue")
+}
+
+// comparisonRSPod is a pod a ReplicaSet owns, created with opts.
+func comparisonRSPod(opts test.PodOptions) *corev1.Pod {
+	GinkgoHelper()
+	rs := test.ReplicaSet()
+	ExpectApplied(ctx, env.Client, rs)
+	opts.ObjectMeta.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: new(true), BlockOwnerDeletion: new(true),
+	}}
+	pod := test.Pod(opts)
+	ExpectApplied(ctx, env.Client, pod)
+	return pod
+}
+
+// comparisonNodePods are the pods bound to a node.
+func comparisonNodePods(name string) []*corev1.Pod {
+	GinkgoHelper()
+	list := &corev1.PodList{}
+	Expect(env.Client.List(ctx, list)).To(Succeed())
+	return lo.FilterMap(list.Items, func(p corev1.Pod, _ int) (*corev1.Pod, bool) { return &p, p.Spec.NodeName == name })
 }
 
 // withoutConsolidatable removes the Consolidatable condition, as on a NodeClaim whose consolidateAfter hasn't passed.
@@ -105,7 +163,7 @@ var _ = Describe("Behavior comparison", func() {
 	// emptyNode is an initialized, empty, consolidatable node of nodePool.
 	emptyNode := func() (*v1.NodeClaim, *corev1.Node) {
 		GinkgoHelper()
-		ncs, ns := consolidatableNodes(nodePool, 1)
+		ncs, ns := comparisonNodes(nodePool, 1)
 		ExpectApplied(ctx, env.Client, ncs[0], ns[0])
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, ns, ncs)
 		return ncs[0], ns[0]
@@ -117,14 +175,14 @@ var _ = Describe("Behavior comparison", func() {
 		nc, node, _ := driftedNodeClaimAndNode(np.Name, -time.Hour, nil)
 		nc.Spec.TerminationGracePeriod = &metav1.Duration{Duration: 5 * time.Minute}
 		ExpectApplied(ctx, env.Client, np, nc, node)
-		pod := rsPod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{v1.DoNotDisruptAnnotationKey: "true"}}})
+		pod := comparisonRSPod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{v1.DoNotDisruptAnnotationKey: "true"}}})
 		ExpectManualBinding(ctx, env.Client, pod, node)
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nc})
 
 		ExpectSingletonReconciled(ctx, disruptionController)
 
 		// The pod is deleted at the deadline and its ReplicaSet recreates it: the move launches a node with room for it.
-		moves := queue.GetMoves()
+		moves := steps().Moves()
 		Expect(moves).To(HaveLen(1))
 		Expect(moves[0].Launches()).To(HaveLen(1))
 		Expect(newNodeBinds(moves[0])).To(ConsistOf(pod.Name))
@@ -134,7 +192,7 @@ var _ = Describe("Behavior comparison", func() {
 	It("deletes the source a shared PDB let drain, gives up the other after the drain timeout, holds it back, and stays within limits.nodes", Label("P2.19", "P3.9", "P3.15", "P5.6", "P7.1"), func() {
 		nodePool.Spec.Limits = v1.Limits{resources.Node: resource.MustParse("3")}
 		ExpectApplied(ctx, env.Client, nodePool)
-		nodeClaims, nodes := consolidatableNodes(nodePool, 3)
+		nodeClaims, nodes := comparisonNodes(nodePool, 3)
 		// The third node takes the others' pods, and isn't a candidate itself.
 		nodes[2].Annotations = lo.Assign(nodes[2].Annotations, map[string]string{v1.DoNotDisruptAnnotationKey: "true"})
 		for i := range nodes {
@@ -154,7 +212,7 @@ var _ = Describe("Behavior comparison", func() {
 		ExpectApplied(ctx, env.Client, pdb)
 		pdbStatus(pdb, 1, 1, 2, 2)
 
-		moves := generateMoves(disruption.NewMultiNodeConsolidation(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue), disruption.WithDelay(0)))
+		moves := generateMoves(disruption.NewMultiNodeConsolidation(disruption.WithDelay(0)))
 		Expect(moves).ToNot(BeEmpty())
 		move := moves[0]
 		Expect(move.Sources()).To(HaveLen(2))
@@ -163,18 +221,18 @@ var _ = Describe("Behavior comparison", func() {
 		under := move.Sources()[0].NodeClaim
 
 		env.Clock.Step(termination.MinDrainTime)
-		ExpectQueueReconciledOnce(under)
-		Expect(move.DrainStarted()).To(BeTrue())
+		ExpectStepReconciled(under)
+		Expect(drainStarted(under)).To(BeTrue())
 		ExpectEvictionsCompleted(move)
-		ExpectQueueReconciledOnce(under)
+		ExpectStepReconciled(under)
 		// One source emptied and was deleted; the PDB holds the other's pod.
-		drained, held := lo.FilterReject(move.Sources(), func(c *disruption.Candidate, _ int) bool {
+		drained, held := lo.FilterReject(move.Sources(), func(c *planner.Candidate, _ int) bool {
 			return !ExpectExists(ctx, env.Client, c.NodeClaim).DeletionTimestamp.IsZero()
 		})
 		Expect(drained).To(HaveLen(1))
 		Expect(held).To(HaveLen(1))
-		Expect(ExpectNodePods(held[0].Node.Name)).To(HaveLen(1))
-		Expect(queue.GetMoves()).To(HaveLen(1))
+		Expect(comparisonNodePods(held[0].Node.Name)).To(HaveLen(1))
+		Expect(steps().Moves()).To(HaveLen(1))
 
 		// A pod that fits on none of the nodes goes pending while the other source drains: the NodePool is at its limit.
 		other := test.UnschedulablePod(test.PodOptions{NodeSelector: map[string]string{corev1.LabelInstanceTypeStable: mostExpensiveInstance.Name}})
@@ -182,10 +240,10 @@ var _ = Describe("Behavior comparison", func() {
 		Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(3))
 
 		env.Clock.Step(options.FromContext(ctx).DisruptionDrainTimeout + time.Second)
-		ExpectQueueReconciledOnce(under)
-		Expect(queue.GetMoves()).To(BeEmpty())
-		expectReopened(held[0].NodeClaim, held[0].Node)
-		Expect(queue.HeldBack(held[0].ProviderID())).To(BeTrue())
+		ExpectStepReconciled(under)
+		Expect(steps().Moves()).To(BeEmpty())
+		expectComparisonReopened(held[0].NodeClaim, held[0].Node)
+		Expect(steps().HeldBack(held[0].Key())).To(BeTrue())
 		// Reopening the held source doesn't take the NodePool over its limit.
 		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, other)
 		Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(3))
@@ -205,15 +263,15 @@ var _ = Describe("Behavior comparison", func() {
 			}
 		}
 		// pass runs a disruption pass and returns the moves it queued.
-		pass := func() []*disruption.Move {
+		pass := func() []*planner.Move {
 			GinkgoHelper()
 			ExpectSingletonReconciled(ctx, disruptionController)
-			return queue.GetMoves()
+			return steps().Moves()
 		}
 		// The controller doesn't call a method that has no candidates, so emptiness never sees an empty list, the only
 		// case in which it marks the cluster consolidated.
 		It("is removed by emptiness on the next pass", Label("P2.24", "P6.6"), func() {
-			ncs, ns := consolidatableNodes(nodePool, 1)
+			ncs, ns := comparisonNodes(nodePool, 1)
 			withoutConsolidatable(ncs...)
 			ExpectApplied(ctx, env.Client, ncs[0], ns[0])
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, ns, ncs)
@@ -222,12 +280,12 @@ var _ = Describe("Behavior comparison", func() {
 			markConsolidatable(ncs...)
 			moves := pass()
 			Expect(moves).To(HaveLen(1))
-			Expect(moves[0].Reason()).To(Equal(v1.DisruptionReasonEmpty))
+			Expect(moves[0].Facts.Reason).To(Equal(v1.DisruptionReasonEmpty))
 		})
 		// U-G6: single-node and multi-node consolidation mark the cluster consolidated after a pass in which another
 		// candidate gave nothing, and Consolidatable changing doesn't mark it unconsolidated.
 		It("isn't consolidated until the cluster's consolidated state expires 5 minutes later, after a pass in which another candidate gave nothing", Label("P2.24", "P5.20"), func() {
-			ncs, ns := consolidatableNodes(nodePool, 2)
+			ncs, ns := comparisonNodes(nodePool, 2)
 			// The pod on the first node fits only there, so that node can't be consolidated.
 			ns[0].Labels = lo.Assign(ns[0].Labels, map[string]string{deviceLabel: "only-here"})
 			withoutConsolidatable(ncs[1])
@@ -245,7 +303,7 @@ var _ = Describe("Behavior comparison", func() {
 			env.Clock.Step(15 * time.Second)
 			moves := pass()
 			Expect(moves).To(HaveLen(1))
-			Expect(moves[0].Reason()).To(Equal(v1.DisruptionReasonUnderutilized))
+			Expect(moves[0].Facts.Reason).To(Equal(v1.DisruptionReasonUnderutilized))
 			Expect(moves[0].Sources()[0].Node.Name).To(Equal(ns[1].Name))
 		})
 	})
@@ -279,25 +337,25 @@ var _ = Describe("Behavior comparison", func() {
 		ExpectPodsStateUpdated(pod)
 
 		ExpectSingletonReconciled(ctx, disruptionController)
-		moves := queue.GetMoves()
+		moves := steps().Moves()
 		Expect(moves).To(HaveLen(1))
 		move := moves[0]
-		Expect(move.Reason()).To(Equal(v1.DisruptionReasonDrifted))
+		Expect(move.Facts.Reason).To(Equal(v1.DisruptionReasonDrifted))
 		Expect(move.Launches()).To(HaveLen(1))
 		replacement := move.Launches()[0].Name
-		ExpectMakeNewNodeClaimsReady(ctx, env.Client, env.Clock, cluster, cloudProvider, move)
+		ExpectMakeMoveLaunchesReady(ctx, env.Client, env.Clock, cluster, cloudProvider, move)
 		env.Clock.Step(termination.MinDrainTime)
-		ExpectQueueReconciledOnce(sourceNC)
-		Expect(move.DrainStarted()).To(BeTrue())
+		ExpectStepReconciled(sourceNC)
+		Expect(drainStarted(sourceNC)).To(BeTrue())
 		// A PDB now holds the source's pod for longer than the drain timeout.
 		pdb := test.PodDisruptionBudget(test.PDBOptions{Labels: map[string]string{"app": "held"}, MaxUnavailable: fromInt(1)})
 		ExpectApplied(ctx, env.Client, pdb)
 		pdbStatus(pdb, 0, 0, 1, 1)
 		ExpectEvictionsCompleted(move)
 		env.Clock.Step(options.FromContext(ctx).DisruptionDrainTimeout + time.Second)
-		ExpectQueueReconciledOnce(sourceNC)
-		Expect(queue.GetMoves()).To(BeEmpty())
-		expectReopened(sourceNC, source)
+		ExpectStepReconciled(sourceNC)
+		Expect(steps().Moves()).To(BeEmpty())
+		expectComparisonReopened(sourceNC, source)
 		// The reopened source is active again beside its replacement: two NodeClaims for one replica.
 		ExpectStateNodePoolCount(cluster, static.Name, 2, 0, 0)
 
@@ -325,9 +383,9 @@ var _ = Describe("Behavior comparison", func() {
 			emptyNode()
 
 			ExpectSingletonReconciled(ctx, disruptionController)
-			moves := queue.GetMoves()
+			moves := steps().Moves()
 			Expect(moves).To(HaveLen(1))
-			Expect(moves[0].Reason()).To(Equal(v1.DisruptionReasonEmpty))
+			Expect(moves[0].Facts.Reason).To(Equal(v1.DisruptionReasonEmpty))
 		})
 		It("freezes an empty node with a budget of 0 whose empty reasons list a Go client sent, since the API server defaults it", Label("P3.20"), func() {
 			nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "0", Reasons: []v1.DisruptionReason{}}}
@@ -337,7 +395,7 @@ var _ = Describe("Behavior comparison", func() {
 			emptyNode()
 
 			ExpectSingletonReconciled(ctx, disruptionController)
-			Expect(queue.GetMoves()).To(BeEmpty())
+			Expect(steps().Moves()).To(BeEmpty())
 		})
 		It("doesn't remove an empty node when a budget for Drifted only has a cron that doesn't parse, beside a valid Empty budget", Label("P3.22", "P7.14"), func() {
 			nodePool.Spec.Disruption.Budgets = []v1.Budget{
@@ -349,25 +407,25 @@ var _ = Describe("Behavior comparison", func() {
 
 			ExpectSingletonReconciled(ctx, disruptionController)
 			// The broken budget fails closed for every reason, Empty included.
-			Expect(queue.GetMoves()).To(BeEmpty())
+			Expect(steps().Moves()).To(BeEmpty())
 		})
 	})
 
 	// behavior_comparison.md section 5, item 11.
 	It("removes a source without evicting its pod that tolerates the disrupted taint", Label("P3.14", "P3.15"), func() {
-		nodeClaims, nodes := consolidatableNodes(nodePool, 2)
+		nodeClaims, nodes := comparisonNodes(nodePool, 2)
 		for i := range nodes {
 			ExpectApplied(ctx, env.Client, nodeClaims[i], nodes[i])
 		}
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
 		ExpectPodsStateUpdated(bindPodTo(nodes[0], nil), bindPodTo(nodes[0], nil), bindPodTo(nodes[0], nil))
 		moved := bindPodTo(nodes[1], nil)
-		tolerating := rsPod(test.PodOptions{Tolerations: []corev1.Toleration{{Key: v1.DisruptedTaintKey, Operator: corev1.TolerationOpExists}}})
+		tolerating := comparisonRSPod(test.PodOptions{Tolerations: []corev1.Toleration{{Key: v1.DisruptedTaintKey, Operator: corev1.TolerationOpExists}}})
 		ExpectManualBinding(ctx, env.Client, tolerating, nodes[1])
 		ExpectPodsStateUpdated(moved, tolerating)
 
 		ExpectSingletonReconciled(ctx, disruptionController)
-		moves := queue.GetMoves()
+		moves := steps().Moves()
 		Expect(moves).To(HaveLen(1))
 		move := moves[0]
 		Expect(move.Sources()).To(HaveLen(1))
@@ -375,12 +433,12 @@ var _ = Describe("Behavior comparison", func() {
 		sourceNC := move.Sources()[0].NodeClaim
 
 		env.Clock.Step(termination.MinDrainTime)
-		ExpectQueueReconciledOnce(sourceNC)
-		Expect(move.DrainStarted()).To(BeTrue())
+		ExpectStepReconciled(sourceNC)
+		Expect(drainStarted(sourceNC)).To(BeTrue())
 		Expect(evictionQueue.Has(moved)).To(BeTrue())
 		Expect(evictionQueue.Has(tolerating)).To(BeFalse())
-		ExpectQueueReconciled(sourceNC)
-		Expect(queue.GetMoves()).To(BeEmpty())
+		ExpectStepsReconciled(sourceNC)
+		Expect(steps().Moves()).To(BeEmpty())
 		// The source is deleted with the tolerating pod still on it; it stays until the instance terminates.
 		Expect(ExpectExists(ctx, env.Client, sourceNC).DeletionTimestamp.IsZero()).To(BeFalse())
 		stored := ExpectExists(ctx, env.Client, tolerating)
@@ -390,14 +448,14 @@ var _ = Describe("Behavior comparison", func() {
 
 	// behavior_comparison.md section 5, item 12.
 	Context("Legacy repair", func() {
-		var controller *disruption.Controller
 		BeforeEach(func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{LegacyNodeRepair: new(true), FeatureGates: test.FeatureGates{NodeRepair: new(true)}}))
-			cloudProvider.RepairPolicy = []cloudprovider.RepairPolicy{
+			useRepairPolicies([]cloudprovider.RepairPolicy{
 				{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, Action: cloudprovider.ReplaceNode},
-			}
-			controller = newController(env.Client, prov, queue, false,
-				disruption.NewLegacyRepair(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)))
+			})
+			// Legacy repair runs alone, so the specs see its moves only.
+			disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, nodePoolBackoff, clusterCost,
+				disruption.WithExecutor(newExecutor()), disruption.WithRounds(planner.Rounds{First: []planner.Method{disruption.NewLegacyRepair(cloudProvider, env.Clock)}}))
 		})
 		// unhealthy makes an initialized node with labels, unhealthy since now.
 		unhealthy := func(labels map[string]string) (*v1.NodeClaim, *corev1.Node) {
@@ -417,10 +475,10 @@ var _ = Describe("Behavior comparison", func() {
 			return map[string]string{v1.NodePoolLabelKey: nodePool.Name, v1.CapacityTypeLabelKey: v1.CapacityTypeOnDemand, corev1.LabelTopologyZone: "test-zone-1a"}
 		}
 		deleting := func(nc *v1.NodeClaim) bool { return !ExpectExists(ctx, env.Client, nc).DeletionTimestamp.IsZero() }
-		pass := func() []*disruption.Move {
+		pass := func() []*planner.Move {
 			GinkgoHelper()
-			ExpectSingletonReconciled(ctx, controller)
-			return queue.GetMoves()
+			ExpectSingletonReconciled(ctx, disruptionController)
+			return steps().Moves()
 		}
 		It("leaves an unhealthy node whose pod has nowhere to go", Label("P2.30", "P3.10"), func() {
 			nc, n := unhealthy(poolLabels())
@@ -447,7 +505,7 @@ var _ = Describe("Behavior comparison", func() {
 			env.Clock.Step(time.Minute)
 			moves := pass()
 			Expect(moves).To(HaveLen(1))
-			Expect(moves[0].Reason()).To(Equal(v1.DisruptionReasonUnhealthy))
+			Expect(moves[0].Facts.Reason).To(Equal(v1.DisruptionReasonUnhealthy))
 		})
 	})
 
@@ -455,7 +513,7 @@ var _ = Describe("Behavior comparison", func() {
 	It("lets an eviction already sent go through after the move reopens the node", Label("P7.19"), func() {
 		hold := &evictionHoldClient{Client: env.Client, release: make(chan struct{})}
 		*evictionQueue = lo.FromPtr(terminator.NewQueue(env.Clock, hold, recorder))
-		nodeClaims, nodes := consolidatableNodes(nodePool, 2)
+		nodeClaims, nodes := comparisonNodes(nodePool, 2)
 		for i := range nodes {
 			ExpectApplied(ctx, env.Client, nodeClaims[i], nodes[i])
 		}
@@ -465,14 +523,14 @@ var _ = Describe("Behavior comparison", func() {
 		ExpectPodsStateUpdated(moved)
 
 		ExpectSingletonReconciled(ctx, disruptionController)
-		moves := queue.GetMoves()
+		moves := steps().Moves()
 		Expect(moves).To(HaveLen(1))
 		move := moves[0]
 		source, sourceNC := move.Sources()[0].Node, move.Sources()[0].NodeClaim
 		Expect(source.Name).To(Equal(nodes[1].Name))
 		env.Clock.Step(termination.MinDrainTime)
-		ExpectQueueReconciledOnce(sourceNC)
-		Expect(move.DrainStarted()).To(BeTrue())
+		ExpectStepReconciled(sourceNC)
+		Expect(drainStarted(sourceNC)).To(BeTrue())
 		Expect(evictionQueue.Has(moved)).To(BeTrue())
 
 		// The eviction queue has sent the pod's eviction, and the API server hasn't answered yet.
@@ -487,14 +545,14 @@ var _ = Describe("Behavior comparison", func() {
 		blocked := test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{v1.DoNotDisruptAnnotationKey: "true"}}})
 		ExpectApplied(ctx, env.Client, blocked)
 		ExpectManualBinding(ctx, env.Client, blocked, source)
-		ExpectQueueReconciledOnce(sourceNC)
-		Expect(queue.GetMoves()).To(BeEmpty())
+		ExpectStepReconciled(sourceNC)
+		Expect(steps().Moves()).To(BeEmpty())
 		Expect(evictionQueue.Has(moved)).To(BeFalse())
 
 		close(hold.release)
 		Expect(<-done).To(Succeed())
 		// The node stays, open, and the pod was evicted anyway.
-		expectReopened(sourceNC, source)
+		expectComparisonReopened(sourceNC, source)
 		Expect(ExpectExists(ctx, env.Client, moved).DeletionTimestamp.IsZero()).To(BeFalse())
 	})
 })

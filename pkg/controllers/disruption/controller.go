@@ -21,7 +21,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
-	"strings"
+	"slices"
 	"sync"
 	"time"
 
@@ -29,12 +29,9 @@ import (
 	"github.com/awslabs/operatorpkg/reconciler"
 	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/awslabs/operatorpkg/singleton"
-
-	"github.com/google/uuid"
 	"github.com/samber/lo"
 	"go.uber.org/multierr"
 	"k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/clock"
 	controllerruntime "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -48,7 +45,6 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
-	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/state/cost"
@@ -57,21 +53,21 @@ import (
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 )
 
+// Controller is the disruption controller: each pass, it cleans up after moves a restart or failure left behind, and
+// runs the planner pass over the methods' rounds (NewRounds).
 type Controller struct {
-	queue         *Queue
 	kubeClient    client.Client
 	cluster       *state.Cluster
 	provisioner   *provisioning.Provisioner
 	recorder      events.Recorder
 	clock         clock.Clock
 	cloudProvider cloudprovider.CloudProvider
-	clusterCost   *cost.ClusterCost
-	methods       []Method
+	driftBackoff  *DriftBackoff
 	mu            sync.Mutex
 	lastRun       map[string]time.Time
 
-	// The planner pass: the ported methods' rounds, run on executor, which the provisioner shares; memory keeps each
-	// method's resume point and "found nothing" between passes.
+	// The planner pass: the methods' rounds, run on executor, which the provisioner shares; memory keeps each method's
+	// resume point and "found nothing" between passes.
 	executor *planner.Executor
 	rounds   planner.Rounds
 	memory   *planner.Memory
@@ -82,18 +78,9 @@ type Controller struct {
 const pollingPeriod = 10 * time.Second
 
 type ControllerOptions struct {
-	methods  []Method
 	rounds   *planner.Rounds
 	executor *planner.Executor
 	opts     *planner.Options
-}
-
-// WithMethods replaces the methods not yet ported to the planner, which run on upstream's path after the planner pass
-// and only when it started nothing.
-func WithMethods(methods ...Method) option.Function[ControllerOptions] {
-	return func(o *ControllerOptions) {
-		o.methods = methods
-	}
 }
 
 // WithRounds replaces the planner pass's methods (NewRounds).
@@ -112,10 +99,11 @@ func WithPlannerOptions(opts planner.Options) option.Function[ControllerOptions]
 	return func(o *ControllerOptions) { o.opts = &opts }
 }
 
+// NewController builds the disruption controller. backoff is the NodePools' drift back-off.
 func NewController(ctx context.Context, clk clock.Clock, kubeClient client.Client, provisioner *provisioning.Provisioner,
-	cp cloudprovider.CloudProvider, recorder events.Recorder, cluster *state.Cluster, queue *Queue, clusterCost *cost.ClusterCost, opts ...option.Function[ControllerOptions]) *Controller {
-
-	o := option.Resolve(append([]option.Function[ControllerOptions]{WithMethods(NewMethods(ctx, clk, cluster, kubeClient, provisioner, cp, recorder, queue)...)}, opts...)...)
+	cp cloudprovider.CloudProvider, recorder events.Recorder, cluster *state.Cluster, backoff *nodepoolbackoff.State, clusterCost *cost.ClusterCost,
+	opts ...option.Function[ControllerOptions]) *Controller {
+	o := option.Resolve(opts...)
 	if o.executor == nil {
 		c := planner.Clients{Cluster: cluster, KubeClient: kubeClient, CloudProvider: cp, ClusterCost: clusterCost, Provisioner: provisioner, Clock: clk,
 			Terminator: terminator.NewTerminator(clk, kubeClient, terminator.NewQueue(clk, kubeClient, recorder), recorder)}
@@ -123,56 +111,18 @@ func NewController(ctx context.Context, clk clock.Clock, kubeClient client.Clien
 	}
 	return &Controller{
 		executor:      o.executor,
-		rounds:        lo.FromPtrOr(o.rounds, NewRounds(cluster, queue.backoff)),
+		rounds:        lo.FromPtrOr(o.rounds, NewRounds(ctx, cluster, kubeClient, clk, cp, backoff)),
 		memory:        planner.NewMemory(),
 		opts:          lo.FromPtrOr(o.opts, planner.DefaultOptions()),
-		queue:         queue,
 		clock:         clk,
 		kubeClient:    kubeClient,
 		cluster:       cluster,
 		provisioner:   provisioner,
 		recorder:      recorder,
 		cloudProvider: cp,
-		clusterCost:   clusterCost,
+		driftBackoff:  NewDriftBackoff(backoff),
 		lastRun:       map[string]time.Time{},
-		methods:       o.methods,
 	}
-}
-
-// NewRounds are the methods ported to the planner, in the rounds they generate in. The first round's moves start
-// executing as soon as it is generated; the second round generates meanwhile, against what the first leaves.
-// Drift and static drift share the NodePools' drift back-off, backoff. methodOpts apply to emptiness and the
-// consolidation methods.
-func NewRounds(cluster *state.Cluster, backoff *nodepoolbackoff.State, methodOpts ...option.Function[MethodOptions]) planner.Rounds {
-	driftBackoff := NewDriftBackoff(backoff)
-	return planner.Rounds{First: []planner.Method{
-		// Replace the drifted nodes of static NodePools,
-		NewStaticDrift(driftBackoff),
-		// and those of other NodePools.
-		NewDrift(driftBackoff),
-		// Delete empty nodes across all consolidation policies (WhenEmpty, WhenEmptyOrUnderutilized, Balanced).
-		NewEmptiness(cluster, methodOpts...),
-	}, Second: []planner.Method{
-		// Consolidate several nodes at once, to reduce pod churn,
-		NewMultiNodeConsolidation(methodOpts...),
-		// then one at a time,
-		NewSingleNodeConsolidation(methodOpts...),
-		// and pairs that multi-node's prefixes miss.
-		NewPairConsolidation(methodOpts...),
-	}}
-}
-
-// NewMethods are the methods not yet ported to the planner, which run on upstream's path.
-func NewMethods(ctx context.Context, clk clock.Clock, cluster *state.Cluster, kubeClient client.Client, provisioner *provisioning.Provisioner, cp cloudprovider.CloudProvider, recorder events.Recorder, queue *Queue) []Method {
-	c := MakeConsolidation(clk, cluster, kubeClient, provisioner, cp, recorder, queue)
-	methods := []Method{}
-	// Repair runs first: fixing a fault outranks any discretionary rebalance. Do not register the method while the
-	// feature gate is disabled, since candidate construction performs cluster-wide API and scheduling work.
-	// --legacy-node-repair runs the legacy node.health controller in place of this method.
-	if options.FromContext(ctx).FeatureGates.NodeRepair && !options.FromContext(ctx).LegacyNodeRepair {
-		methods = append(methods, NewRepair(c))
-	}
-	return methods
 }
 
 // Executor is the executor the planner pass runs its moves on.
@@ -198,7 +148,6 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 	c.recordRun("disruption-loop")
 
 	// Log if there are any budgets that are misconfigured that weren't caught by validation.
-	// Only validate the first reason, since CEL validation will catch invalid disruption reasons
 	c.logInvalidBudgets(ctx)
 
 	// We need to ensure that our internal cluster state mechanism is synced before we proceed
@@ -210,14 +159,14 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 
 	// Karpenter taints nodes with a karpenter.sh/disruption taint as part of the disruption process while it progresses in memory.
 	// If Karpenter restarts or fails with an error during a disruption action, some nodes can be left tainted.
-	// Idempotently remove this taint from candidates that are not in the orchestration queue before continuing.
-	// Reboot bypasses the queue, so preserve its DisruptionReason during drain.
+	// Idempotently remove this taint from nodes that no move in flight owns before continuing. Reboot hands the node
+	// to the reboot controller, so its DisruptionReason is kept during its drain.
 	steps := c.executor.Steps()
 	steps.StartPass()
-	outdatedNodes := lo.Reject(c.cluster.DeepCopyNodes(), func(s *state.StateNode, _ int) bool {
-		return c.queue.HasAny(s.ProviderID()) || steps.HasAny(planner.NodeKey(s)) || s.MarkedForDeletion() || s.RebootInProgress()
+	outdatedNodes := lo.Reject(c.cluster.ListNodes(), func(s *state.StateNode, _ int) bool {
+		return steps.HasAny(planner.NodeKey(s)) || s.MarkedForDeletion() || s.RebootInProgress()
 	})
-	// A planner drain a restart interrupted goes on if the node is still closed (draining); it is reopened otherwise.
+	// A drain a restart interrupted goes on if the node is still closed (draining); it is reopened otherwise.
 	resumed, outdatedNodes := lo.FilterReject(outdatedNodes, func(s *state.StateNode, _ int) bool { return planner.Draining(s) })
 	steps.Resume(ctx, resumed...)
 	if err := state.RequireNoScheduleTaint(ctx, c.kubeClient, false, outdatedNodes...); err != nil {
@@ -242,9 +191,8 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 		return reconciler.Result{RequeueAfter: time.Second}, nil
 	}
 
-	NewDriftBackoff(c.queue.backoff).ClearUndrifted(ctx, c.cluster)
+	c.driftBackoff.ClearUndrifted(ctx, c.cluster)
 
-	// The planner pass runs the ported methods' moves.
 	res, err := planner.NewPass(c.executor.Reader(), c.recorder, c.memory).Run(ctx, c.executor, c.rounds, c.opts)
 	if err == nil && len(res.Failed) > 0 {
 		err = fmt.Errorf("disrupting candidates, %w", multierr.Combine(lo.Values(res.Failed)...))
@@ -258,80 +206,8 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 	if len(res.Started) > 0 {
 		return reconciler.Result{RequeueAfter: singleton.RequeueImmediately}, nil
 	}
-
-	// The methods not yet ported run on upstream's path when the planner pass started nothing. We'll only let one
-	// method perform an action.
-	for _, m := range c.methods {
-		c.recordRun(fmt.Sprintf("%T", m))
-		success, err := c.disrupt(ctx, m)
-		if err != nil {
-			if errors.IsConflict(err) {
-				return reconciler.Result{Requeue: true}, nil
-			}
-			return reconciler.Result{}, serrors.Wrap(fmt.Errorf("disrupting, %w", err), "reason", strings.ToLower(string(m.Reason())))
-		}
-		if success {
-			return reconciler.Result{RequeueAfter: singleton.RequeueImmediately}, nil
-		}
-	}
-
-	// All methods did nothing, so return nothing to do
+	// Nothing started, so there is nothing to do until the next poll.
 	return reconciler.Result{RequeueAfter: pollingPeriod}, nil
-}
-
-func (c *Controller) disrupt(ctx context.Context, disruption Method) (bool, error) {
-	defer metrics.Measure(EvaluationDurationSeconds, map[string]string{
-		metrics.ReasonLabel:    strings.ToLower(string(disruption.Reason())),
-		ConsolidationTypeLabel: disruption.ConsolidationType(),
-	})()
-	candidates, nodePoolTotals, err := GetCandidatesWithTotals(ctx, c.cluster, c.kubeClient, c.recorder, c.clock, c.cloudProvider, disruption.ShouldDisrupt, disruption.Class(), c.queue, c.clusterCost)
-	if err != nil {
-		return false, fmt.Errorf("determining candidates, %w", err)
-	}
-	EligibleNodes.Set(float64(len(candidates)), map[string]string{
-		metrics.ReasonLabel: strings.ToLower(string(disruption.Reason())),
-	})
-
-	// If there are no candidates, move to the next disruption
-	if len(candidates) == 0 {
-		return false, nil
-	}
-	// Pass precomputed NodePool totals to consolidation methods for balanced scoring
-	if setter, ok := disruption.(NodePoolTotalsSetter); ok {
-		setter.SetNodePoolTotals(nodePoolTotals)
-	}
-	disruptionBudgetMapping, err := BuildDisruptionBudgetMapping(ctx, c.cluster, c.clock, c.kubeClient, c.cloudProvider, c.recorder, disruption.Reason())
-	if err != nil {
-		return false, fmt.Errorf("building disruption budgets, %w", err)
-	}
-	// Determine the disruption action
-	cmds, err := disruption.ComputeCommands(ctx, disruptionBudgetMapping, candidates...)
-	if err != nil {
-		return false, fmt.Errorf("computing disruption decision, %w", err)
-	}
-	cmds = lo.Filter(cmds, func(c Command, _ int) bool { return c.Decision() != NoOpDecision })
-	if len(cmds) == 0 {
-		return false, nil
-	}
-
-	errs := make([]error, len(cmds))
-	workqueue.ParallelizeUntil(ctx, len(cmds), len(cmds), func(i int) {
-		cmd := cmds[i]
-
-		// Assign common fields
-		cmd.CreationTimestamp = c.clock.Now()
-		cmd.ID = uuid.New()
-		cmd.Method = disruption
-
-		// Attempt to disrupt
-		if err := c.queue.StartCommand(ctx, &cmd); err != nil {
-			errs[i] = fmt.Errorf("disrupting candidates, %w", err)
-		}
-	})
-	if err = multierr.Combine(errs...); err != nil {
-		return false, fmt.Errorf("disrupting candidates, %w", err)
-	}
-	return true, nil
 }
 
 func (c *Controller) recordRun(s string) {
@@ -351,18 +227,19 @@ func (c *Controller) logAbnormalRuns(ctx context.Context) {
 	}
 }
 
-// logInvalidBudgets will log if there are any invalid schedules detected
+// logInvalidBudgets logs the NodePools whose budgets for a method's reason don't parse.
 func (c *Controller) logInvalidBudgets(ctx context.Context) {
 	nps, err := nodepoolutils.ListManaged(ctx, c.kubeClient, c.cloudProvider)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "failed listing nodepools")
 		return
 	}
+	reasons := lo.Uniq(lo.Map(slices.Concat(c.rounds.First, c.rounds.Second), func(m planner.Method, _ int) v1.DisruptionReason { return m.Facts().Budget() }))
 	var buf bytes.Buffer
 	for _, np := range nps {
 		// Use a dummy value of 100 since we only care if this errors.
-		for _, method := range c.methods {
-			if _, err := np.GetAllowedDisruptionsByReason(c.clock, 100, method.Reason()); err != nil {
+		for _, reason := range reasons {
+			if _, err := np.GetAllowedDisruptionsByReason(c.clock, 100, reason); err != nil {
 				fmt.Fprintf(&buf, "invalid disruption budgets in nodepool %s, %s", np.Name, err)
 				break // Prevent duplicate error message
 			}

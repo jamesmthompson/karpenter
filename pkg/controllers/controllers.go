@@ -44,7 +44,6 @@ import (
 	metricsnodepool "sigs.k8s.io/karpenter/pkg/controllers/metrics/nodepool"
 	metricspod "sigs.k8s.io/karpenter/pkg/controllers/metrics/pod"
 	nodehydration "sigs.k8s.io/karpenter/pkg/controllers/node/hydration"
-	"sigs.k8s.io/karpenter/pkg/controllers/node/legacyrepair"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	nodeclaimconsistency "sigs.k8s.io/karpenter/pkg/controllers/nodeclaim/consistency"
@@ -124,12 +123,11 @@ func NewControllers(
 	p := provisioning.NewProvisioner(kubeClient, recorder, cloudProvider, cluster, clock, deviceAllocationController, virtualPodCache, predictionStore)
 	evictionQueue := terminator.NewQueue(clock, kubeClient, recorder)
 	driftBackoff := nodepoolbackoff.NewState(clock)
-	disruptionQueue := disruption.NewQueue(kubeClient, recorder, cluster, clock, p, driftBackoff)
 	npState := nodepoolhealth.NewState()
 	clusterCost := cost.NewClusterCost(ctx, cloudProvider, kubeClient)
 	// Provisioning and disruption are two copies of one planner, sharing its executor: the provisioner acts on each
 	// batch's simulation as a move with no sources, which the executor starts at once, and the disruption controller's
-	// pass runs the ported methods' moves. The pass's options can be overridden with PLANNER_* environment variables
+	// pass runs every method's moves. The pass's options can be overridden with PLANNER_* environment variables
 	// (planner.OptionsFromEnv); an invalid value stops startup, as other invalid configuration does.
 	plannerOpts := lo.Must(planner.OptionsFromEnv(planner.DefaultOptions()))
 	log.FromContext(ctx).Info("starting the planner", plannerOpts.LogValues()...)
@@ -137,8 +135,8 @@ func NewControllers(
 		Terminator: terminator.NewTerminator(clock, kubeClient, evictionQueue, recorder), Provisioner: p, Clock: clock}
 	executor := planner.Install(plannerClients, recorder)
 	controllers := []controller.Controller{
-		p, evictionQueue, disruptionQueue, executor.Steps(),
-		disruption.NewController(ctx, clock, kubeClient, p, cloudProvider, recorder, cluster, disruptionQueue, clusterCost,
+		p, evictionQueue, executor.Steps(),
+		disruption.NewController(ctx, clock, kubeClient, p, cloudProvider, recorder, cluster, driftBackoff, clusterCost,
 			disruption.WithExecutor(executor), disruption.WithPlannerOptions(plannerOpts)),
 		provisioning.NewPodController(kubeClient, p, cluster),
 		provisioning.NewNodeController(kubeClient, p),
@@ -196,11 +194,8 @@ func NewControllers(
 	// The reboot controller only acts on NodeClaims with a committed reboot, so it always runs: a reboot already in flight
 	// finishes even if node repair is disabled or the provider stops selecting reboot.
 	controllers = append(controllers, nodeclaimreboot.NewController(clock, kubeClient, cloudProvider, terminator.NewTerminator(clock, kubeClient, evictionQueue, recorder), recorder))
-	// The repair disruption method is registered in the disruption controller. --legacy-node-repair instead runs the
-	// legacy node.health controller.
-	if len(cloudProvider.RepairPolicies()) != 0 && options.FromContext(ctx).FeatureGates.NodeRepair && options.FromContext(ctx).LegacyNodeRepair {
-		controllers = append(controllers, legacyrepair.NewController(kubeClient, cloudProvider, clock, recorder))
-	}
+	// Node repair, and legacy node repair under --legacy-node-repair, are disruption methods: their moves go through
+	// the disruption controller's executor (disruption.NewRounds).
 	if options.FromContext(ctx).FeatureGates.StaticCapacity {
 		controllers = append(controllers, staticprovisioning.NewController(kubeClient, cluster, recorder, cloudProvider, p, clock, deviceAllocationController, virtualPodCache))
 		controllers = append(controllers, staticdeprovisioning.NewController(kubeClient, cluster, cloudProvider, clock, recorder))

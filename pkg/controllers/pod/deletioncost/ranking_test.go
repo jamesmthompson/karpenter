@@ -33,7 +33,6 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
-	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/pod/deletioncost"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
@@ -558,7 +557,7 @@ var _ = Describe("Ranking", func() {
 			ExpectApplied(ctx, env.Client, podActive, podStatic)
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{nodeActive, nodeStatic}, []*v1.NodeClaim{ncActive, ncStatic})
 
-			nodePoolMap, nodePoolToInstanceTypesMap, err := disruption.BuildNodePoolMap(ctx, env.Client, cloudProvider)
+			nodePoolMap, nodePoolToInstanceTypesMap, err := deletioncost.BuildNodePoolMap(ctx, env.Client, cloudProvider)
 			Expect(err).ToNot(HaveOccurred())
 			staticPool := &v1.NodePool{
 				ObjectMeta: metav1.ObjectMeta{Name: staticName},

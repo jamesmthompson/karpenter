@@ -86,6 +86,12 @@ type Finisher interface {
 	Finished(ctx context.Context, m *Move, o Outcome)
 }
 
+// Reporter is implemented by a method that reports more about a source as its disruption is carried out (repair's
+// per-condition metric): the steps call it where they count the source disrupted.
+type Reporter interface {
+	Disrupted(m *Move, c *Candidate)
+}
+
 // Outcome is what became of a move.
 type Outcome string
 

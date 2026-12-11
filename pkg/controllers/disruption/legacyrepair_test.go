@@ -29,20 +29,21 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/termination"
+	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
 
-// checkNames are the names of the checks in a move's predicate.
-func checkNames(m *disruption.Move) []string {
-	return lo.Map(m.Predicate, func(c disruption.Check, _ int) string { return c.Name })
+// legacyCheckNames are the names of a move's checks.
+func legacyCheckNames(m *planner.Move) []string {
+	return lo.Map(m.Checks(), func(c planner.Check, _ int) string { return c.Name })
 }
 
 var _ = Describe("Legacy repair", func() {
 	var nodePool *v1.NodePool
-	var controller *disruption.Controller
 
 	labels := func() map[string]string {
 		return map[string]string{v1.NodePoolLabelKey: nodePool.Name, v1.CapacityTypeLabelKey: v1.CapacityTypeOnDemand, corev1.LabelTopologyZone: "test-zone-1a"}
@@ -66,30 +67,53 @@ var _ = Describe("Legacy repair", func() {
 	deleting := func(nc *v1.NodeClaim) bool {
 		return !ExpectExists(ctx, env.Client, nc).DeletionTimestamp.IsZero()
 	}
-	// run runs a pass of legacy repair, and the queue for every move it started.
-	run := func() []*disruption.Move {
-		ExpectSingletonReconciled(ctx, controller)
-		moves := queue.GetMoves()
+	// drainStarted reports whether a move's drain of the NodeClaim has started: its deadline is stamped.
+	legacyDrainStarted := func(nc *v1.NodeClaim) bool {
+		_, ok := ExpectExists(ctx, env.Client, nc).Annotations[v1.NodeClaimTerminationTimestampAnnotationKey]
+		return ok
+	}
+	// run runs a pass of legacy repair, and carries out every move it started: until its drain starts, the clock
+	// steps past MinDrainTime; once it has, the drain's evictions complete, at that time.
+	run := func() []*planner.Move {
+		ExpectSingletonReconciled(ctx, disruptionController)
+		moves := steps().Moves()
 		for _, m := range moves {
-			ExpectQueueReconciled(m.Sources()[0].NodeClaim)
+			nc := m.Sources()[0].NodeClaim
+			for range 20 {
+				ExpectStepReconciled(nc)
+				if moveFor(nc) == nil {
+					break
+				}
+				if !legacyDrainStarted(nc) {
+					env.Clock.Step(termination.MinDrainTime)
+					continue
+				}
+				ExpectEvictionsCompleted(m)
+			}
+			Expect(moveFor(nc)).To(BeNil())
 		}
 		return moves
 	}
 
 	BeforeEach(func() {
 		ctx = options.ToContext(ctx, test.Options(test.OptionsFields{LegacyNodeRepair: new(true), FeatureGates: test.FeatureGates{NodeRepair: new(true)}}))
-		cloudProvider.RepairPolicy = []cloudprovider.RepairPolicy{
+		useRepairPolicies([]cloudprovider.RepairPolicy{
 			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, Action: cloudprovider.ReplaceNode},
-		}
+		})
 		nodePool = test.NodePool(v1.NodePool{Spec: v1.NodePoolSpec{Disruption: v1.Disruption{Budgets: []v1.Budget{{Nodes: "100%"}}}}})
 		ExpectApplied(ctx, env.Client, nodePool)
-		controller = newController(env.Client, prov, queue, false,
-			disruption.NewLegacyRepair(disruption.MakeConsolidation(env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue)))
+		// Legacy repair runs alone, so the specs see its moves only (no emptiness of the healthy nodes).
+		disruptionController = disruption.NewController(ctx, env.Clock, env.Client, prov, cloudProvider, recorder, cluster, nodePoolBackoff, clusterCost,
+			disruption.WithExecutor(newExecutor()), disruption.WithRounds(planner.Rounds{First: []planner.Method{disruption.NewLegacyRepair(cloudProvider, env.Clock)}}))
 	})
 
 	It("is the repair method --legacy-node-repair registers", Label("P3.17"), func() {
-		methods := disruption.NewMethods(ctx, env.Clock, cluster, env.Client, prov, cloudProvider, recorder, queue, clusterCost)
-		Expect(methods[0]).To(BeAssignableToTypeOf(&disruption.LegacyRepair{}))
+		rounds := newRounds()
+		Expect(rounds.First[0]).To(BeAssignableToTypeOf(&disruption.LegacyRepair{}))
+		Expect(lo.ContainsBy(append(rounds.First, rounds.Second...), func(m planner.Method) bool {
+			_, ok := m.(*disruption.Repair)
+			return ok
+		})).To(BeFalse())
 	})
 	It("deletes a node unhealthy past its toleration as a move, draining it at once", Label("P2.30", "P3.17"), func() {
 		nc, n := node(true)
@@ -97,11 +121,11 @@ var _ = Describe("Legacy repair", func() {
 		env.Clock.Step(31 * time.Minute)
 		moves := run()
 		Expect(moves).To(HaveLen(1))
-		Expect(moves[0].Reason()).To(Equal(v1.DisruptionReasonUnhealthy))
-		Expect(moves[0].TerminateFirstReason).To(Equal(disruption.TerminateFirstLegacyRepair))
+		Expect(moves[0].Facts.Reason).To(Equal(v1.DisruptionReasonUnhealthy))
+		Expect(moves[0].TerminateFirst).To(Equal(planner.TerminateFirstLegacyRepair))
 		// Its pod needs a node provisioning would launch, so the move plans one, and its required checks are there.
 		Expect(moves[0].Refills).To(HaveLen(1))
-		Expect(checkNames(moves[0])).To(ContainElements(disruption.CheckSources, disruption.CheckBudget, disruption.CheckDestinations, disruption.CheckEmpty, disruption.CheckBreaker))
+		Expect(legacyCheckNames(moves[0])).To(ContainElements(planner.CheckSources, planner.CheckBudget, planner.CheckDestinations, planner.CheckEmpty, disruption.CheckBreaker))
 
 		Expect(deleting(nc)).To(BeTrue())
 		nc = ExpectExists(ctx, env.Client, nc)
