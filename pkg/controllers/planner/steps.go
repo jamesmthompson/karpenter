@@ -254,15 +254,16 @@ func (s *Steps) yieldNextPass(sources []*Candidate) {
 	}
 }
 
-// maxRetryDuration bounds the wait for a move's launches: 80 ms per source in flight, between 10 minutes and an hour.
+// maxRetryDuration bounds the wait for a move's launches: 80 ms per move in flight, between 10 minutes and an hour.
+// It counts moves, as upstream documents, not their sources (P7.11): one 100-node move is one move.
 func (s *Steps) maxRetryDuration() time.Duration {
 	s.mu.RLock()
-	n := len(s.byKey)
+	n := len(s.byName)
 	s.mu.RUnlock()
 	return RetryDurationFor(n)
 }
 
-// RetryDurationFor is how long a move waits for its launches with n sources in flight (maxRetryDuration).
+// RetryDurationFor is how long a move waits for its launches with n moves in flight (maxRetryDuration).
 func RetryDurationFor(n int) time.Duration {
 	return lo.Clamp(retryDurationScale*time.Duration(n), minRetryDuration, maxRetryDuration)
 }
@@ -308,9 +309,16 @@ func (s *Steps) Start(ctx context.Context, m *Move, launched *Executor) error {
 		return nil
 	}
 	closed, err := s.close(ctx, lo.Map(m.Of(CloseNode), func(a Action, _ int) *Candidate { return a.Source }), m.Facts.Reason)
-	// A move that launches goes on only if every source closed; a delete goes on with those that did.
+	// A move that launches goes on only if every source closed; a delete goes on with those that did. Either way a
+	// source left out is opened again at once, rather than left tainted until the next pass's cleanup (P7.7).
 	if err != nil && (len(m.Launches()) > 0 || len(closed) == 0) {
-		return serrors.Wrap(fmt.Errorf("marking disrupted, %w", err), "command-id", m.ID)
+		return s.unclose(ctx, m, serrors.Wrap(fmt.Errorf("marking disrupted, %w", err), "command-id", m.ID))
+	}
+	if err != nil {
+		left := lo.Reject(m.Sources(), func(c *Candidate, _ int) bool { return lo.Contains(closed, c) })
+		if uerr := s.uncloseSources(ctx, left); uerr != nil {
+			log.FromContext(ctx).Error(uerr, "opening the sources a delete left out")
+		}
 	}
 	launched.withLock(func() { m.keepSources(closed) })
 	m.progress.closedAt = s.Clock.Now()
@@ -805,10 +813,14 @@ func (s *Steps) close(ctx context.Context, sources []*Candidate, reason v1.Disru
 
 // unclose removes the taints and DisruptionReason conditions step 1 added, when step 1 fails after closing.
 func (s *Steps) unclose(ctx context.Context, m *Move, err error) error {
-	nodes := lo.Map(m.Sources(), func(c *Candidate, _ int) *state.StateNode { return c.StateNode })
-	return serrors.Wrap(multierr.Combine(err,
-		state.RequireNoScheduleTaint(ctx, s.KubeClient, false, nodes...),
-		state.ClearNodeClaimsCondition(ctx, s.KubeClient, s.Clock, v1.ConditionTypeDisruptionReason, nodes...)), "command-id", m.ID)
+	return serrors.Wrap(multierr.Combine(err, s.uncloseSources(ctx, m.Sources())), "command-id", m.ID)
+}
+
+// uncloseSources removes the sources' taint and DisruptionReason.
+func (s *Steps) uncloseSources(ctx context.Context, sources []*Candidate) error {
+	nodes := lo.Map(sources, func(c *Candidate, _ int) *state.StateNode { return c.StateNode })
+	return multierr.Combine(state.RequireNoScheduleTaint(ctx, s.KubeClient, false, nodes...),
+		state.ClearNodeClaimsCondition(ctx, s.KubeClient, s.Clock, v1.ConditionTypeDisruptionReason, nodes...))
 }
 
 // reserveStaticNodes reserves the node count of the move's static NodePools for its static launches, just before they

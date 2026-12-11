@@ -497,7 +497,7 @@ var _ = Describe("Queue", func() {
 		Context("CalculateRetryDuration", func() {
 			DescribeTable("should calculate correct timeout based on queue length", Label("P0.3", "P5.5", "P7.11"),
 				func(numCommands int, expectedDuration time.Duration) {
-					// How long a move waits for its launches, with numCommands sources in flight.
+					// How long a move waits for its launches, with numCommands moves in flight.
 					Expect(planner.RetryDurationFor(numCommands)).To(Equal(expectedDuration))
 				},
 				Entry("very small queue - 100 commands", 100, 10*time.Minute),                  // max(100*80ms, 10min) = 10min
