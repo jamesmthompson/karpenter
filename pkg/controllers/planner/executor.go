@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
@@ -46,6 +47,8 @@ import (
 //   - A destinations check claims its existing nodes under the executor's lock (Claim), so two moves never count the
 //     same free capacity.
 //   - Each move waits its method's delay from generation, holding its budget.
+//   - Two moves that evict pods under the same PodDisruptionBudget don't drain at the same time: before step 2, a move
+//     waits while another move drains under one of its PDBs (admitDrain).
 //
 // One Executor is shared by the disruption controller and the provisioner: a move waits until it can be admitted
 // alongside every move executing now, whichever copy planned it.
@@ -69,6 +72,9 @@ type Executor struct {
 	// launched are the NodeClaims the executing moves created, by name, until cluster state counts their capacity
 	// against their NodePools' limits (Usage).
 	launched map[string]launchedClaim
+	// draining are the moves admitted to step 2 that evict pods under a PodDisruptionBudget, by ID, until their drain
+	// ends.
+	draining map[uuid.UUID]*Move
 }
 
 // launchedClaim is a NodeClaim a move created: its NodePool, and the most it can add to the NodePool's usage (one
@@ -81,8 +87,9 @@ type launchedClaim struct {
 // NewExecutor returns an executor whose checks read with c, and whose moves steps carries out.
 func NewExecutor(c Clients, steps *Steps) *Executor {
 	e := &Executor{steps: steps, inflight: map[uuid.UUID]*Move{}, claimedAt: map[string]uint64{}, rank: map[*Move]int{},
-		awaiting: map[*Move]bool{}, launched: map[string]launchedClaim{}}
+		awaiting: map[*Move]bool{}, launched: map[string]launchedClaim{}, draining: map[uuid.UUID]*Move{}}
 	e.cond = sync.NewCond(&e.mu)
+	steps.exec = e
 	e.base = NewReader(c, steps, e).WithClaims(e)
 	return e
 }
@@ -419,6 +426,62 @@ func (e *Executor) release(m *Move) {
 		e.claimedAt = map[string]uint64{}
 	}
 	e.cond.Broadcast()
+}
+
+// admitDrain reports whether m can start its drain: none of the PodDisruptionBudgets of the pods it evicts is in the
+// footprint of another move that is draining. It admits m if so, and m then holds its PDBs until releaseDrain.
+//
+// This is admit's rule for limits, applied to the step that uses a PDB: a move holds the NodePools whose limits it
+// rechecks from its checks before step 1 through step 1, and the PDBs it evicts under from its checks before step 2
+// through the drain. A move that waits here is not stopped, and the wait doesn't count against the wait for its
+// launches; the caller polls again. It returns an error, and admits nothing, once ctx ends. With no executor, or no
+// PDB over the pods m evicts, m is admitted at once.
+func (e *Executor) admitDrain(ctx context.Context, m *Move) (bool, error) {
+	if e == nil {
+		return true, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, fmt.Errorf("interrupted while waiting to drain, %w", err)
+	}
+	e.mu.Lock()
+	_, admitted := e.draining[m.ID]
+	e.mu.Unlock()
+	pods := lo.Map(m.Of(UnbindPod), func(a Action, _ int) *corev1.Pod { return a.Pod })
+	if admitted || len(pods) == 0 {
+		return true, nil
+	}
+	// The PDBs are listed before the lock, since listing them can call the API server.
+	limits, err := e.base.PDBs(ctx)
+	if err != nil {
+		return false, err
+	}
+	pdbs := sets.New(lo.Map(limits.Matching(pods), func(k client.ObjectKey, _ int) string { return k.String() })...)
+	if pdbs.Len() == 0 {
+		return true, nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	want := Footprint{PDBs: pdbs}
+	for id, other := range e.draining {
+		if id != m.ID && other.Footprint().SharesPDBs(want) {
+			return false, nil
+		}
+	}
+	m.mu.Lock()
+	m.pdbs = pdbs
+	m.mu.Unlock()
+	e.draining[m.ID] = m
+	return true, nil
+}
+
+// releaseDrain records that m's drain ended: the moves waiting for its PDBs can drain.
+func (e *Executor) releaseDrain(m *Move) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.draining, m.ID)
 }
 
 func (e *Executor) overlapsInflight(m *Move) bool {

@@ -170,6 +170,9 @@ type Move struct {
 	mu sync.Mutex
 	// claimed are existing nodes a passing destinations check placed the move's pods on.
 	claimed sets.Set[string]
+	// pdbs are the PodDisruptionBudgets of the pods the move evicts, by namespace/name, read when the executor admitted
+	// its drain (Executor.admitDrain), and not changed after.
+	pdbs sets.Set[string]
 	// progress is how far steps 2 and 3 have got (steps.go).
 	progress progress
 	// record is where the last simulation for the move placed its pods, for the next destinations check to replay.
@@ -539,6 +542,9 @@ type Footprint struct {
 	Pods sets.Set[types.UID]
 	// Limits are the NodePools the move adds nodes to and whose limits it rechecks: a move with sources and launches.
 	Limits sets.Set[string]
+	// PDBs are the PodDisruptionBudgets of the pods the move evicts, by namespace/name. They are read when the move's
+	// drain is admitted, so they are empty until then.
+	PDBs sets.Set[string]
 }
 
 // Footprint is the move's footprint.
@@ -565,6 +571,7 @@ func (m *Move) Footprint() Footprint {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	f.Destinations = f.Destinations.Union(m.claimed)
+	f.PDBs = m.pdbs // set once, never changed
 	return f
 }
 
@@ -590,8 +597,12 @@ func (f Footprint) SharesNodesOrPods(o Footprint) bool {
 // run, but not at the same time.
 func (f Footprint) SharesLimits(o Footprint) bool { return f.Limits.Intersection(o.Limits).Len() > 0 }
 
-// Overlaps reports whether two moves must not run in parallel. Budgets are counted, not part of it.
+// Overlaps reports whether two moves must not run step 1 in parallel. Budgets are counted, not part of it.
 func (f Footprint) Overlaps(o Footprint) bool { return f.SharesNodesOrPods(o) || f.SharesLimits(o) }
+
+// SharesPDBs reports whether two moves evict pods under the same PodDisruptionBudget: they can both run, but not drain
+// at the same time.
+func (f Footprint) SharesPDBs(o Footprint) bool { return f.PDBs.Intersection(o.PDBs).Len() > 0 }
 
 // A planned launch has two prices. MaxLaunchPrice is the most it can cost: the cloud provider may launch any
 // launchable offering its requirements allow, so any cap on what a move launches uses it. CheapestLaunchPrice is the

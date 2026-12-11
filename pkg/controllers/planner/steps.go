@@ -18,6 +18,7 @@ package planner
 
 import (
 	"context"
+	goerrors "errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -103,6 +104,10 @@ func isUnrecoverable(err error) bool {
 // errDraining says a move is still in step 2: it is polled again.
 var errDraining = fmt.Errorf("draining")
 
+// errWaitingToDrain says a move waits before step 2 while another move drains under one of its PodDisruptionBudgets
+// (Executor.admitDrain): it is polled again, and the wait doesn't count against the wait for its launches.
+var errWaitingToDrain = fmt.Errorf("waiting for another move's drain under a shared PodDisruptionBudget")
+
 // drainAbandonedError says a move gave up draining its sources: their drain had no deadline and ran past the drain
 // timeout (options.DisruptionDrainTimeout).
 type drainAbandonedError struct{ timeout time.Duration }
@@ -132,6 +137,9 @@ type Steps struct {
 	// reader reads for the checks before steps 2 and 3. Their destinations check claims nothing through the executor:
 	// a move in step 2 is no longer executing step 1, and only moves in step 1 can count the same free capacity twice.
 	reader *Reader
+	// exec is the executor that starts the moves (NewExecutor sets it). It admits each move's drain; nil admits every
+	// drain at once.
+	exec *Executor
 
 	mu sync.RWMutex
 	// byKey maps each source of a move in flight to the move; byName maps the name of a move's first source's
@@ -358,6 +366,10 @@ func (s *Steps) Reconcile(ctx context.Context, m *Move) (reconcile.Result, error
 		return s.finishStop(ctx, m)
 	}
 	err := s.waitOrDrain(ctx, m)
+	if err == nil || isUnrecoverable(err) {
+		// The drain ended, or the move stops: the moves waiting for its PodDisruptionBudgets can drain.
+		s.exec.releaseDrain(m)
+	}
 	if err != nil && !isUnrecoverable(err) {
 		return reconcile.Result{RequeueAfter: stepsBaseDelay}, nil
 	}
@@ -443,8 +455,8 @@ func (s *Steps) waitOrDrain(ctx context.Context, m *Move) (err error) {
 	// The number of sources in flight stands for the cloud provider's traffic: the more, the longer the wait.
 	retryDuration := s.maxRetryDuration()
 	defer func() {
-		// The retry duration bounds the wait for the launches, not the drain.
-		if m.progress.drainStart.IsZero() && s.Clock.Since(m.CreatedAt) > retryDuration {
+		// The retry duration bounds the wait for the launches, not the drain or the wait for another move's drain.
+		if m.progress.drainStart.IsZero() && !goerrors.Is(err, errWaitingToDrain) && s.Clock.Since(m.CreatedAt) > retryDuration {
 			err = &unrecoverable{serrors.Wrap(fmt.Errorf("command reached timeout, %w", err), "duration", s.Clock.Since(m.CreatedAt))}
 		}
 	}()
@@ -486,6 +498,11 @@ func (s *Steps) drainAndRemove(ctx context.Context, m *Move) error {
 		// assumes after its own taint.
 		if wait := termination.MinDrainTime - s.Clock.Since(m.progress.closedAt); wait > 0 {
 			return fmt.Errorf("waiting %s after closing the sources", wait)
+		}
+		if ok, err := s.exec.admitDrain(ctx, m); err != nil {
+			return fmt.Errorf("%w, %w", errWaitingToDrain, err)
+		} else if !ok {
+			return errWaitingToDrain
 		}
 		if err := RunChecks(ctx, s.reader.Before(Step2, nil), m, Step2); err != nil {
 			return &unrecoverable{err}
