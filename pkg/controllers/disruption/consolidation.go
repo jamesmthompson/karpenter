@@ -131,45 +131,29 @@ func consolidationMove(ctx context.Context, p *planner.Plan, sources ...*planner
 	return sim.Move(planner.Launching(nc)), nil
 }
 
-// cheaperReplacement narrows the simulation's new NodeClaim to what replaces sources for less: instance types cheaper
-// than the sources together, and than any source's own instance type, pinned to spot if it may launch spot and on-demand
-// (a spot shortage then fails the launch instead of launching dearer on-demand). Spot sources are replaced only by
-// spot, with the SpotToSpotConsolidation gate; a single spot source only by one of the 15 cheapest types, and only if
-// there are 15 cheaper. It narrows the simulation's NodeClaim in place, and returns nil and why if nothing is left.
+// cheaperReplacement narrows the simulation's new NodeClaim to what replaces sources for less: the instance types that
+// may replace them (replacementOptions), launching for less than replacementCap, pinned to spot if it may launch spot
+// and on-demand (a spot shortage then fails the launch instead of launching dearer on-demand). A single spot source is
+// replaced only by one of the 15 cheapest types, and only if there are 15 cheaper. It narrows the simulation's
+// NodeClaim in place, and returns nil and why if nothing is left.
 func cheaperReplacement(ctx context.Context, nc *pscheduling.NodeClaim, sources []*planner.Candidate) (*pscheduling.NodeClaim, string) {
-	nc.InstanceTypeOptions = nc.InstanceTypeOptions.OrderByPrice(nc.Requirements)
-	price := planner.SumPrice(sources)
-	if lo.EveryBy(sources, func(c *planner.Candidate) bool { return c.CapacityType() == v1.CapacityTypeSpot }) &&
-		nc.Requirements.Get(v1.CapacityTypeLabelKey).Has(v1.CapacityTypeSpot) {
-		return spotToSpot(ctx, nc, sources, price)
+	spot, why := replacementOptions(ctx, nc, allSpot(sources))
+	if why != "" {
+		return nil, why
 	}
-	capped, err := nc.RemoveInstanceTypeOptionsByPriceAndMinValues(nc.Requirements, math.Min(price, ownTypePrice(nc, sources)))
+	capped, err := nc.RemoveInstanceTypeOptionsByPriceAndMinValues(nc.Requirements, replacementCap(typeNames(nc), sources))
 	if err != nil {
 		return nil, fmt.Sprintf("Filtering by price: %v", err)
 	}
 	if len(capped.InstanceTypeOptions) == 0 {
 		return nil, "Can't replace with a cheaper node"
 	}
-	capped, err = planner.CapLaunchPrice(capped, math.MaxFloat64)
-	if err != nil {
-		return nil, fmt.Sprintf("Filtering by price: %v", err)
-	}
-	return capped, ""
-}
-
-// spotToSpot is cheaperReplacement for spot sources.
-func spotToSpot(ctx context.Context, nc *pscheduling.NodeClaim, sources []*planner.Candidate, price float64) (*pscheduling.NodeClaim, string) {
-	if !options.FromContext(ctx).FeatureGates.SpotToSpotConsolidation {
-		return nil, "SpotToSpotConsolidation is disabled, can't replace a spot node with a spot node"
-	}
-	nc.Requirements.Add(scheduling.NewRequirement(v1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, v1.CapacityTypeSpot))
-	nc.InstanceTypeOptions = nc.InstanceTypeOptions.Compatible(nc.Requirements)
-	capped, err := nc.RemoveInstanceTypeOptionsByPriceAndMinValues(nc.Requirements, math.Min(price, ownTypePrice(nc, sources)))
-	if err != nil {
-		return nil, fmt.Sprintf("Filtering by price: %v", err)
-	}
-	if len(capped.InstanceTypeOptions) == 0 {
-		return nil, "Can't replace with a cheaper node"
+	if !spot {
+		capped, err = planner.CapLaunchPrice(capped, math.MaxFloat64)
+		if err != nil {
+			return nil, fmt.Sprintf("Filtering by price: %v", err)
+		}
+		return capped, ""
 	}
 	if len(sources) > 1 {
 		return capped, ""
@@ -190,17 +174,44 @@ func spotToSpot(ctx context.Context, nc *pscheduling.NodeClaim, sources []*plann
 	return capped, ""
 }
 
-// ownTypePrice is the lowest price of a source whose instance type the NodeClaim may launch, or +Inf: a replacement
-// never launches a source's own type for what that source costs.
-func ownTypePrice(nc *pscheduling.NodeClaim, sources []*planner.Candidate) float64 {
-	own := sets.New(lo.Map(nc.InstanceTypeOptions, func(it *cloudprovider.InstanceType, _ int) string { return it.Name })...)
-	out := math.Inf(1)
+// replacementOptions narrows nc, in place, to the instance types that may replace sources, cheapest first, before any
+// price cap: sources that are all spot (allSpot), where nc may launch spot, only by spot, and only with the
+// SpotToSpotConsolidation gate. It reports whether the replacement is spot to spot, and why nothing may replace the
+// sources ("" if something may).
+func replacementOptions(ctx context.Context, nc *pscheduling.NodeClaim, allSpot bool) (bool, string) {
+	nc.InstanceTypeOptions = nc.InstanceTypeOptions.OrderByPrice(nc.Requirements)
+	if !allSpot || !nc.Requirements.Get(v1.CapacityTypeLabelKey).Has(v1.CapacityTypeSpot) {
+		return false, ""
+	}
+	if !options.FromContext(ctx).FeatureGates.SpotToSpotConsolidation {
+		return true, "SpotToSpotConsolidation is disabled, can't replace a spot node with a spot node"
+	}
+	nc.Requirements.Add(scheduling.NewRequirement(v1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, v1.CapacityTypeSpot))
+	nc.InstanceTypeOptions = nc.InstanceTypeOptions.Compatible(nc.Requirements)
+	return true, ""
+}
+
+// allSpot reports whether every source is a spot node.
+func allSpot(sources []*planner.Candidate) bool {
+	return lo.EveryBy(sources, func(c *planner.Candidate) bool { return c.CapacityType() == v1.CapacityTypeSpot })
+}
+
+// replacementCap is the price a replacement of sources must launch for less than: the sources together, and any
+// source whose own instance type is among own (the types the replacement may launch), since a replacement never
+// launches a source's own type for what that source costs.
+func replacementCap(own sets.Set[string], sources []*planner.Candidate) float64 {
+	out := planner.SumPrice(sources)
 	for _, c := range sources {
 		if c.InstanceType() != nil && own.Has(c.InstanceType().Name) && c.Price > 0 {
 			out = math.Min(out, c.Price)
 		}
 	}
 	return out
+}
+
+// typeNames are the names of the instance types nc may launch.
+func typeNames(nc *pscheduling.NodeClaim) sets.Set[string] {
+	return sets.New(lo.Map(nc.InstanceTypeOptions, func(it *cloudprovider.InstanceType, _ int) string { return it.Name })...)
 }
 
 // interweaved orders candidates by NodePool in turn, each NodePool's in their order, so a search that stops early

@@ -19,7 +19,6 @@ package disruption
 import (
 	"cmp"
 	"context"
-	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -29,8 +28,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"k8s.io/apimachinery/pkg/util/sets"
+
+	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
+	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
+	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
@@ -72,15 +76,19 @@ func (pc *PairConsolidation) pairs(ctx context.Context, p *planner.Plan, candida
 	var out []pair
 	groups := lo.GroupBy(pc.order(candidates), func(c *planner.Candidate) string { return c.NodePool.Name + "/" + c.Zone() })
 	for _, group := range groups {
+		if len(group) < 2 {
+			continue
+		}
 		group = lo.Slice(group, 0, 100)
 		its, err := p.Reader().InstanceTypes(ctx, group[0].NodePool)
 		if err != nil {
 			log.FromContext(ctx).Error(err, "listing instance types for pair consolidation", "NodePool", group[0].NodePool.Name)
 			continue
 		}
-		fits := cheapestFits(its, group[0].Zone())
-		// Each candidate's pod requests, summed once rather than once per pair.
+		est := newPairEstimate(ctx, group[0].NodePool, group[0].Zone(), its)
+		// Each candidate's pod requests and DaemonSet overhead, summed once rather than once per pair.
 		requests := lo.Map(group, func(c *planner.Candidate, _ int) corev1.ResourceList { return c.PodRequests() })
+		daemons := lo.Map(group, func(c *planner.Candidate, _ int) corev1.ResourceList { return c.DaemonSetRequests() })
 		need := corev1.ResourceList{}
 		for i, a := range group {
 			for j := i + 1; j < len(group); j++ {
@@ -89,9 +97,10 @@ func (pc *PairConsolidation) pairs(ctx context.Context, p *planner.Plan, candida
 				if !p.Allows(ctx, a, b) {
 					continue
 				}
+				// The replacement holds both nodes' pods and the larger of their DaemonSet overheads.
 				clear(need)
-				resources.MergeInto(resources.MergeInto(need, requests[i]), requests[j])
-				if e := a.Price + b.Price - cheapestFor(fits, need); e > 0 {
+				resources.MergeInto(resources.MergeInto(resources.MergeInto(need, requests[i]), requests[j]), resources.MaxResources(daemons[i], daemons[j]))
+				if e, ok := est.savings(a, b, need); ok {
 					out = append(out, pair{a, b, e})
 				}
 			}
@@ -103,28 +112,84 @@ func (pc *PairConsolidation) pairs(ctx context.Context, p *planner.Plan, candida
 	return out
 }
 
-type fit struct {
-	allocatable corev1.ResourceList
-	price       float64
+// pairEstimate estimates what replacing a pair of one NodePool and zone with one node saves, with the filters the
+// simulation's replacement goes through (cheaperReplacement): the NodePool's requirements (capacity types among them)
+// in the zone, spot to spot only with its gate, and less than replacementCap (so not for a pair's own instance type
+// at what that node costs). It ignores minValues and the pods' own scheduling constraints, so it can only be optimistic: it
+// orders the pairs worth simulating, and leaves out those no simulation could consolidate by replacement.
+type pairEstimate struct {
+	// mixed is for pairs with an on-demand or reserved node, spot for pairs of spot nodes.
+	mixed, spot replacements
 }
 
-// cheapestFits are the instance types, with their cheapest launchable price in the zone, cheapest first. Only the
-// order of pairs depends on them; the simulation decides.
-func cheapestFits(its []*cloudprovider.InstanceType, zone string) []fit {
-	var out []fit
-	for _, it := range its {
-		if o := it.Offerings.Launchable().Compatible(planner.InZone(zone)).Cheapest(); o != nil {
-			out = append(out, fit{it.Allocatable(), o.Price})
-		}
+// replacements are the instance types that may replace a kind of pair, cheapest first, or why none may.
+type replacements struct {
+	types  []replacementType
+	byName map[string]corev1.ResourceList
+	why    string
+}
+
+type replacementType struct {
+	allocatable corev1.ResourceList
+	// cheapest is what the type launches for at least (the move's savings count it); worst is what the price filter
+	// compares (RemoveInstanceTypeOptionsByPriceAndMinValues).
+	cheapest, worst float64
+}
+
+func newPairEstimate(ctx context.Context, np *v1.NodePool, zone string, its []*cloudprovider.InstanceType) pairEstimate {
+	return pairEstimate{mixed: newReplacements(ctx, np, zone, its, false), spot: newReplacements(ctx, np, zone, its, true)}
+}
+
+func newReplacements(ctx context.Context, np *v1.NodePool, zone string, its []*cloudprovider.InstanceType, allSpot bool) replacements {
+	reqs := scheduling.NewNodeSelectorRequirementsWithMinValues(np.Spec.Template.Spec.Requirements...)
+	reqs.Add(planner.InZone(zone).Values()...)
+	nc := &pscheduling.NodeClaim{NodeClaimTemplate: pscheduling.NodeClaimTemplate{NodePoolName: np.Name, Requirements: reqs,
+		InstanceTypeOptions: cloudprovider.InstanceTypes(its).Compatible(reqs)}}
+	if _, why := replacementOptions(ctx, nc, allSpot); why != "" {
+		return replacements{why: why}
 	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].price < out[j].price })
+	out := replacements{byName: lo.SliceToMap(nc.InstanceTypeOptions, func(it *cloudprovider.InstanceType) (string, corev1.ResourceList) {
+		return it.Name, it.Allocatable()
+	})}
+	for _, it := range nc.InstanceTypeOptions {
+		launchable := it.Offerings.Launchable()
+		if len(launchable.Compatible(nc.Requirements)) == 0 {
+			continue
+		}
+		out.types = append(out.types, replacementType{allocatable: it.Allocatable(),
+			cheapest: planner.CheapestLaunchPrice(&pscheduling.NodeClaim{NodeClaimTemplate: pscheduling.NodeClaimTemplate{
+				Requirements: nc.Requirements, InstanceTypeOptions: []*cloudprovider.InstanceType{it}}}),
+			worst: launchable.WorstLaunchPrice(nc.Requirements)})
+	}
+	sort.SliceStable(out.types, func(i, j int) bool { return out.types[i].cheapest < out.types[j].cheapest })
 	return out
 }
 
-// cheapestFor is the price of the cheapest fit that holds need, or +Inf.
-func cheapestFor(fits []fit, need corev1.ResourceList) float64 {
-	if i := slices.IndexFunc(fits, func(f fit) bool { return resources.Fits(need, f.allocatable) }); i >= 0 {
-		return fits[i].price
+// savings is what replacing a and b with the cheapest type that holds need is estimated to save, and false if no type
+// that may replace them holds it.
+func (e pairEstimate) savings(a, b *planner.Candidate, need corev1.ResourceList) (float64, bool) {
+	sources := []*planner.Candidate{a, b}
+	r := lo.Ternary(allSpot(sources), e.spot, e.mixed)
+	if r.why != "" {
+		return 0, false
 	}
-	return math.Inf(1)
+	// The simulation's replacement may launch the types that hold the pods; a source's own type among them caps it.
+	own := sets.New[string]()
+	for _, c := range sources {
+		if it := c.InstanceType(); it != nil {
+			if alloc, ok := r.byName[it.Name]; ok && resources.Fits(need, alloc) {
+				own.Insert(it.Name)
+			}
+		}
+	}
+	limit := replacementCap(own, sources)
+	for _, t := range r.types {
+		if t.cheapest >= limit {
+			break
+		}
+		if t.worst < limit && resources.Fits(need, t.allocatable) {
+			return planner.SumPrice(sources) - t.cheapest, true
+		}
+	}
+	return 0, false
 }

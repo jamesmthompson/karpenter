@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
+	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
@@ -39,13 +40,15 @@ import (
 var _ = Describe("PairConsolidation", func() {
 	const zone = "test-zone-1"
 	var nodePool *v1.NodePool
+	// capacityType is the capacity type of the instance types and nodes a spec makes.
+	var capacityType string
 
-	// instanceType is an on-demand instance type with cpu CPUs, at price in the zone.
+	// instanceType is an instance type of capacityType with cpu CPUs, at price in the zone.
 	instanceType := func(name, cpu string, price float64) *cloudprovider.InstanceType {
 		return fake.NewInstanceType(name,
 			fake.WithResources(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu), corev1.ResourcePods: resource.MustParse("100")}),
 			fake.WithOfferings(cloudprovider.Offering{Available: true, Compatible: true, Price: price,
-				Requirements: scheduling.NewLabelRequirements(map[string]string{v1.CapacityTypeLabelKey: v1.CapacityTypeOnDemand, corev1.LabelTopologyZone: zone})}))
+				Requirements: scheduling.NewLabelRequirements(map[string]string{v1.CapacityTypeLabelKey: capacityType, corev1.LabelTopologyZone: zone})}))
 	}
 	// nodeWithPod makes a consolidatable node of the instance type, with one 5 CPU pod that moves with the node.
 	// The pod has label app=app; it can't share a node with pods labeled any of repels.
@@ -55,7 +58,7 @@ var _ = Describe("PairConsolidation", func() {
 			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
 				v1.NodePoolLabelKey:            nodePool.Name,
 				corev1.LabelInstanceTypeStable: it.Name,
-				v1.CapacityTypeLabelKey:        v1.CapacityTypeOnDemand,
+				v1.CapacityTypeLabelKey:        capacityType,
 				corev1.LabelTopologyZone:       zone,
 			}},
 			Status: v1.NodeClaimStatus{Allocatable: it.Allocatable(), Capacity: it.Capacity},
@@ -81,6 +84,7 @@ var _ = Describe("PairConsolidation", func() {
 	}
 
 	BeforeEach(func() {
+		capacityType = v1.CapacityTypeOnDemand
 		nodePool = test.NodePool(v1.NodePool{Spec: v1.NodePoolSpec{Disruption: v1.Disruption{
 			ConsolidationPolicy: v1.ConsolidationPolicyWhenEmptyOrUnderutilized,
 			ConsolidateAfter:    v1.MustParseNillableDuration("0s"),
@@ -173,6 +177,28 @@ var _ = Describe("PairConsolidation", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(moves).To(HaveLen(1))
 		Expect(names(moves[0].Sources())).To(ConsistOf(g1.Name, g2.Name))
+	})
+
+	It("leaves out pairs of spot nodes without the spot-to-spot gate, and goes idle after one sweep", func() {
+		ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{SpotToSpotConsolidation: new(false)}}))
+		capacityType = v1.CapacityTypeSpot
+		nodePool.Spec.Template.Spec.Requirements = append(nodePool.Spec.Template.Spec.Requirements, v1.NodeSelectorRequirementWithMinValues{
+			Key: v1.CapacityTypeLabelKey, Operator: corev1.NodeSelectorOpIn, Values: []string{v1.CapacityTypeSpot}})
+		ExpectApplied(ctx, env.Client, nodePool)
+		large, xlarge := instanceType("large", "8", 2.0), instanceType("xlarge", "16", 3.5)
+		cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{large, xlarge}
+		ExpectSingletonReconciled(ctx, pricingController)
+		// Any two of the 11 nodes' pods fit one xlarge, cheaper than two large, but the simulation can't replace spot
+		// nodes with spot without the gate. Estimated without the gate, the 55 pairs would take two passes of 50.
+		for range 11 {
+			nodeWithPod(large, "x", nil, nil)
+		}
+		pair := plannerMethod[*disruption.PairConsolidation]()
+
+		moves, err := generate(pair)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(moves).To(BeEmpty())
+		Expect(foundNothing(pair)).To(BeTrue())
 	})
 
 	It("doesn't simulate pairs of different zones or NodePools", func() {
