@@ -45,9 +45,7 @@ func TestSharedObjectsReadOnly(t *testing.T) {
 		regexp.MustCompile(`[cC]lient(\(\))?\.(Status\(\)\.)?(Create|Update|Patch)\(ctx, (p|po|pod)[,)]`),
 		regexp.MustCompile(`\b(p|po|pod)\.(Spec|Status|ObjectMeta|Labels|Annotations)[][A-Za-z0-9_."]*\s*(=|\+=)[^=]`),
 	}
-	// Upstream's disruption path reads copies (DeepCopyNodes) and isn't checked; disruption joins the list when the
-	// rewrite brings it in.
-	for _, dir := range []string{".", "../provisioning", "../planner", "../pod/deletioncost", "../../utils/disruption",
+	for _, dir := range []string{".", "../disruption", "../provisioning", "../planner", "../pod/deletioncost", "../../utils/disruption",
 		"../../utils/node", "../../utils/pod"} {
 		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {

@@ -37,9 +37,7 @@ var (
 	commentPattern = regexp.MustCompile(`^\s*// Properties:(.*)$`)
 )
 
-// TestEveryPropertyHasASpec fails on any property in testdata/properties.txt that no test under pkg/ or test/ names. Specs
-// waiting to be ported live under testdata/pending (not compiled); a property named only there is reported, and
-// counts as covered.
+// TestEveryPropertyHasASpec fails on any property in testdata/properties.txt that no test under pkg/ or test/ names.
 func TestEveryPropertyHasASpec(t *testing.T) {
 	ids, exempt := readProperties(t, "testdata/properties.txt")
 	root := filepath.Join("..", "..", "..")
@@ -49,15 +47,9 @@ func TestEveryPropertyHasASpec(t *testing.T) {
 			active[id] = append(active[id], files...)
 		}
 	}
-	pending := scan(t, "testdata/pending", func(string) bool { return true })
-
-	var missing, waiting []string
+	var missing []string
 	for _, id := range ids {
-		switch {
-		case len(active[id]) > 0:
-		case len(pending[id]) > 0:
-			waiting = append(waiting, id)
-		default:
+		if len(active[id]) == 0 {
 			missing = append(missing, id)
 		}
 	}
@@ -65,9 +57,6 @@ func TestEveryPropertyHasASpec(t *testing.T) {
 		if !slices.Contains(ids, id) && !exempt[id] && !strings.HasPrefix(id, "P7.") {
 			t.Errorf("%s is named by %v but is not in testdata/properties.txt", id, active[id])
 		}
-	}
-	if len(waiting) > 0 {
-		t.Logf("%d properties are named only by specs waiting to be ported: %s", len(waiting), strings.Join(waiting, " "))
 	}
 	if len(missing) > 0 {
 		t.Errorf("%d properties have no spec: %s", len(missing), strings.Join(missing, " "))
