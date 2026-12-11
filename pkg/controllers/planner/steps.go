@@ -104,8 +104,8 @@ func isUnrecoverable(err error) bool {
 // errDraining says a move is still in step 2: it is polled again.
 var errDraining = fmt.Errorf("draining")
 
-// errWaitingToDrain says a move waits before step 2 while another move drains under one of its PodDisruptionBudgets
-// (Executor.admitDrain): it is polled again, and the wait doesn't count against the wait for its launches.
+// errWaitingToDrain says a move waits before step 2 while the moves draining under one of its PodDisruptionBudgets
+// hold as much of it as it allows (Executor.admitDrain): it is polled again, and the wait doesn't count against the wait for its launches.
 var errWaitingToDrain = fmt.Errorf("waiting for another move's drain under a shared PodDisruptionBudget")
 
 // drainAbandonedError says a move gave up draining its sources: their drain had no deadline and ran past the drain
@@ -367,8 +367,9 @@ func (s *Steps) Reconcile(ctx context.Context, m *Move) (reconcile.Result, error
 	}
 	err := s.waitOrDrain(ctx, m)
 	if err == nil || isUnrecoverable(err) {
-		// The drain ended, or the move stops: the moves waiting for its PodDisruptionBudgets can drain.
-		s.exec.releaseDrain(m)
+		// The drain ended, or the move stops: the moves waiting for its PodDisruptionBudgets can drain, once they allow
+		// its evicted pods again.
+		s.exec.releaseDrain(m, !m.progress.drainStart.IsZero())
 	}
 	if err != nil && !isUnrecoverable(err) {
 		return reconcile.Result{RequeueAfter: stepsBaseDelay}, nil

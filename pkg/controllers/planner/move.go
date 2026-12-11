@@ -602,10 +602,6 @@ func (f Footprint) SharesLimits(o Footprint) bool { return f.Limits.Intersection
 // Overlaps reports whether two moves must not run step 1 in parallel. Budgets are counted, not part of it.
 func (f Footprint) Overlaps(o Footprint) bool { return f.SharesNodesOrPods(o) || f.SharesLimits(o) }
 
-// SharesPDBs reports whether two moves evict pods under the same PodDisruptionBudget: they can both run, but not drain
-// at the same time.
-func (f Footprint) SharesPDBs(o Footprint) bool { return f.PDBs.Intersection(o.PDBs).Len() > 0 }
-
 // A planned launch has two prices. MaxLaunchPrice is the most it can cost: the cloud provider may launch any
 // launchable offering its requirements allow, so any cap on what a move launches uses it. CheapestLaunchPrice is the
 // least it can cost: what the move is expected to save, used only by savings, ranking and the Balanced score. To make

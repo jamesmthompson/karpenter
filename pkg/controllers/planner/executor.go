@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/samber/lo"
@@ -47,8 +48,9 @@ import (
 //   - A destinations check claims its existing nodes under the executor's lock (Claim), so two moves never count the
 //     same free capacity.
 //   - Each move waits its method's delay from generation, holding its budget.
-//   - Two moves that evict pods under the same PodDisruptionBudget don't drain at the same time: before step 2, a move
-//     waits while another move drains under one of its PDBs (admitDrain).
+//   - Moves that evict pods under the same PodDisruptionBudget drain at the same time only as far as it allows: before
+//     step 2, a move waits while its pods under a PDB, with those of the moves draining under it, are more than it
+//     allows now (admitDrain).
 //
 // One Executor is shared by the disruption controller and the provisioner: a move waits until it can be admitted
 // alongside every move executing now, whichever copy planned it.
@@ -73,8 +75,20 @@ type Executor struct {
 	// against their NodePools' limits (Usage).
 	launched map[string]launchedClaim
 	// draining are the moves admitted to step 2 that evict pods under a PodDisruptionBudget, by ID, until their drain
-	// ends.
-	draining map[uuid.UUID]*Move
+	// ends and the PDBs allow their pods again (admitDrain).
+	draining map[uuid.UUID]*drainHolder
+}
+
+// DrainHold is the longest a move whose drain ended still counts its pods against a PodDisruptionBudget that doesn't
+// allow as many disruptions again (admitDrain): time for its evicted pods' replacements to become Ready.
+const DrainHold = 2 * time.Minute
+
+// drainHolder is a move admitted to step 2 that evicts pods under PodDisruptionBudgets.
+type drainHolder struct {
+	// pods are how many of the move's pods each PDB selects, by namespace/name.
+	pods map[string]int
+	// ended is when the move's drain ended (releaseDrain); zero while it drains.
+	ended time.Time
 }
 
 // launchedClaim is a NodeClaim a move created: its NodePool, and the most it can add to the NodePool's usage (one
@@ -87,7 +101,7 @@ type launchedClaim struct {
 // NewExecutor returns an executor whose checks read with c, and whose moves steps carries out.
 func NewExecutor(c Clients, steps *Steps) *Executor {
 	e := &Executor{steps: steps, inflight: map[uuid.UUID]*Move{}, claimedAt: map[string]uint64{}, rank: map[*Move]int{},
-		awaiting: map[*Move]bool{}, launched: map[string]launchedClaim{}, draining: map[uuid.UUID]*Move{}}
+		awaiting: map[*Move]bool{}, launched: map[string]launchedClaim{}, draining: map[uuid.UUID]*drainHolder{}}
 	e.cond = sync.NewCond(&e.mu)
 	steps.exec = e
 	e.base = NewReader(c, steps, e).WithClaims(e)
@@ -428,8 +442,12 @@ func (e *Executor) release(m *Move) {
 	e.cond.Broadcast()
 }
 
-// admitDrain reports whether m can start its drain: none of the PodDisruptionBudgets of the pods it evicts is in the
-// footprint of another move that is draining. It admits m if so, and m then holds its PDBs until releaseDrain.
+// admitDrain reports whether m can start its drain. For each PodDisruptionBudget over the pods m evicts, the pods it
+// selects among those of the moves draining under it, with m's, must be no more than the disruptions it allows now; a
+// move alone under a PDB is admitted whatever it allows, and its checks before step 2 judge it, as before PDBs were
+// counted. It admits m if so, and m then counts its pods against its PDBs until releaseDrain, and after that while a PDB
+// allows fewer disruptions than m evicted under it, for at most DrainHold: its evicted pods aren't Ready again yet, and
+// the next move's check would find the PDB allowing none and stop it. A PDB that allows 1 lets one move drain at a time.
 //
 // This is admit's rule for limits, applied to the step that uses a PDB: a move holds the NodePools whose limits it
 // rechecks from its checks before step 1 through step 1, and the PDBs it evicts under from its checks before step 2
@@ -455,33 +473,66 @@ func (e *Executor) admitDrain(ctx context.Context, m *Move) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	pdbs := sets.New(lo.Map(limits.Matching(pods), func(k client.ObjectKey, _ int) string { return k.String() })...)
-	if pdbs.Len() == 0 {
+	own := map[string]int{}
+	for _, p := range pods {
+		for _, k := range limits.Matching([]*corev1.Pod{p}) {
+			own[k.String()]++
+		}
+	}
+	if len(own) == 0 {
 		return true, nil
 	}
+	allowed := lo.MapKeys(limits.DisruptionsAllowed(), func(_ int32, k client.ObjectKey) string { return k.String() })
+	now := e.steps.Clock.Now()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	want := Footprint{PDBs: pdbs}
-	for id, other := range e.draining {
-		if id != m.ID && other.Footprint().SharesPDBs(want) {
+	held := map[string]int{}
+	for id, h := range e.draining {
+		if !h.ended.IsZero() {
+			// A move whose drain ended counts under a PDB until the PDB allows its pods again, or the hold is over.
+			for k, n := range h.pods {
+				if a, ok := allowed[k]; !ok || int(a) >= n || now.Sub(h.ended) >= DrainHold {
+					delete(h.pods, k)
+				}
+			}
+			if len(h.pods) == 0 {
+				delete(e.draining, id)
+				continue
+			}
+		}
+		for k, n := range h.pods {
+			held[k] += n
+		}
+	}
+	for k, n := range own {
+		if held[k] > 0 && held[k]+n > int(allowed[k]) {
 			return false, nil
 		}
 	}
 	m.mu.Lock()
-	m.pdbs = pdbs
+	m.pdbs = sets.KeySet(own)
 	m.mu.Unlock()
-	e.draining[m.ID] = m
+	e.draining[m.ID] = &drainHolder{pods: own}
 	return true, nil
 }
 
-// releaseDrain records that m's drain ended: the moves waiting for its PDBs can drain.
-func (e *Executor) releaseDrain(m *Move) {
+// releaseDrain records that m's drain ended, or that m stopped: drained says whether its drain started. A move that
+// evicted nothing stops counting against its PDBs at once; one whose drain started counts while they don't allow its
+// pods again (admitDrain).
+func (e *Executor) releaseDrain(m *Move, drained bool) {
 	if e == nil {
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	delete(e.draining, m.ID)
+	h := e.draining[m.ID]
+	switch {
+	case h == nil || !h.ended.IsZero():
+	case !drained:
+		delete(e.draining, m.ID)
+	default:
+		h.ended = e.steps.Clock.Now()
+	}
 }
 
 func (e *Executor) overlapsInflight(m *Move) bool {

@@ -73,6 +73,11 @@ func (l Limits) Matching(pods []*v1.Pod) []client.ObjectKey {
 	return out
 }
 
+// DisruptionsAllowed is how many disruptions each PDB allows now, by key.
+func (l Limits) DisruptionsAllowed() map[client.ObjectKey]int32 {
+	return lo.SliceToMap(l, func(pdb *pdbItem) (client.ObjectKey, int32) { return pdb.key, pdb.disruptionsAllowed })
+}
+
 // CanEvictPods returns true if every pod in the list is evictable. They may not all be evictable simultaneously, but
 // for every PDB that controls the pods at least one pod can be evicted.
 func (l Limits) CanEvictPods(pods []*v1.Pod, clk clock.Clock, recorder events.Recorder) ([]client.ObjectKey, bool) {

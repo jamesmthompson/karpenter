@@ -29,8 +29,9 @@ the disruption methods are written against; nothing in it names a method. The me
   don't generate when no NodePool has budget left for them.
 - **Executor** (`executor.go`, `order.go`): ranks moves (priority bits, then pending pods, savings, score, disruption
   cost, ID), runs moves together only if their footprints don't overlap, counts budgets rather than holding them, and
-  defers a move that shares a node or pod with one that started earlier in the pass. Two moves that evict pods under
-  the same PodDisruptionBudget don't drain at the same time: the second waits before step 2 (`admitDrain`).
+  defers a move that shares a node or pod with one that started earlier in the pass. Moves that evict pods under
+  one PodDisruptionBudget drain at the same time only while their pods under it are no more than it allows; the rest
+  wait before step 2 (`admitDrain`).
 - **Provisioning as a move** (`provisioning.go`): each provisioner batch is a move of add-node and bind-pod actions
   with no sources, so no checks and nothing to undo; the executor starts it at once. Provisioning and disruption
   share one executor.
@@ -60,7 +61,7 @@ formula.
 | Budgets | `Budgets.covers` / `coversIn` (`budgets.go`) | `Plan.Allows`, `Plan.Covered`, `Plan.Add`, the budget check, the executor's admission |
 | Balanced | `balancedVerdict` (`balanced.go`) | `Plan.Allows` (the delete bound), `Plan.Add` (the score), the balanced check (through `balancedNow`) |
 | NodePool limits | `launchesWithinLimits` (`checks.go`), on `provisioning.LimitsAllow` | `Plan.Add`, the limits check; provisioning's `Create` calls `LimitsAllow` |
-| One drain at a time under a PodDisruptionBudget | `Executor.admitDrain` (`executor.go`), on `Footprint.SharesPDBs` | step 2 (`drainAndRemove`), before its checks |
+| Drains under a PodDisruptionBudget up to what it allows | `Executor.admitDrain` (`executor.go`) | step 2 (`drainAndRemove`), before its checks |
 | A method's own rule | its `Check.Run` | `Plan.Allows` and `Plan.Add` at planning, and before the steps the check lists |
 | consolidateAfter, the consolidation candidate rule | `underutilized` (`disruption/consolidation.go`) | `ShouldDisrupt` of single-node, multi-node and pair consolidation, so the sources check too |
 | Cheaper replacement, spot-to-spot, pinning to spot | `consolidate` / `cheaperReplacement` (`disruption/consolidation.go`), `CapLaunchPrice` | the three consolidation methods |

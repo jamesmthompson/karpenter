@@ -97,14 +97,29 @@ var _ = Describe("Moves whose pods share a PodDisruptionBudget", func() {
 		ExpectPodsStateUpdated(p)
 		return p
 	}
-	// pdbFor is a PDB of the pods labeled app that allows one disruption.
-	pdbFor := func(app string) *policyv1.PodDisruptionBudget {
+	// podsOn binds two of a ReplicaSet's 750m-cpu pods labeled app to node: a replacement of the node holds both.
+	podsOn := func(node *corev1.Node, app string) {
 		GinkgoHelper()
-		pdb := test.PodDisruptionBudget(test.PDBOptions{Labels: map[string]string{"app": app}, MaxUnavailable: fromInt(1)})
+		for range 2 {
+			p := rsPod(test.PodOptions{
+				ObjectMeta:           metav1.ObjectMeta{Labels: map[string]string{"app": app}},
+				ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("750m")}},
+			})
+			ExpectManualBinding(ctx, env.Client, p, node)
+			ExpectPodsStateUpdated(p)
+		}
+		ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
+	}
+	// pdbAllowing is a PDB of the pods labeled app that allows n disruptions.
+	pdbAllowing := func(app string, n int32) *policyv1.PodDisruptionBudget {
+		GinkgoHelper()
+		pdb := test.PodDisruptionBudget(test.PDBOptions{Labels: map[string]string{"app": app}, MaxUnavailable: fromInt(n)})
 		ExpectApplied(ctx, env.Client, pdb)
-		allow(pdb, 1)
+		allow(pdb, n)
 		return pdb
 	}
+	// pdbFor is a PDB of the pods labeled app that allows one disruption.
+	pdbFor := func(app string) *policyv1.PodDisruptionBudget { GinkgoHelper(); return pdbAllowing(app, 1) }
 	// replace plans a move that replaces node with a node of it (drift's replacement from the template).
 	replace := func(n *corev1.Node) *planner.Move {
 		GinkgoHelper()
@@ -180,6 +195,78 @@ var _ = Describe("Moves whose pods share a PodDisruptionBudget", func() {
 		for _, l := range second.Launches() {
 			ExpectExists(ctx, env.Client, &v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: l.Name}})
 		}
+	})
+	It("holds the second move while a PDB that allows 1 still reads 1: the first move's pod counts against it", Label("P4.4"), func() {
+		pdbFor("paced")
+		podOn(nodes[0], "paced")
+		podOn(nodes[1], "paced")
+		moves := start(nodes[0], nodes[1])
+		first, second := moves[0], moves[1]
+		// The PDB's status hasn't caught up with the first move's eviction.
+		drained(first)
+		ExpectStepReconciled(second.Sources()[0].NodeClaim)
+		waiting(second)
+	})
+	It("drains two moves of 1 pod each at once under a PDB that allows 3, and holds a third move of 2 pods", Label("P4.4"), func() {
+		pdb := pdbAllowing("wide", 3)
+		podOn(nodes[0], "wide")
+		podOn(nodes[1], "wide")
+		podsOn(nodes[2], "wide")
+		moves := start(nodes[0], nodes[1], nodes[2])
+		a, b, c := moves[0], moves[1], moves[2]
+
+		drained(a)
+		// The PDB's status counts a's evicted pod: 2 more allowed, and b's 1 pod with a's draining one is 2.
+		allow(pdb, 2)
+		drained(b)
+		Expect(moveFor(a.Sources()[0].NodeClaim)).ToNot(BeNil(), "the first drain is still going")
+		// a's and b's pods with c's 2 are 4, more than the PDB allows even before the two evictions.
+		allow(pdb, 3)
+		ExpectStepReconciled(c.Sources()[0].NodeClaim)
+		waiting(c)
+
+		// a's drain ends and its evicted pod is Ready again: b's 1 pod and c's 2 are 3.
+		ExpectStepReconciled(a.Sources()[0].NodeClaim)
+		Expect(moveFor(a.Sources()[0].NodeClaim)).To(BeNil())
+		ExpectStepReconciled(c.Sources()[0].NodeClaim)
+		Expect(drainStarted(c.Sources()[0].NodeClaim)).To(BeTrue())
+	})
+	It("holds the second move after the first drain ends until the PDB allows the first move's evicted pod again", Label("P4.4"), func() {
+		pdb := pdbFor("paced")
+		podOn(nodes[0], "paced")
+		podOn(nodes[1], "paced")
+		moves := start(nodes[0], nodes[1])
+		first, second := moves[0], moves[1]
+		drained(first)
+		allow(pdb, 0)
+		// The first drain ends before its evicted pod's replacement is Ready.
+		ExpectStepReconciled(first.Sources()[0].NodeClaim)
+		Expect(moveFor(first.Sources()[0].NodeClaim)).To(BeNil())
+		ExpectStepReconciled(second.Sources()[0].NodeClaim)
+		waiting(second)
+
+		allow(pdb, 1)
+		ExpectStepsReconciled(second.Sources()[0].NodeClaim)
+		Expect(ExpectExists(ctx, env.Client, second.Sources()[0].NodeClaim).DeletionTimestamp.IsZero()).To(BeFalse(), "the second move removed its source")
+	})
+	It("holds a PDB after the drain that ended for at most the drain hold, then lets the next move's checks judge it", Label("P4.4"), func() {
+		pdb := pdbFor("paced")
+		podOn(nodes[0], "paced")
+		podOn(nodes[1], "paced")
+		moves := start(nodes[0], nodes[1])
+		first, second := moves[0], moves[1]
+		drained(first)
+		allow(pdb, 0)
+		ExpectStepReconciled(first.Sources()[0].NodeClaim)
+		ExpectStepReconciled(second.Sources()[0].NodeClaim)
+		waiting(second)
+
+		// The PDB never allows the pod again: past the hold, the second move goes on to its checks before step 2, and
+		// the empty check stops it (as it would have without the hold).
+		env.Clock.Step(planner.DrainHold)
+		ExpectStepsReconciled(second.Sources()[0].NodeClaim)
+		Expect(moveFor(second.Sources()[0].NodeClaim)).To(BeNil(), "the move stopped")
+		Expect(ExpectExists(ctx, env.Client, second.Sources()[0].NodeClaim).DeletionTimestamp.IsZero()).To(BeTrue(), "the source was given back")
 	})
 	It("drains moves under different PDBs, or none, at the same time", Label("P4.4"), func() {
 		x := pdbFor("x")
