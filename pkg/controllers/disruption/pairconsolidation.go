@@ -53,11 +53,18 @@ func (pc *PairConsolidation) ShouldDisrupt(ctx context.Context, c *planner.Candi
 }
 
 // Generate simulates the pairs with the highest estimated savings first, and adds the first that consolidates. It
-// simulates at most 50 pairs a pass; the next pass resumes after the last pair it tried.
+// simulates at most 50 pairs a pass; the next pass resumes after the last pair it tried. A pair whose simulation
+// fails is logged and counted, and the search goes on: an error returned would end the round, and with it the other
+// consolidation methods' moves.
 func (pc *PairConsolidation) Generate(ctx context.Context, p *planner.Plan, candidates []*planner.Candidate) error {
 	for pr := range planner.Each(p, pc.pairs(ctx, p, candidates), pair.key, planner.AtMost(50)) {
-		if added, err := pc.consolidate(ctx, p, pr.a, pr.b); added || err != nil {
-			return err
+		added, err := pc.consolidate(ctx, p, pr.a, pr.b)
+		if err != nil {
+			p.Errored(ctx, err, "failed computing pair consolidation", "pair", pr.key())
+			continue
+		}
+		if added {
+			return nil
 		}
 	}
 	return nil

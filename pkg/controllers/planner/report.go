@@ -203,6 +203,17 @@ var (
 		[]opmetrics.Label{ConsolidationType},
 		opmetrics.Beta,
 	)
+	GenerationErrorsTotal = opmetrics.NewPrometheusCounter(
+		crmetrics.Registry,
+		prometheus.CounterOpts{
+			Namespace: metrics.Namespace,
+			Subsystem: voluntaryDisruptionSubsystem,
+			Name:      "generation_errors_total",
+			Help:      "Number of errors a disruption method met while generating moves and went on past, such as a failed simulation of one option. Labeled by reason and consolidation type.",
+		},
+		[]opmetrics.Label{metrics.DisruptionReason, ConsolidationType},
+		opmetrics.Alpha,
+	)
 	FailedValidationsTotal = opmetrics.NewPrometheusCounter(
 		crmetrics.Registry,
 		prometheus.CounterOpts{

@@ -19,6 +19,7 @@ package planner
 import (
 	"context"
 	"iter"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -174,6 +175,13 @@ func (p *Plan) judge(ctx context.Context, m *Move, publish bool) bool {
 		}
 	}
 	return p.ownChecksPass(ctx, m, publish)
+}
+
+// Errored logs an error the method goes on past, such as a failed simulation of one of the options it tries, and
+// counts it in GenerationErrorsTotal. An error the method returns instead ends the pass's round.
+func (p *Plan) Errored(ctx context.Context, err error, msg string, keysAndValues ...any) {
+	log.FromContext(ctx).Error(err, msg, keysAndValues...)
+	GenerationErrorsTotal.Inc(map[string]string{metrics.ReasonLabel: strings.ToLower(string(p.facts.Reason)), ConsolidationTypeLabel: p.facts.Metric})
 }
 
 // Blocked publishes why a candidate the method considered can't be disrupted, as Pass.Generate publishes why a node

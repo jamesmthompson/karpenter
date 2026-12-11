@@ -49,6 +49,7 @@ var (
 	EligibleNodes                     = planner.EligibleNodes
 	ConsolidationTimeoutsTotal        = planner.ConsolidationTimeoutsTotal
 	FailedValidationsTotal            = planner.FailedValidationsTotal
+	GenerationErrorsTotal             = planner.GenerationErrorsTotal
 	NodePoolAllowedDisruptions        = planner.NodePoolAllowedDisruptions
 	NodePoolNodesConsumingBudgets     = planner.NodePoolNodesConsumingBudgets
 	DisruptionQueueFailuresTotal      = planner.DisruptionQueueFailuresTotal

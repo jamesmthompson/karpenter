@@ -17,25 +17,45 @@ limitations under the License.
 package disruption_test
 
 import (
+	"context"
+	"fmt"
+	"sync/atomic"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
+	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
+	"sigs.k8s.io/karpenter/pkg/state/virtualpods"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
+
+// podListFailures fails the next left listings of pods and passes every other call to Client.
+type podListFailures struct {
+	client.Client
+	left atomic.Int32
+}
+
+func (c *podListFailures) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*corev1.PodList); ok && c.left.Add(-1) >= 0 {
+		return fmt.Errorf("listing pods failed")
+	}
+	return c.Client.List(ctx, list, opts...)
+}
 
 var _ = Describe("PairConsolidation", func() {
 	const zone = "test-zone-1"
@@ -199,6 +219,31 @@ var _ = Describe("PairConsolidation", func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(moves).To(BeEmpty())
 		Expect(foundNothing(pair)).To(BeTrue())
+	})
+
+	It("goes on past a pair whose simulation fails, and counts the error", func() {
+		large, xlarge := instanceType("large", "8", 2.0), instanceType("xlarge", "16", 3.5)
+		cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{large, xlarge}
+		ExpectSingletonReconciled(ctx, pricingController)
+		// Any two of the three nodes' pods fit one xlarge, cheaper than two large. The first pair's simulation fails
+		// listing the pending pods; the next pair's succeeds.
+		for range 3 {
+			nodeWithPod(large, "y", nil, nil)
+		}
+		failing := &podListFailures{Client: env.Client}
+		failing.left.Store(1)
+		reader := *disruptionController.Executor().Reader()
+		reader.Provisioner = provisioning.NewProvisioner(failing, recorder, cloudProvider, cluster, env.Clock, draController,
+			virtualpods.NewVirtualPodCache(env.Client), store)
+		errorsLabels := map[string]string{metrics.ReasonLabel: "underutilized", disruption.ConsolidationTypeLabel: "pair"}
+		counted := counterValue("karpenter_voluntary_disruption_generation_errors_total", errorsLabels)
+
+		p, err := planner.NewPass(&reader, recorder, planner.NewMemory()).Generate(ctx, plannerMethod[*disruption.PairConsolidation](), nil)
+		// No error: one would end the round, and the other consolidation methods' moves with it.
+		Expect(err).ToNot(HaveOccurred())
+		Expect(failing.left.Load()).To(BeNumerically("<", 1))
+		Expect(p.Moves()).To(HaveLen(1))
+		Expect(counterValue("karpenter_voluntary_disruption_generation_errors_total", errorsLabels) - counted).To(Equal(1.0))
 	})
 
 	It("doesn't simulate pairs of different zones or NodePools", func() {

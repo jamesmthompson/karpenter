@@ -20,7 +20,6 @@ import (
 	"context"
 
 	"github.com/awslabs/operatorpkg/option"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 )
@@ -48,7 +47,7 @@ func (s *SingleNodeConsolidation) Generate(ctx context.Context, p *planner.Plan,
 		}
 		added, err := s.consolidate(ctx, p, c)
 		if err != nil {
-			log.FromContext(ctx).Error(err, "failed computing consolidation")
+			p.Errored(ctx, err, "failed computing consolidation")
 			continue
 		}
 		if added {
