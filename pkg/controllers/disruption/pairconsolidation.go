@@ -79,13 +79,19 @@ func (pc *PairConsolidation) pairs(ctx context.Context, p *planner.Plan, candida
 			continue
 		}
 		fits := cheapestFits(its, group[0].Zone())
+		// Each candidate's pod requests, summed once rather than once per pair.
+		requests := lo.Map(group, func(c *planner.Candidate, _ int) corev1.ResourceList { return c.PodRequests() })
+		need := corev1.ResourceList{}
 		for i, a := range group {
-			for _, b := range group[i+1:] {
+			for j := i + 1; j < len(group); j++ {
+				b := group[j]
 				// The budget covers both, and deleting both, the best a pair can do, passes Balanced.
 				if !p.Allows(ctx, a, b) {
 					continue
 				}
-				if e := a.Price + b.Price - cheapestFor(fits, resources.Merge(a.PodRequests(), b.PodRequests())); e > 0 {
+				clear(need)
+				resources.MergeInto(resources.MergeInto(need, requests[i]), requests[j])
+				if e := a.Price + b.Price - cheapestFor(fits, need); e > 0 {
 					out = append(out, pair{a, b, e})
 				}
 			}

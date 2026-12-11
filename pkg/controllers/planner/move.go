@@ -204,7 +204,8 @@ func (m *Move) ForgetPlacementRecord() { m.setRecord(nil) }
 // destination planned. It is the move for sources with no pods to move; for sources with pods, a simulation's move
 // plans their destinations (Simulation.Move).
 func Delete(sources ...*Candidate) *Move {
-	m := &Move{ID: uuid.New()}
+	pods := lo.SumBy(sources, func(c *Candidate) int { return len(c.ReschedulablePods()) })
+	m := &Move{ID: uuid.New(), Actions: make([]Action, 0, 2*len(sources)+pods)}
 	for _, c := range sources {
 		m.Actions = append(m.Actions, Action{Kind: CloseNode, Source: c})
 	}

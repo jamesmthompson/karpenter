@@ -149,7 +149,7 @@ func balancedVerdict(savings float64, sources []*Candidate, totals map[string]To
 
 // isBalanced reports whether a move is judged by the Balanced rule: it unbinds pods under the Underutilized budget.
 func isBalanced(m *Move) bool {
-	return len(m.Of(UnbindPod)) > 0 && m.Facts.Budget() == v1.DisruptionReasonUnderutilized
+	return m.Facts.Budget() == v1.DisruptionReasonUnderutilized && lo.ContainsBy(m.Actions, func(a Action) bool { return a.Kind == UnbindPod })
 }
 
 // balancedNow is balancedVerdict for the balanced check: the sources as they are now, savings from the launches'
