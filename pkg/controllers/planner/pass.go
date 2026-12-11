@@ -141,10 +141,15 @@ func (ps *Pass) stopped(p *Plan) {
 // budget the moves before leave. A Search method that found nothing and whose cluster hasn't changed since, or that
 // the time budget ran out before, doesn't generate.
 func (ps *Pass) Generate(ctx context.Context, m Method, before []*Move) (*Plan, error) {
+	return ps.generate(ctx, m, before, false)
+}
+
+// generate is Generate; a holding plan holds back what Add publishes and counts until Pass.dedupe.
+func (ps *Pass) generate(ctx context.Context, m Method, before []*Move, holding bool) (*Plan, error) {
 	facts := m.Facts()
 	defer metrics.Measure(EvaluationDurationSeconds, map[string]string{metrics.ReasonLabel: strings.ToLower(string(facts.Reason)),
 		ConsolidationTypeLabel: facts.Metric})()
-	p := &Plan{pass: ps, method: m, facts: facts, state: ps.memory.state(m), swept: true}
+	p := &Plan{pass: ps, method: m, facts: facts, state: ps.memory.state(m), swept: true, holding: holding}
 	if facts.Search {
 		at := ps.reader.Cluster.ConsolidationState()
 		if p.state.idle && p.state.idleAt.Equal(at) {
@@ -334,7 +339,8 @@ func (ps *Pass) startTimeBudgetFor(m Method, opts Options) {
 }
 
 // generateTogether generates the second round's plans, each against the moves before. The methods start together, so
-// they share one fresh listing of each class's candidates, taken by the first that needs it.
+// they share one fresh listing of each class's candidates, taken by the first that needs it. They plan independently,
+// so two can make the identical move: the plans keep it once, in the method that comes first in methods (dedupe).
 func (ps *Pass) generateTogether(ctx context.Context, methods []Method, before []*Move, opts Options) ([]*Plan, error) {
 	ps.mu.Lock()
 	ps.listings = map[Class]*classListing{}
@@ -353,13 +359,42 @@ func (ps *Pass) generateTogether(ctx context.Context, methods []Method, before [
 	for _, i := range order {
 		m := methods[i]
 		if !opts.ParallelGeneration {
-			plans[i], errs[i] = ps.Generate(ctx, m, before)
+			plans[i], errs[i] = ps.generate(ctx, m, before, true)
 			continue
 		}
-		wg.Go(func() { plans[i], errs[i] = ps.Generate(ctx, m, before) })
+		wg.Go(func() { plans[i], errs[i] = ps.generate(ctx, m, before, true) })
 	}
 	wg.Wait()
+	dedupe(ctx, plans)
 	return plans, errors.Join(errs...)
+}
+
+// dedupe drops from each plan, in order, the moves identical to a move a plan before it kept (Move.SameAs), so the
+// first method to make a move makes it, and its label and planning metrics count it once. It then publishes what
+// each plan held back for the moves it kept and for the moves it judged but didn't take.
+func dedupe(ctx context.Context, plans []*Plan) {
+	var kept []*Move
+	for _, p := range plans {
+		if p == nil {
+			continue
+		}
+		dropped := map[*Move]bool{}
+		p.moves = lo.Filter(p.moves, func(m *Move, _ int) bool {
+			if first, ok := lo.Find(kept, m.SameAs); ok {
+				log.FromContext(ctx).V(1).Info("dropping a move identical to one an earlier method made", "move", m.String(), "kept", first.String())
+				dropped[m] = true
+				return false
+			}
+			return true
+		})
+		kept = append(kept, p.moves...)
+		for _, h := range p.held {
+			if !dropped[h.move] {
+				h.publish()
+			}
+		}
+		p.held, p.holding = nil, false
+	}
 }
 
 // log logs what the pass generated and what became of its moves.

@@ -19,6 +19,7 @@ package planner
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -497,6 +498,33 @@ func (m *Move) StringForNode(c *Candidate) string {
 		return fmt.Sprintf("%s: [%s] (part of %d-node consolidation)", m.Decision(), c.Name(), n)
 	}
 	return m.String()
+}
+
+// SameAs reports whether o makes the same changes as m, whichever method made each: the same sources, the same
+// launches (NodePool, requirements and instance types) and refills, terminate-first or not, and the same pods bound
+// and unbound to the same nodes.
+func (m *Move) SameAs(o *Move) bool {
+	return m.changes() == o.changes()
+}
+
+// changes describes the changes a move makes, for SameAs: its sources and pod actions sorted, its launches in order
+// (a pod's new node is its launch's index).
+func (m *Move) changes() string {
+	sources := lo.Map(m.Sources(), func(c *Candidate, _ int) string { return c.Key() })
+	launches := lo.Map(m.Launches(), func(l *Launch, _ int) string {
+		its := lo.Map(l.InstanceTypeOptions, func(it *cloudprovider.InstanceType, _ int) string { return it.Name })
+		slices.Sort(its)
+		return l.NodePoolName + "{" + l.Requirements.String() + "}" + strings.Join(its, ",")
+	})
+	var pods []string
+	for _, a := range m.Actions {
+		if a.Pod != nil {
+			pods = append(pods, string(a.Kind)+":"+string(a.Pod.UID)+">"+a.Node)
+		}
+	}
+	slices.Sort(sources)
+	slices.Sort(pods)
+	return fmt.Sprintf("%v|%v|%d|%s|%v", sources, launches, len(m.Refills), m.TerminateFirst, pods)
 }
 
 // Footprint is everything a move touches that another move could also touch, derived from its actions.

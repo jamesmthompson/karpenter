@@ -50,6 +50,25 @@ type Plan struct {
 	// swept: the method's search reached the end, so finding nothing means there is nothing. A method that doesn't use
 	// Each or StopAt searched everything.
 	swept bool
+	// holding: the plan holds back what Add publishes and counts (held), until the pass knows which moves it keeps
+	// (Pass.dedupe). The second round's plans hold, since their methods plan independently.
+	holding bool
+	held    []heldPublication
+}
+
+// heldPublication is what Add publishes and counts for a move, held back while the plan is holding.
+type heldPublication struct {
+	move    *Move
+	publish func()
+}
+
+// publish publishes and counts what f does for m now, or holds it back while the plan is holding.
+func (p *Plan) publish(m *Move, f func()) {
+	if p.holding {
+		p.held = append(p.held, heldPublication{move: m, publish: f})
+		return
+	}
+	f()
 }
 
 // Moves are the moves the plan took, in order.
@@ -109,9 +128,11 @@ func (p *Plan) Add(ctx context.Context, m *Move) bool {
 		return false
 	}
 	if isBalanced(m) {
-		for _, c := range m.Sources() {
-			p.pass.recorder.Publish(disruptionevents.ConsolidationCandidate(c.Node, c.NodeClaim, m.StringForNode(c), m.Savings())...)
-		}
+		p.publish(m, func() {
+			for _, c := range m.Sources() {
+				p.pass.recorder.Publish(disruptionevents.ConsolidationCandidate(c.Node, c.NodeClaim, m.StringForNode(c), m.Savings())...)
+			}
+		})
 	}
 	p.budgets.charge(m.Sources())
 	p.moves = append(p.moves, m)
@@ -142,9 +163,11 @@ func (p *Plan) judge(ctx context.Context, m *Move, publish bool) bool {
 		approved, scores, lowest := balancedVerdict(m.Savings(), m.Sources(), totals)
 		m.Score = lowest
 		if publish {
-			logScores(ctx, m, scores, totals)
-			p.publishApproved(m, scores)
-			recordScores(m, scores)
+			p.publish(m, func() {
+				logScores(ctx, m, scores, totals)
+				p.publishApproved(m, scores)
+				recordScores(m, scores)
+			})
 		}
 		if !approved {
 			return false

@@ -22,7 +22,9 @@ the disruption methods are written against; nothing in it names a method. The me
   drift, emptiness) the methods that aren't Search methods generate each on its own, so where two of their moves
   share a node ranking decides, not the order they generate in; the Search methods (emptiness) generate after them,
   against the budget and nodes their moves take. The first round's moves start executing at once; the second round
-  (multi-node, single-node and pair consolidation) generates meanwhile, against what the first leaves. Search methods
+  (multi-node, single-node and pair consolidation) generates meanwhile, against what the first leaves. Its methods
+  plan independently, so two can make the identical move (`Move.SameAs`); the pass keeps it once, from the method
+  listed first, and only then publishes and counts what planning found (events, Balanced scores). Search methods
   share the pass's time budget, resume where they stopped, skip while nothing changed since they found nothing, and
   don't generate when no NodePool has budget left for them.
 - **Executor** (`executor.go`, `order.go`): ranks moves (priority bits, then pending pods, savings, score, disruption

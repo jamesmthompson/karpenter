@@ -29,6 +29,8 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
+	"sigs.k8s.io/karpenter/pkg/events"
+	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
@@ -114,6 +116,39 @@ var _ = Describe("PairConsolidation", func() {
 		Expect(names(moves[0].Sources())).To(ContainElement(BeElementOf(a.Name, b.Name)))
 		Expect(moves[0].Launches()).To(HaveLen(1))
 		Expect(moves[0].Launches()[0].InstanceTypeOptions).To(ConsistOf(HaveField("Name", "xlarge")))
+	})
+
+	It("keeps one of two identical moves, multi-node consolidation's, and counts it once", func() {
+		nodePool.Spec.Disruption.ConsolidationPolicy = v1.ConsolidationPolicyBalanced
+		ExpectApplied(ctx, env.Client, nodePool)
+		large, xlarge := instanceType("large", "8", 2.0), instanceType("xlarge", "16", 1.9)
+		cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{large, xlarge}
+		ExpectSingletonReconciled(ctx, pricingController)
+		// Both pods fit one xlarge, so multi-node and pair consolidation each replace a and b with it, the identical
+		// move (savings 2.1 of 4.0 for all the disruption: Balanced approves). Replacing one node saves 0.1 for half the
+		// disruption, which Balanced rejects, so single-node consolidation has no move.
+		a, _ := nodeWithPod(large, "x", nil, nil)
+		b, _ := nodeWithPod(large, "x", nil, nil)
+		multi, err := generate(plannerMethod[*disruption.MultiNodeConsolidation]())
+		Expect(err).ToNot(HaveOccurred())
+		Expect(multi).To(HaveLen(1))
+		pairs, err := generate(plannerMethod[*disruption.PairConsolidation]())
+		Expect(err).ToNot(HaveOccurred())
+		Expect(pairs).To(HaveLen(1))
+		Expect(pairs[0].SameAs(multi[0])).To(BeTrue())
+		recorder.Reset()
+		approved := map[string]string{planner.DecisionLabel: string(planner.ApprovedDecision), metrics.NodePoolLabel: nodePool.Name,
+			planner.PolicyLabel: string(v1.ConsolidationPolicyBalanced)}
+		counted := counterValue("karpenter_consolidation_moves_total", approved)
+
+		ExpectSingletonReconciled(ctx, disruptionController)
+		moves := steps().Moves()
+		Expect(moves).To(HaveLen(1))
+		Expect(moves[0].Facts.Metric).To(Equal("multi"))
+		Expect(names(moves[0].Sources())).To(ConsistOf(a.Name, b.Name))
+		// Planning counted and announced the move once: one count, and a ConsolidationCandidate event on each source's Node and NodeClaim.
+		Expect(counterValue("karpenter_consolidation_moves_total", approved) - counted).To(Equal(1.0))
+		Expect(recorder.Calls(events.ConsolidationCandidate)).To(Equal(4))
 	})
 
 	It("simulates at most 50 pairs a pass, and the next pass resumes after the last pair it tried", func() {
