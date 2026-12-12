@@ -50,8 +50,12 @@ type Plan struct {
 	// interrupted: the time budget ran out during a simulation, so Each stops before the item it was on.
 	interrupted bool
 	// swept: the method's search reached the end, so finding nothing means there is nothing. A method that doesn't use
-	// Each or StopAt searched everything.
+	// Each and isn't stopped searched everything.
 	swept bool
+	// stopped: the method saw the time budget run out (OutOfTime, Each), so it stopped partway.
+	stopped bool
+	// resumeAt is the state of the method's search (Resume), kept as where the next pass resumes if it stops.
+	resumeAt func() any
 	// holding: the plan holds back what Add publishes and counts (held), until the pass knows which moves it keeps
 	// (Pass.dedupe). The second round's plans hold, since their methods plan independently.
 	holding bool
@@ -79,8 +83,25 @@ func (p *Plan) Moves() []*Move { return p.moves }
 // Reader reads the cluster as checks read it: NodePools, budgets, totals.
 func (p *Plan) Reader() *Reader { return p.pass.reader }
 
-// OutOfTime reports whether the pass's time budget is spent. Only a Search method has one.
-func (p *Plan) OutOfTime() bool { return p.facts.Search && p.pass.outOfTime() }
+// OutOfTime reports whether the pass's time budget is spent; only a Search method has one. Once it reports true, the
+// method has stopped partway: the pass records it, the method can't count as having found nothing, it generates first
+// next pass, and the state of its search (Resume) is where the next pass resumes. A method that sees true returns.
+func (p *Plan) OutOfTime() bool {
+	if !p.facts.Search || !p.pass.outOfTime() {
+		return false
+	}
+	p.stop()
+	return true
+}
+
+// stop records that the time budget stopped the method partway, once.
+func (p *Plan) stop() {
+	if p.stopped {
+		return
+	}
+	p.stopped, p.swept = true, false
+	p.pass.stopped(p)
+}
 
 // Allows reports whether the plan could take a move that removes sources: the budget left in the pass covers them,
 // and every check that reads only the sources passes on deleting them: the method's own checks and, for sources with
@@ -195,19 +216,33 @@ func (p *Plan) Blocked(c *Candidate, why string) {
 	p.pass.recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim, why)...)
 }
 
-// Resume returns where the method's last search stopped (StopAt), and forgets it; nil if it didn't stop. It is for a
-// search that isn't a loop over a list (multi-node's binary search); a loop uses Each.
-func (p *Plan) Resume() any {
-	r := p.state.resume
+// Resume returns the state of a search that isn't a loop over a list (a loop uses Each): where the time budget
+// stopped the method's last search, if that search had the same key, or start. The method keeps its progress in the
+// state it points to; if this pass stops (OutOfTime), the framework keeps the state then as where the next pass
+// resumes, and otherwise forgets it. key names what the search is over, such as its candidates.
+func Resume[T any](p *Plan, key string, start T) *T {
+	state := &start
+	if r, ok := p.state.resume.(searchResume); ok && r.key == key {
+		if v, ok := r.state.(T); ok {
+			state = &v
+		}
+	}
 	p.state.resume = nil
-	return r
+	p.resumeAt = func() any { return searchResume{key: key, state: *state} }
+	return state
 }
 
-// StopAt records that the time budget stopped the method's search at resume: the next pass's Resume returns it.
-func (p *Plan) StopAt(resume any) {
-	p.state.resume = resume
-	p.swept = false
-	p.pass.stopped(p)
+// searchResume is where a search that isn't a loop resumes (Resume).
+type searchResume struct {
+	key   string
+	state any
+}
+
+// keepResume keeps the state of the method's search as where the next pass resumes, if the time budget stopped it.
+func (p *Plan) keepResume() {
+	if p.stopped && p.resumeAt != nil {
+		p.state.resume = p.resumeAt()
+	}
 }
 
 // EachOption changes how Each iterates.
@@ -247,7 +282,6 @@ func Each[T any](p *Plan, items []T, key func(T) string, opts ...EachOption) ite
 			it := items[(start+n)%len(items)]
 			if p.OutOfTime() {
 				st.resume = eachResume(key(it))
-				p.pass.stopped(p)
 				return
 			}
 			if o.atMost > 0 && n == o.atMost {
@@ -259,19 +293,13 @@ func Each[T any](p *Plan, items []T, key func(T) string, opts ...EachOption) ite
 			}
 			if p.interrupted {
 				st.resume = eachResume(key(it))
-				p.pass.stopped(p)
+				p.stop()
 				return
 			}
 			seen.Insert(key(it))
 		}
 	}
 }
-
-// How far the time budget left a method behind (methodState.behind).
-const (
-	stoppedIn  = 1
-	notReached = 2
-)
 
 // eachResume is the key of the item Each starts at next.
 type eachResume string
@@ -380,7 +408,7 @@ const (
 )
 
 type methodState struct {
-	// resume is where the last pass stopped: an eachResume, a method's StopAt value, or nil.
+	// resume is where the last pass stopped: an eachResume, a searchResume, or nil.
 	resume any
 	// A sweep is a search over the method's items since the cluster's consolidation state was sweepAt; seen are the
 	// items it reached, and clean says no pass in it was refused for budget or added a move.

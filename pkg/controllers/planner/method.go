@@ -20,7 +20,7 @@ limitations under the License.
 //
 // A method implements Method, states its Facts, and in Generate calls the Plan: Allows, Simulate, Blocked and Add
 // (Errored for an error it goes on past), building moves with Simulation.Move, Delete, Reboot or
-// ReplaceFromTemplate. Search methods also use Each, OutOfTime, StopAt, Resume, Covered and Takes. README.md has the
+// ReplaceFromTemplate. Search methods also use Each, OutOfTime, Resume, Covered and Takes. README.md has the
 // whole contract and an example; the rest of the package serves the disruption controller, provisioning and tests.
 package planner
 

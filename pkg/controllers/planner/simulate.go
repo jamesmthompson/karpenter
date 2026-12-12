@@ -347,7 +347,7 @@ func (p *Plan) skipped(ctx context.Context, s *Simulation, err error) (bool, err
 	case errors.Is(err, errCandidateDeleting):
 		s.skipped = true
 		return true, nil
-	case errors.Is(err, context.DeadlineExceeded) && p.OutOfTime():
+	case errors.Is(err, context.DeadlineExceeded) && p.facts.Search && p.pass.outOfTime():
 		s.skipped, p.interrupted = true, true
 		return true, nil
 	default:

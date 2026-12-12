@@ -59,9 +59,7 @@ func (pc *PairConsolidation) ShouldDisrupt(ctx context.Context, c *planner.Candi
 func (pc *PairConsolidation) Generate(ctx context.Context, p *planner.Plan, candidates []*planner.Candidate) error {
 	pairs, ok := pc.pairs(ctx, p, candidates)
 	if !ok {
-		// The time budget ran out building the estimate: the method stopped, and the next pass resumes where its last
-		// search stopped.
-		p.StopAt(p.Resume())
+		// The time budget ran out building the estimate (OutOfTime): the next pass resumes where its last search stopped.
 		return nil
 	}
 	for pr := range planner.Each(p, pairs, pair.key, planner.AtMost(50)) {

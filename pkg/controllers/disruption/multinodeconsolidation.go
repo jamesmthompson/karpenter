@@ -18,7 +18,7 @@ package disruption
 
 import (
 	"context"
-	"slices"
+	"strings"
 
 	"github.com/awslabs/operatorpkg/option"
 	"github.com/samber/lo"
@@ -45,10 +45,9 @@ func (m *MultiNodeConsolidation) ShouldDisrupt(ctx context.Context, c *planner.C
 }
 
 // prefixSearch is where the binary search over prefix lengths stands: prefixes of up to min+1 candidates are known to
-// consolidate if savedMid >= 0 (the longest at savedMid+1), those over max+1 not to. ids are the candidates it
+// consolidate if savedMid >= 0 (the longest at savedMid+1), those over max+1 not to. Its key is the candidates it
 // searches, so a search the time budget stopped resumes only over the same candidates.
 type prefixSearch struct {
-	ids                []string
 	min, max, savedMid int
 }
 
@@ -59,10 +58,10 @@ func (m *MultiNodeConsolidation) Generate(ctx context.Context, p *planner.Plan, 
 	if len(candidates) < 2 {
 		return nil
 	}
-	s := prefixSearch{ids: lo.Map(candidates, func(c *planner.Candidate, _ int) string { return c.Key() }), min: 1, max: len(candidates) - 1, savedMid: -1}
-	if r, ok := p.Resume().(prefixSearch); ok && slices.Equal(r.ids, s.ids) {
-		log.FromContext(ctx).V(1).Info("resuming multi-node consolidation search where the time budget stopped it", "min", r.min, "max", r.max)
-		s = r
+	start := prefixSearch{min: 1, max: len(candidates) - 1, savedMid: -1}
+	s := planner.Resume(p, strings.Join(lo.Map(candidates, func(c *planner.Candidate, _ int) string { return c.Key() }), ","), start)
+	if *s != start {
+		log.FromContext(ctx).V(1).Info("resuming multi-node consolidation search where the time budget stopped it", "min", s.min, "max", s.max)
 	}
 	try := func(n int) (*planner.Move, bool, error) {
 		mv, err := consolidationMove(ctx, p, candidates[:n]...)
@@ -74,7 +73,6 @@ func (m *MultiNodeConsolidation) Generate(ctx context.Context, p *planner.Plan, 
 	var best *planner.Move
 	for s.min <= s.max {
 		if p.OutOfTime() {
-			p.StopAt(s)
 			return m.add(ctx, p, best)
 		}
 		mid := (s.min + s.max) / 2
@@ -83,7 +81,6 @@ func (m *MultiNodeConsolidation) Generate(ctx context.Context, p *planner.Plan, 
 			return err
 		}
 		if p.OutOfTime() {
-			p.StopAt(s)
 			return m.add(ctx, p, best)
 		}
 		if ok {

@@ -198,7 +198,9 @@ func (ps *Pass) generate(ctx context.Context, m Method, before []*Move, holding 
 	})
 	disruptionmetrics.EligibleNodes.Set(float64(len(candidates)), map[string]string{metrics.ReasonLabel: strings.ToLower(string(facts.Reason))})
 	p.state.behind = 0
-	if err := m.Generate(ctx, p, candidates); err != nil {
+	err = m.Generate(ctx, p, candidates)
+	p.keepResume()
+	if err != nil {
 		return p, fmt.Errorf("generating %s moves, %w", facts.Reason, err)
 	}
 	// A method with no candidates isn't marked as having found nothing: a node that becomes its candidate without

@@ -103,12 +103,14 @@ Three optional interfaces: `Finisher` (told what became of each move: drift's ba
 source is disrupted: repair's per-condition metric), `Rebooter` (carries out its reboot moves).
 
 **Search methods** (`Facts.Search`: emptiness and the consolidations) share a time budget per pass and resume where it
-stopped them. A loop over a list uses `Each(p, items, key)` (optionally `AtMost(n)`), which stops at the time budget
-and starts the next pass where it stopped; a search that isn't a loop checks `p.OutOfTime()`, records where it is
-with `p.StopAt(state)` and reads it back the next pass with `p.Resume()`. `Covered` returns the candidates the budget
-covers together, and `Takes` asks whether `Add` would take a move without adding it (multi-node consolidation compares
-moves before it adds one). A Search method whose search covered every candidate, was never refused for budget and
-added nothing skips generating until the cluster changes.
+stopped them; the framework records the stop and keeps where to resume. A loop over a list uses
+`Each(p, items, key)` (optionally `AtMost(n)`), which stops at the time budget and starts the next pass where it
+stopped. A search that isn't a loop keeps its progress in `planner.Resume(p, key, start)` (the state the last pass
+stopped at, for the same key, or start) and returns when `p.OutOfTime()` reports true; the state it holds then is
+where the next pass resumes. `Covered` returns the candidates the budget covers together, and `Takes` asks whether
+`Add` would take a move without adding it (multi-node consolidation compares moves before it adds one). A Search
+method that searched every candidate, wasn't stopped, was never refused for budget and added nothing skips
+generating until the cluster changes.
 
 Everything else the package exports is for the disruption controller and provisioning (`Executor`, `Steps`, `Pass`,
 `Memory`, `Rounds`, `Options`, `Clients`, `Install`) or for tests that inspect moves and steps.
