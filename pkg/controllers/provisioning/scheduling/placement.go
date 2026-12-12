@@ -25,6 +25,12 @@ import "github.com/samber/lo"
 // constraint is one entry here, with its checks in a file of its own; TestPlacementSteps lists the rules and says what
 // else adding one takes. Preferences.CouldLand is a looser prefilter that a replay narrows with: it may let through
 // what a rule refuses, so a rule needn't appear there.
+//
+// A check is given what the rules before it found (fit) and returns it, narrowed or not. On a NodeClaim, a rule after
+// "requirements" may narrow fit.requirements (that step's own copy); a single-valued requirement on a label key that
+// isn't well known or restricted (pkg/apis/v1/labels.go) becomes a label of the NodeClaim created
+// (resolveCustomLabelsFromRequirements). A static NodeClaim
+// (IsStaticNodeClaim) launches from its NodePool's template alone, so a rule refuses it rather than narrow it.
 var placementRules = []placementRule{
 	{name: "consolidate-after", existing: (*ExistingNode).checkConsolidateAfter, replay: replayed},
 	{name: "taints", existing: (*ExistingNode).checkTaints, nodeClaim: (*NodeClaim).checkTaints, replay: replayed},

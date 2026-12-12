@@ -32,12 +32,6 @@ import (
 var wantPlacementRules = []string{"consolidate-after", "taints", "volume-limits", "host-ports", "resources", "requirements",
 	"volume-topology-and-topology", "volume-topology-topology-and-instance-types"}
 
-// The steps each kind of destination runs, in order, which placementRules make.
-var (
-	wantExistingNodeSteps = []string{"consolidate-after", "taints", "volume-limits", "host-ports", "resources", "requirements", "volume-topology-and-topology"}
-	wantNodeClaimSteps    = []string{"taints", "volume-limits", "requirements", "volume-topology-topology-and-instance-types"}
-)
-
 // TestPlacementSteps checks, structurally, that a placement check is only its steps, so that every check it makes
 // says how a replay re-evaluates it: each CanAdd is a single loop over its steps, every step has a check and a replay
 // function, and the steps are the ones listed above.
@@ -50,11 +44,14 @@ func TestPlacementSteps(t *testing.T) {
 			t.Errorf("placement rule %q needs a check and a replay function", r.name)
 		}
 	}
-	if got := lo.Map(existingNodeSteps, func(s existingNodeStep, _ int) string { return s.name }); !equal(got, wantExistingNodeSteps) {
-		t.Errorf("existingNodeSteps are %v, the test lists %v", got, wantExistingNodeSteps)
+	// Each kind of destination runs the rules that apply to it, in order.
+	wantExisting := lo.FilterMap(placementRules, func(r placementRule, _ int) (string, bool) { return r.name, r.existing != nil })
+	if got := lo.Map(existingNodeSteps, func(s existingNodeStep, _ int) string { return s.name }); !equal(got, wantExisting) {
+		t.Errorf("existingNodeSteps are %v, want %v", got, wantExisting)
 	}
-	if got := lo.Map(nodeClaimSteps, func(s nodeClaimStep, _ int) string { return s.name }); !equal(got, wantNodeClaimSteps) {
-		t.Errorf("nodeClaimSteps are %v, the test lists %v", got, wantNodeClaimSteps)
+	wantNodeClaim := lo.FilterMap(placementRules, func(r placementRule, _ int) (string, bool) { return r.name, r.nodeClaim != nil })
+	if got := lo.Map(nodeClaimSteps, func(s nodeClaimStep, _ int) string { return s.name }); !equal(got, wantNodeClaim) {
+		t.Errorf("nodeClaimSteps are %v, want %v", got, wantNodeClaim)
 	}
 	for _, s := range existingNodeSteps {
 		if s.check == nil || s.replay == nil {

@@ -124,8 +124,9 @@ A rule that holds for every move goes in the framework, never in a method. There
 - **Where a pod may go** (taints, requirements, a pod that needs a node with some label): a placement rule, one
   entry in `placementRules` (`provisioning/scheduling/placement.go`) with its check on an existing node and on a
   planned NodeClaim. Provisioning, every planning simulation, the destinations check before each step and its replay
-  all place pods through those rules, so nothing in this package or in a method changes. A check on a planned
-  NodeClaim may narrow its requirements; a single-valued requirement becomes a label of the NodeClaim it creates.
+  all place pods through those rules, so nothing in this package or in a method changes. `placement.go` says how a
+  check narrows a NodeClaim (and why not a static one); `TestPlacementSteps` lists the rules' names, and wants a case
+  in the randomized replay spec (`disruption/replay_test.go`) that changes what the rule reads.
 - **How many of something the moves in flight take together**: a counted rule (below).
 - **Anything else about a move** (NodePool limits, a PDB's drains): a required check (`requiredChecks`, `checks.go`),
   with its own admission if moves running together could break it.
