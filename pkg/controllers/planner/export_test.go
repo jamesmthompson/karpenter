@@ -38,5 +38,5 @@ func (m *Move) Claim(nodes sets.Set[string])                           { m.claim
 func (c *Candidate) Class() Class                                      { return c.class }
 func (c *Candidate) ReschedulablePods() []*corev1.Pod                  { return c.reschedulablePods }
 func (c Check) RunsBefore(s Step) bool                                 { return c.runsBefore(s) }
-func (s *Steps) Resume(ctx context.Context, nodes ...*state.StateNode) { s.resume(ctx, nodes...) }
+func (s *Steps) Resume(ctx context.Context, nodes ...*state.StateNode) { s.resume(ctx, nil, nodes...) }
 func (s *Steps) IsEmpty() bool                                         { return s.isEmpty() }

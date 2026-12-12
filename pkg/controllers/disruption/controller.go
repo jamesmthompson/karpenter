@@ -162,7 +162,7 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 	// Idempotently remove this taint from the nodes no move in flight owns before continuing; a drain a restart
 	// interrupted goes on instead (Steps.StartPass).
 	steps := c.executor.Steps()
-	outdatedNodes := steps.StartPass(ctx, c.cluster.ListNodes())
+	outdatedNodes := steps.StartPass(ctx, c.cluster.ListNodes(), slices.Concat(c.rounds.First, c.rounds.Second))
 	if err := state.RequireNoScheduleTaint(ctx, c.kubeClient, false, outdatedNodes...); err != nil {
 		if errors.IsConflict(err) {
 			return reconciler.Result{Requeue: true}, nil

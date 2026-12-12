@@ -212,10 +212,11 @@ func (s *Steps) isEmpty() bool {
 }
 
 // StartPass records that a disruption pass starts, and picks up after a restart: of the nodes that no move in flight
-// owns and that aren't being deleted or rebooted, it resumes those whose drain a restart interrupted (resume.go), and
-// returns the others. The caller reopens those: it removes their disruption taint, DisruptionReason condition and
-// drain record (ClearDrainRecords). A rebooting node keeps its DisruptionReason through its drain.
-func (s *Steps) StartPass(ctx context.Context, nodes []*state.StateNode) (reopen []*state.StateNode) {
+// owns and that aren't being deleted or rebooted, it resumes those whose drain a restart interrupted (resume.go), with
+// the facts of the methods of the drain's reason, and returns the others. The caller reopens those: it removes their
+// disruption taint, DisruptionReason condition and drain record (ClearDrainRecords). A rebooting node keeps its
+// DisruptionReason through its drain.
+func (s *Steps) StartPass(ctx context.Context, nodes []*state.StateNode, methods []Method) (reopen []*state.StateNode) {
 	s.mu.Lock()
 	s.pass++
 	s.mu.Unlock()
@@ -223,7 +224,7 @@ func (s *Steps) StartPass(ctx context.Context, nodes []*state.StateNode) (reopen
 		return s.HasAny(NodeKey(n)) || n.MarkedForDeletion() || n.RebootInProgress()
 	})
 	resumed, reopen := lo.FilterReject(left, func(n *state.StateNode, _ int) bool { return draining(n) })
-	s.resume(ctx, resumed...)
+	s.resume(ctx, methods, resumed...)
 	return reopen
 }
 

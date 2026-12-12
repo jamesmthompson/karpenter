@@ -58,8 +58,9 @@ func draining(n *state.StateNode) bool {
 // deleting again, before the pass counts budgets, and its drain goes on and removes it once it is empty. The drain
 // keeps its start (the Drained condition's transition), so the drain timeout counts from it, and its deadline (the
 // annotation). The checks before step 2 run again before it evicts more, since the cluster may have changed while no
-// move owned the drain; if one fails, the node is reopened as at any other stop.
-func (s *Steps) resume(ctx context.Context, nodes ...*state.StateNode) {
+// move owned the drain; if one fails, the node is reopened as at any other stop. methods are the disruption methods,
+// whose facts the resumed drain takes (resumedFacts).
+func (s *Steps) resume(ctx context.Context, methods []Method, nodes ...*state.StateNode) {
 	for _, n := range nodes {
 		np := &v1.NodePool{}
 		if err := s.KubeClient.Get(ctx, types.NamespacedName{Name: n.Labels()[v1.NodePoolLabelKey]}, np); err != nil {
@@ -75,7 +76,7 @@ func (s *Steps) resume(ctx context.Context, nodes ...*state.StateNode) {
 			return c.Type == v1.ConditionTypeDisruptionReason
 		}).Reason)
 		src := &Candidate{StateNode: n, NodePool: np}
-		m := &Move{ID: uuid.New(), CreatedAt: s.Clock.Now(), Facts: resumedFacts(reason),
+		m := &Move{ID: uuid.New(), CreatedAt: s.Clock.Now(), Facts: resumedFacts(reason, methods),
 			Actions: []Action{{Kind: CloseNode, Source: src}, {Kind: RemoveNode, Source: src}}}
 		for _, p := range lo.Filter(pods, func(p *corev1.Pod, _ int) bool { return podutils.IsReschedulable(p) }) {
 			m.Actions = append(m.Actions, Action{Kind: UnbindPod, Pod: p, Node: src.Key()})
@@ -97,17 +98,23 @@ func (s *Steps) resume(ctx context.Context, nodes ...*state.StateNode) {
 }
 
 // resumedFacts are the facts of a resumed drain: it knows only its reason, from the NodeClaim's DisruptionReason
-// condition, and the class that follows from it. A resumed consolidation drain has the cost bit, so it drains first as
-// consolidation does.
-func resumedFacts(reason v1.DisruptionReason) Facts {
-	class := Graceful
-	switch reason {
-	case v1.DisruptionReasonDrifted:
-		class = Eventual
-	case v1.DisruptionReasonUnhealthy:
-		class = Repair
+// condition. Its class and budget reason are those of the methods with that reason (methods that share a reason
+// share them); for a reason no method has, Drifted is eventual, Unhealthy repair and any other graceful. A resumed
+// graceful drain has the cost bit, so it drains first as consolidation does.
+func resumedFacts(reason v1.DisruptionReason, methods []Method) Facts {
+	f := Facts{Reason: reason, Class: Graceful}
+	if m, ok := lo.Find(methods, func(m Method) bool { return m.Facts().Reason == reason }); ok {
+		f.Class, f.BudgetReason = m.Facts().Class, m.Facts().BudgetReason
+	} else {
+		switch reason {
+		case v1.DisruptionReasonDrifted:
+			f.Class = Eventual
+		case v1.DisruptionReasonUnhealthy:
+			f.Class = Repair
+		}
 	}
-	return Facts{Reason: reason, Class: class, Priority: lo.Ternary(class == Graceful, PriorityCost, 0)}
+	f.Priority = lo.Ternary(f.Class == Graceful, PriorityCost, 0)
+	return f
 }
 
 // ClearDrainRecords removes the record of a drain, the termination-timestamp annotation and the Drained condition, from
