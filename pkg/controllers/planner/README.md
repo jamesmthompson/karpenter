@@ -119,14 +119,23 @@ Everything else the package exports is for the disruption controller and provisi
 
 ## Adding a rule for every move
 
-A rule that holds for every move (a limit across methods, say) goes in this package, never in a method. A counted
-limit follows the budgets, the model to copy: a required check (`requiredChecks`, `checks.go`) that reads the
-cluster afresh before step 1; the same function at planning, through the plan's copy of the counts, read once per
-pass before the first round executes (`Pass.planningBudgets`) and charged by `Plan.Add`; and the executor's admission
-(`Executor.admit`), which, under its lock, charges the moves executing and those ranked ahead, since the first
-round's non-Search methods plan without charging each other. A move counts in cluster state from step 1, which
-marks its sources before admission releases it. What a node contributes to the budget counts
-is `StateNode.BudgetFacts` (`state/budgets.go`).
+A rule that holds for every move goes in this package, never in a method. A rule that caps how many of something the
+moves in flight take together (the disruption budget; a limit per zone, say) is a counted rule (`counts.go`): write a
+`countedRule` in a file of its own and list it in `countedRules`. It has four parts:
+
+- `name`: its check's name;
+- `need(f, sources)`: what a move removing sources takes from each key (a NodePool, a zone);
+- `read(ctx, r, f)`: what each key has left now, as a `tally` (left by key, and `rest` for a key not listed). It
+  returns a function: what may call the API server is done before it, and the function, which only counts, runs
+  under the executor's lock, where the executing moves are counted;
+- `refusal`: why a key can't take a need, in words.
+
+The framework applies it the same way everywhere: at planning (`Plan.Allows`, `Covered`, `Takes`, `Add`, and
+`Simulate` through `Allows`) against counts read once per pass and budget reason before the first round executes and
+charged with each move planned; in its own check before step 1, reading afresh; and at the executor's admission, which
+charges what the executing moves and those ranked ahead need. A node counts in cluster state from step 1, which marks
+a move's sources before admission releases the move. `budgetRule` (`budgets.go`) is the example. A rule that isn't a
+count (NodePool limits, a PDB's drains) is a required check (`requiredChecks`, `checks.go`) with its own admission.
 
 ## One function per rule
 
@@ -137,7 +146,7 @@ formula.
 
 | Rule | The one function | Called by |
 |---|---|---|
-| Budgets | `Budgets.covers` / `coversIn` (`budgets.go`) | `Plan.Allows`, `Plan.Covered`, `Plan.Add`, the budget check, the executor's admission |
+| Budgets, and every counted rule | `budgetRule` (`budgets.go`), applied by `refusal` / `tally.covers` (`counts.go`) | `Plan.Allows`, `Plan.Covered`, `Plan.Add`, the rule's check, the executor's admission |
 | Balanced | `balancedVerdict` (`balanced.go`) | `Plan.Allows` (the delete bound), `Plan.Add` (the score), the balanced check (through `balancedNow`) |
 | NodePool limits | `launchesWithinLimits` (`checks.go`), on `provisioning.LimitsAllow` | `Plan.Add`, the limits check; provisioning's `Create` calls `LimitsAllow` |
 | Drains under a PodDisruptionBudget up to what it allows | `Executor.admitDrain` (`executor.go`) | step 2 (`drainAndRemove`), before its checks |

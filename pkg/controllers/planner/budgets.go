@@ -22,16 +22,16 @@ import (
 	"strings"
 
 	"github.com/samber/lo"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 )
 
-// This file is the disruption budget rule, the one place it is written: how a NodePool's budget is read (budgets),
-// what disrupting sources needs from it (need), and whether what is left covers that need (covers). Planning, the
-// budget check and the executor's admission all go through covers; nothing else compares a budget with a need.
+// This file is the disruption budget rule, the one place it is written: how a NodePool's budget is read
+// (PoolBudgets), what disrupting sources needs from it (need), and the counted rule that puts them together
+// (budgetRule), which planning, the budget check and the executor's admission apply the way they apply every counted
+// rule (counts.go).
 
 // Budgets is how many more nodes each NodePool's budget lets be disrupted for one reason. A NodePool not in it allows
 // none.
@@ -57,35 +57,6 @@ func need(sources []*Candidate) map[string]int {
 		}
 	}
 	return out
-}
-
-// covers is the budget rule: every NodePool has at least the disruptions the sources need.
-func (b Budgets) covers(sources []*Candidate, reason v1.DisruptionReason) error {
-	return b.coversIn(sources, reason, nil)
-}
-
-// coversIn is covers in the NodePools in only (every NodePool if in is nil). Admission judges only the NodePools other
-// moves hold budget in; elsewhere the budget check decides.
-func (b Budgets) coversIn(sources []*Candidate, reason v1.DisruptionReason, in sets.Set[string]) error {
-	for pool, n := range need(sources) {
-		if in != nil && !in.Has(pool) {
-			continue
-		}
-		if b[pool] < n {
-			return fmt.Errorf("NodePool %s allows %d more %s disruptions, the move needs %d", pool, b[pool], strings.ToLower(string(reason)), n)
-		}
-	}
-	return nil
-}
-
-// charge subtracts what sources need from the NodePools in the budgets, down to 0: moves already planned in the pass
-// hold that much. It checks nothing.
-func (b Budgets) charge(sources []*Candidate) {
-	for pool, n := range need(sources) {
-		if left, ok := b[pool]; ok {
-			b[pool] = max(left-n, 0)
-		}
-	}
 }
 
 // PoolBudgets returns each managed NodePool's budget for reason, from the counts cluster state keeps for each
@@ -128,4 +99,31 @@ func (r *Reader) Budgets(ctx context.Context, reason v1.DisruptionReason) (Budge
 		return nil, err
 	}
 	return lo.MapValues(pools, func(b PoolBudget, _ string) int { return b.Left() }), nil
+}
+
+// budgetRule is the disruption budget as a counted rule: a source takes one of its NodePool's disruptions for the
+// move's budget reason (need), and a NodePool has what its budget allows less the nodes disrupting (PoolBudget.Left).
+type budgetRule struct{}
+
+func (budgetRule) name() string { return CheckBudget }
+
+func (budgetRule) need(_ Facts, sources []*Candidate) map[string]int { return need(sources) }
+
+func (budgetRule) read(ctx context.Context, r *Reader, f Facts) (func() tally, error) {
+	pools, err := r.NodePools(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return func() tally {
+		return tally{left: lo.MapValues(r.poolBudgetsOf(pools, f.Budget()), func(b PoolBudget, _ string) int { return b.Left() })}
+	}, nil
+}
+
+func (budgetRule) planning(ctx context.Context, ps *Pass, f Facts) (tally, error) {
+	budgets, err := ps.planningBudgets(ctx, f)
+	return tally{left: budgets}, err
+}
+
+func (budgetRule) refusal(f Facts, pool string, left, need int) string {
+	return fmt.Sprintf("NodePool %s allows %d more %s disruptions, the move needs %d", pool, left, strings.ToLower(string(f.Budget())), need)
 }

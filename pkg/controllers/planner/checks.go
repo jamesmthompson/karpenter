@@ -108,14 +108,14 @@ const (
 // simulation or a read of every node (destinations, balanced, empty), so that the cheaper ones stop a move first.
 func (m *Move) Checks() []Check {
 	first, last := lo.FilterReject(requiredChecks(m), func(c Check, _ int) bool {
-		return c.Name == CheckSources || c.Name == CheckBudget || c.Name == CheckLimits
+		return c.Name == CheckSources || c.Name == CheckLimits || lo.ContainsBy(countedRules, func(r countedRule) bool { return r.name() == c.Name })
 	})
 	return slices.Concat(first, m.Facts.Checks, last)
 }
 
 // requiredChecks are the checks a move's actions require, the same for every method (the table in the design's
 // section 1):
-//   - a source: sources and budget;
+//   - a source: sources, then each counted rule's check (countedRules: the budget, ...);
 //   - add-node and a source: limits;
 //   - unbind-pod: destinations, before steps 1 and 2;
 //   - unbind-pod under the Underutilized budget: balanced;
@@ -125,7 +125,10 @@ func (m *Move) Checks() []Check {
 func requiredChecks(m *Move) []Check {
 	var out []Check
 	if len(m.Sources()) > 0 {
-		out = append(out, sourcesCheck, budgetCheck)
+		out = append(out, sourcesCheck)
+		for _, r := range countedRules {
+			out = append(out, countCheck(r))
+		}
 		if len(m.Launches()) > 0 {
 			out = append(out, limitsCheck)
 		}
@@ -156,18 +159,6 @@ var sourcesCheck = Check{Name: CheckSources, Run: func(ctx context.Context, r *R
 		if ok, why := m.method.ShouldDisrupt(ctx, c); !ok {
 			return Fail("node %s is no longer a candidate%s", c.Name(), lo.Ternary(why == "", "", ": "+why))
 		}
-	}
-	return nil
-}}
-
-// budget: the NodePools' budgets for the move's budget reason still cover its sources (Budgets.covers).
-var budgetCheck = Check{Name: CheckBudget, Run: func(ctx context.Context, r *Reader, m *Move) error {
-	budgets, err := r.Budgets(ctx, m.Facts.Budget())
-	if err != nil {
-		return err
-	}
-	if err := budgets.covers(m.Sources(), m.Facts.Budget()); err != nil {
-		return Fail("%s", err)
 	}
 	return nil
 }}

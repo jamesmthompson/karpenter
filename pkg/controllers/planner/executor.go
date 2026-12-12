@@ -30,7 +30,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
@@ -157,7 +156,7 @@ func (e *Executor) ranked(moves []*Move) rankedPlan {
 	for _, m := range ordered {
 		e.rank[m] = e.nextRank
 		e.nextRank++
-		if rechecked(m) && len(need(m.Sources())) > 0 {
+		if rechecked(m) && needsCount(m.Facts, m.Sources()) {
 			e.awaiting[m] = true
 		}
 	}
@@ -352,19 +351,18 @@ func (e *Executor) stopAwaiting(m *Move) {
 }
 
 // admit blocks until m can run alongside the moves executing now, then records it as executing. It can run when no
-// executing move's footprint overlaps it, and every NodePool it removes nodes from has budget left for it after the
-// sources of the executing moves and of the moves ahead of it still awaiting admission. Sources of every reason count
+// executing move's footprint overlaps it, and every counted rule (countedRules: the budget, ...) has left what m needs
+// after what the executing moves and the moves ahead of it still awaiting admission need. Sources of every reason count
 // against a NodePool's budget, as a node marked for deletion counts against every reason's budget.
 //
-// A NodePool's budget left counts the nodes already marked deleting. It is read under the executor's lock, in the same
-// step as the executing moves are counted: a move marks its sources before it releases (under the lock), so every
-// executing move is counted either as marked or as executing, never neither. Only the NodePools are listed before the
-// lock, since listing them can call the API server.
+// A rule's counts are read under the executor's lock (countedRule.read), in the same step as the executing moves are
+// counted: a move marks its sources before it releases (under the lock), so every executing move is counted either as
+// marked or as executing, never neither. What may call the API server (listing NodePools) is read before the lock.
 //
-// If a NodePool's budget is used up and no executing or higher-ranked awaiting move holds any of it, m runs anyway,
-// and its budget check stops it. The wait ends when ctx does; a move admit returns an error for holds no budget.
+// If a key of a rule is used up and no executing or higher-ranked awaiting move holds any of it, m runs anyway, and the
+// rule's check stops it. The wait ends when ctx does; a move admit returns an error for holds nothing.
 func (e *Executor) admit(ctx context.Context, m *Move) (err error) {
-	needsBudget := len(need(m.Sources())) > 0
+	needs := lo.Map(countedRules, func(r countedRule, _ int) map[string]int { return r.need(m.Facts, m.Sources()) })
 	stop := context.AfterFunc(ctx, func() {
 		e.mu.Lock()
 		defer e.mu.Unlock()
@@ -377,22 +375,32 @@ func (e *Executor) admit(ctx context.Context, m *Move) (err error) {
 		}
 	}()
 	for {
-		var pools map[string]*v1.NodePool
-		if needsBudget {
-			if pools, err = e.base.NodePools(ctx); err != nil {
+		reads := make([]func() tally, len(countedRules))
+		for i, r := range countedRules {
+			if len(needs[i]) == 0 {
+				continue
+			}
+			if reads[i], err = r.read(ctx, e.base, m.Facts); err != nil {
 				return err
 			}
 		}
 		e.mu.Lock()
-		budgets := Budgets(lo.MapValues(e.base.poolBudgetsOf(pools, m.Facts.Budget()), func(b PoolBudget, _ string) int { return b.Left() }))
 		holders := e.budgetHolders(m)
-		held := sets.New[string]()
-		for _, o := range holders {
-			budgets.charge(o.Sources())
-			held.Insert(lo.Keys(need(o.Sources()))...)
+		blocked := e.overlapsInflight(m)
+		for i, r := range countedRules {
+			if blocked || reads[i] == nil {
+				continue
+			}
+			left, held := reads[i](), sets.New[string]()
+			for _, o := range holders {
+				need := r.need(o.Facts, o.Sources())
+				left.charge(need)
+				held.Insert(lo.Keys(need)...)
+			}
+			// Only the keys another move holds can block m here; elsewhere the rule's check decides.
+			_, _, ok := left.covers(needs[i], held)
+			blocked = !ok
 		}
-		// Only the NodePools another move holds budget in can block m here; elsewhere its budget check decides.
-		blocked := e.overlapsInflight(m) || budgets.coversIn(m.Sources(), m.Facts.Budget(), held) != nil
 		if !blocked {
 			e.inflight[m.ID] = m
 			if e.awaiting[m] {

@@ -39,9 +39,10 @@ type Plan struct {
 	method Method
 	facts  Facts
 	state  *methodState
-	// budgets are what the budgets for facts.Budget() have left in the pass: read when the plan starts, less the
-	// sources of the moves before it and of the moves it took.
-	budgets Budgets
+	// counts are what each counted rule (countedRules, in order) has left in the pass: read when the plan starts, less
+	// what the moves before it and the moves it took need.
+	rules  []countedRule
+	counts []tally
 	// totals are the Balanced NodePools' totals, read once, when a move first needs them.
 	totals map[string]nodePoolTotals
 	moves  []*Move
@@ -108,7 +109,7 @@ func (p *Plan) stop() {
 // pods to move under the Underutilized budget, Balanced (a delete saves the most, so a source that fails it here fails
 // it in any move). A method calls it before simulating, to skip a simulation. A refusal for budget is recorded.
 func (p *Plan) Allows(ctx context.Context, sources ...*Candidate) bool {
-	if p.budgets.covers(sources, p.facts.Budget()) != nil {
+	if p.refusal(p.counts, sources) != "" {
 		p.refused = true
 		return false
 	}
@@ -121,15 +122,16 @@ func (p *Plan) Allows(ctx context.Context, sources ...*Candidate) bool {
 	return p.ownChecksPass(ctx, m, true)
 }
 
-// Covered returns, in order, the candidates the budget left in the pass covers together: each is kept if the budget
-// covers it with those kept before it. It takes nothing from the budget. Leaving one out is a refusal for budget.
+// Covered returns, in order, the candidates the budget (and every counted rule) left in the pass covers together: each
+// is kept if it is covered with those kept before it. It takes nothing from the budget. Leaving one out is a refusal
+// for budget.
 func (p *Plan) Covered(_ context.Context, cs []*Candidate) []*Candidate {
-	left := Budgets(lo.Assign(map[string]int{}, p.budgets))
+	left := lo.Map(p.counts, func(t tally, _ int) tally { return t.clone() })
 	out := lo.Filter(cs, func(c *Candidate, _ int) bool {
-		if left.covers([]*Candidate{c}, p.facts.Budget()) != nil {
+		if p.refusal(left, []*Candidate{c}) != "" {
 			return false
 		}
-		left.charge([]*Candidate{c})
+		charge(p.rules, left, p.facts, []*Candidate{c})
 		return true
 	})
 	if len(out) < len(cs) {
@@ -154,7 +156,7 @@ func (p *Plan) Add(ctx context.Context, m *Move) bool {
 			}
 		})
 	}
-	p.budgets.charge(m.Sources())
+	charge(p.rules, p.counts, p.facts, m.Sources())
 	p.moves = append(p.moves, m)
 	return true
 }
@@ -167,9 +169,9 @@ func (p *Plan) Takes(ctx context.Context, m *Move) bool { return p.judge(ctx, m,
 func (p *Plan) judge(ctx context.Context, m *Move, publish bool) bool {
 	p.own(m)
 	m.CreatedAt = p.pass.reader.Clock.Now()
-	if err := p.budgets.covers(m.Sources(), p.facts.Budget()); err != nil {
+	if why := p.refusal(p.counts, m.Sources()); why != "" {
 		p.refused = true
-		log.FromContext(ctx).V(1).Info("not proposing a move, the budget left in the pass doesn't cover it", "move", m.String(), "reason", err)
+		log.FromContext(ctx).V(1).Info("not proposing a move, the budget left in the pass doesn't cover it", "move", m.String(), "reason", why)
 		return false
 	}
 	if len(m.Sources()) > 0 && len(m.Launches()) > 0 {
@@ -308,6 +310,16 @@ func Each[T Keyed](p *Plan, items []T, opts ...EachOption) iter.Seq[T] {
 
 // eachResume is the key of the item Each starts at next.
 type eachResume string
+
+// budgetLeft is what the plan's disruption budgets have left, by NodePool.
+func (p *Plan) budgetLeft() map[string]int {
+	for i, r := range p.rules {
+		if _, ok := r.(budgetRule); ok {
+			return p.counts[i].left
+		}
+	}
+	return nil
+}
 
 // own makes a move the plan's method's.
 func (p *Plan) own(m *Move) *Move {

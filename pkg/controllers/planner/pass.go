@@ -30,8 +30,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
-
 	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
 	disruptionmetrics "sigs.k8s.io/karpenter/pkg/controllers/disruption/metrics"
 	"sigs.k8s.io/karpenter/pkg/events"
@@ -74,9 +72,10 @@ type Pass struct {
 	mu       sync.Mutex
 	deadline time.Time
 	listings map[Class]*classListing
-	// pools are each budget reason's NodePool budgets, read once in the pass: before the first round executes, so
-	// cluster state doesn't count the first round's sources as disrupting when the second round charges them again.
-	pools map[v1.DisruptionReason]map[string]PoolBudget
+	// counts are each counted rule's counts for each budget reason, read once in the pass (planningCounts): before the
+	// first round executes, so cluster state doesn't count the first round's sources as disrupting when the second
+	// round charges them again.
+	counts map[string]tally
 	// stoppedIn are the Search methods (Facts.Metric) the time budget stopped partway, and notReached those it ran
 	// out before, in order.
 	stoppedIn, notReached []string
@@ -91,7 +90,7 @@ type classListing struct {
 // NewPass starts a pass. reader reads as checks do; recorder publishes planning's events.
 func NewPass(reader *Reader, recorder events.Recorder, memory *Memory) *Pass {
 	return &Pass{reader: reader, planning: reader.Planning(recorder), recorder: recorder, memory: memory, listings: map[Class]*classListing{},
-		pools: map[v1.DisruptionReason]map[string]PoolBudget{}}
+		counts: map[string]tally{}}
 }
 
 // StartTimeBudget starts the time budget the Search methods share: they generate for at most d from now, on the
@@ -167,18 +166,18 @@ func (ps *Pass) generate(ctx context.Context, m Method, before []*Move, holding 
 		}
 		p.state.startSweep(at)
 	}
-	budgets, err := ps.planningBudgets(ctx, facts)
+	counts, err := ps.planningCounts(ctx, facts)
 	if err != nil {
 		return p, err
 	}
+	p.rules, p.counts = countedRules, counts
 	planned := sets.New[string]()
 	for _, b := range before {
-		budgets.charge(b.Sources())
+		charge(p.rules, p.counts, facts, b.Sources())
 		planned.Insert(lo.Map(b.Sources(), func(c *Candidate, _ int) string { return c.Key() })...)
 	}
-	p.budgets = budgets
 	// A Search method doesn't generate when no NodePool has budget left for it.
-	if facts.Search && !lo.SomeBy(lo.Values(budgets), func(n int) bool { return n > 0 }) {
+	if facts.Search && !lo.SomeBy(lo.Values(p.budgetLeft()), func(n int) bool { return n > 0 }) {
 		countf("generation-skipped/%s", facts.Metric)
 		return p, nil
 	}
@@ -225,29 +224,21 @@ func (ps *Pass) candidates(ctx context.Context, class Class) ([]*Candidate, erro
 	return l.candidates, l.err
 }
 
-// planningBudgets are what the budgets for the method's budget reason have left. Each reason's are read once in the
-// pass, publishing a NodePoolBlockedForDisruptionReason event for each NodePool with nodes whose budget allows no
-// disruption.
+// planningBudgets are what the budgets for the method's budget reason have left, for planning (budgetRule.planning,
+// read once in the pass for each reason): it publishes a NodePoolBlockedForDisruptionReason event for each NodePool
+// with nodes whose budget allows no disruption, and the budget metrics.
 func (ps *Pass) planningBudgets(ctx context.Context, f Facts) (Budgets, error) {
-	ps.mu.Lock()
-	pools, ok := ps.pools[f.Budget()]
-	ps.mu.Unlock()
-	if !ok {
-		var err error
-		if pools, err = ps.reader.PoolBudgets(ctx, f.Budget()); err != nil {
-			return nil, fmt.Errorf("building disruption budgets, %w", err)
+	pools, err := ps.reader.PoolBudgets(ctx, f.Budget())
+	if err != nil {
+		return nil, fmt.Errorf("building disruption budgets, %w", err)
+	}
+	for name, b := range pools {
+		labels := map[string]string{metrics.NodePoolLabel: name, metrics.ReasonLabel: strings.ToLower(string(f.Budget()))}
+		disruptionmetrics.NodePoolAllowedDisruptions.Set(float64(b.Allowed), labels)
+		disruptionmetrics.NodePoolNodesConsumingBudgets.Set(float64(b.Busy), labels)
+		if b.Nodes != 0 && b.Allowed == 0 {
+			ps.recorder.Publish(disruptionevents.NodePoolBlockedForDisruptionReason(b.NodePool, f.Budget()))
 		}
-		for name, b := range pools {
-			labels := map[string]string{metrics.NodePoolLabel: name, metrics.ReasonLabel: strings.ToLower(string(f.Budget()))}
-			disruptionmetrics.NodePoolAllowedDisruptions.Set(float64(b.Allowed), labels)
-			disruptionmetrics.NodePoolNodesConsumingBudgets.Set(float64(b.Busy), labels)
-			if b.Nodes != 0 && b.Allowed == 0 {
-				ps.recorder.Publish(disruptionevents.NodePoolBlockedForDisruptionReason(b.NodePool, f.Budget()))
-			}
-		}
-		ps.mu.Lock()
-		ps.pools[f.Budget()] = pools
-		ps.mu.Unlock()
 	}
 	return lo.MapValues(pools, func(b PoolBudget, _ string) int { return b.Left() }), nil
 }
@@ -296,7 +287,7 @@ func (ps *Pass) Run(ctx context.Context, exec *Executor, rounds Rounds, opts Opt
 	before := lo.Map(first, func(m *Move, _ int) *Move { return &Move{Facts: m.Facts, Actions: slices.Clone(m.Actions)} })
 	footprints := lo.Map(first, func(m *Move, _ int) Footprint { return m.Footprint() })
 	for _, m := range rounds.Second {
-		if _, err := ps.planningBudgets(ctx, m.Facts()); err != nil {
+		if _, err := ps.planningCounts(ctx, m.Facts()); err != nil {
 			return Result{}, err
 		}
 	}
