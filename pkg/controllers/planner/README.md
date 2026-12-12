@@ -130,6 +130,11 @@ moves in flight take together (the disruption budget; a limit per zone, say) is 
   under the executor's lock, where the executing moves are counted;
 - `refusal`: why a key can't take a need, in words.
 
+A rule configured by an operator option reads it in `read` (`options.FromContext(ctx)`); a disabled rule returns a
+tally with `rest: math.MaxInt`. `read`'s counting function runs under the executor's lock at every admission, so a
+rule that would count every node there keeps its counts in cluster state, as the budget does (`state/budgets.go`).
+"Releases" above is `Executor.release`, after step 1.
+
 The framework applies it the same way everywhere: at planning (`Plan.Allows`, `Covered`, `Takes`, `Add`, and
 `Simulate` through `Allows`) against counts read once per pass and budget reason before the first round executes and
 charged with each move planned; in its own check before step 1, reading afresh; and at the executor's admission, which
