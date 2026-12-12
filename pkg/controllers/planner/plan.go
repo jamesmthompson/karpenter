@@ -182,9 +182,8 @@ func (p *Plan) Errored(ctx context.Context, err error, msg string, keysAndValues
 	disruptionmetrics.GenerationErrorsTotal.Inc(map[string]string{metrics.ReasonLabel: strings.ToLower(string(p.facts.Reason)), disruptionmetrics.ConsolidationTypeLabel: p.facts.Metric})
 }
 
-// Blocked publishes why a candidate the method considered can't be disrupted, as Pass.Generate publishes why a node
-// isn't a candidate: Unconsolidatable for a graceful method, DisruptionBlocked otherwise. An empty why publishes
-// nothing.
+// Blocked publishes why a candidate the method considered can't be disrupted: Unconsolidatable for a graceful method,
+// DisruptionBlocked otherwise. An empty why publishes nothing. The pass publishes the why of ShouldDisrupt the same way.
 func (p *Plan) Blocked(c *Candidate, why string) {
 	if c.NodeClaim == nil || why == "" {
 		return

@@ -191,12 +191,8 @@ func (ps *Pass) generate(ctx context.Context, m Method, before []*Move, holding 
 			return false
 		}
 		ok, why := m.ShouldDisrupt(ctx, c)
-		if !ok && why != "" && c.NodeClaim != nil {
-			if facts.Class == Graceful {
-				ps.recorder.Publish(disruptionevents.Unconsolidatable(c.Node, c.NodeClaim, why)...)
-			} else {
-				ps.recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim, why)...)
-			}
+		if !ok {
+			p.Blocked(c, why)
 		}
 		return ok
 	})
