@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"strings"
-	"time"
 
 	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/samber/lo"
@@ -45,6 +44,7 @@ import (
 	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
 	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
+	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 )
 
 // This file is the simulation of a move: which pods it plans room for and how, by the facts of its method (settings),
@@ -369,12 +369,16 @@ func (p *Plan) simulationContext(ctx context.Context) (context.Context, context.
 // AllPlaced reports whether every pod of the sources, and every pending pod, has somewhere to go.
 func (s *Simulation) AllPlaced() bool { return !s.skipped && s.results.AllNonPendingPodsScheduled() }
 
-// Errors says why pods have nowhere to go, or is "" if the simulation didn't run to an answer.
+// Errors says why pods have nowhere to go, as a sentence for Plan.Blocked: "" if every pod has somewhere, or the
+// simulation didn't run to an answer.
 func (s *Simulation) Errors() string {
 	if s.skipped {
 		return ""
 	}
-	return s.results.NonPendingPodSchedulingErrors()
+	if why := s.results.NonPendingPodSchedulingErrors(); why != "" {
+		return pretty.Sentence(why)
+	}
+	return ""
 }
 
 // NewNodeClaims are the new NodeClaims the simulation needs, in order.
@@ -386,7 +390,6 @@ type MoveOption func(*moveOptions)
 type moveOptions struct {
 	launches    []*pscheduling.NodeClaim
 	launching   bool
-	drainWithin *time.Duration
 	removeFirst TerminateFirstReason
 }
 
@@ -399,11 +402,6 @@ func Launching(ncs ...*pscheduling.NodeClaim) MoveOption {
 // refills, which provisioning launches once the sources are gone (legacy repair).
 func RemoveFirst(reason TerminateFirstReason) MoveOption {
 	return func(o *moveOptions) { o.removeFirst = reason }
-}
-
-// DrainWithin bounds the drain of each source (Move.DrainWithin).
-func DrainWithin(d time.Duration) MoveOption {
-	return func(o *moveOptions) { o.drainWithin = &d }
 }
 
 // Move is the move the simulation planned: it removes the sources, adds the NodeClaims the simulation needs, unbinds
@@ -419,7 +417,7 @@ func (s *Simulation) Move(opts ...MoveOption) *Move {
 		launches = o.launches
 	}
 	m := Delete(s.sources...)
-	m.TerminateFirst, m.DrainWithin, m.settings = s.terminateFirst, o.drainWithin, &s.settings
+	m.TerminateFirst, m.settings = s.terminateFirst, &s.settings
 	if o.removeFirst != "" && m.TerminateFirst == "" {
 		m.TerminateFirst = o.removeFirst
 	}

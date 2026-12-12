@@ -27,7 +27,6 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
-	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 )
 
 // Drift replaces nodes whose NodeClaim has drifted from its NodePool or NodeClass, one node per pass.
@@ -68,9 +67,7 @@ func (d *Drift) Generate(ctx context.Context, p *planner.Plan, candidates []*pla
 			return err
 		}
 		if !sim.AllPlaced() {
-			if why := sim.Errors(); why != "" {
-				p.Blocked(c, pretty.Sentence(why))
-			}
+			p.Blocked(c, sim.Errors())
 			continue
 		}
 		// Delete if the pods fit on existing nodes, replace with what the simulation needs otherwise, or remove

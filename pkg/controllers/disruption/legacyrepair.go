@@ -31,7 +31,6 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
-	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 )
 
 // LegacyRepair is node repair as the legacy node.health controller did it, for --legacy-node-repair: a node with a
@@ -132,13 +131,13 @@ func (l *LegacyRepair) Generate(ctx context.Context, p *planner.Plan, candidates
 			return err
 		}
 		if !sim.AllPlaced() {
-			if why := sim.Errors(); why != "" {
-				p.Blocked(c, pretty.Sentence(why))
-			}
+			p.Blocked(c, sim.Errors())
 			continue
 		}
 		// The legacy contract: the node is drained at once, and replaced by provisioning once it is gone.
-		p.Add(ctx, sim.Move(planner.DrainWithin(0), planner.RemoveFirst(planner.TerminateFirstLegacyRepair)))
+		m := sim.Move(planner.RemoveFirst(planner.TerminateFirstLegacyRepair))
+		m.DrainWithin = lo.ToPtr(time.Duration(0))
+		p.Add(ctx, m)
 	}
 	return nil
 }

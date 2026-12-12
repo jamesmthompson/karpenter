@@ -185,9 +185,7 @@ func (r *Repair) Generate(ctx context.Context, p *planner.Plan, candidates []*pl
 				return err
 			}
 			if !sim.AllPlaced() {
-				if why := sim.Errors(); why != "" {
-					p.Blocked(c, pretty.Sentence(why))
-				}
+				p.Blocked(c, sim.Errors())
 				continue
 			}
 			m = sim.Move()
