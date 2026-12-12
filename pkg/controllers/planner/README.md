@@ -63,7 +63,8 @@ each step, ranking, running moves together, undo, resuming after a restart, even
 2. `ShouldDisrupt(ctx, c)` says whether node `c` is its candidate, and if not, why (or "" to say nothing). Planning
    publishes the why; the sources check calls it again before the steps. It sees only nodes the framework already
    let through: not deleting, not do-not-disrupt, of a known NodePool, not taken by another move, and with no pod
-   that blocks the method's class.
+   that blocks the method's class. `c.Labels()` are the node's labels (its NodeClaim's until it registers); `c.Price`
+   is 0 when the price isn't known.
 3. `Generate(ctx, p, candidates)` proposes moves for its candidates, in the order it chooses. Drift's loop, less its
    ordering and terminate-first option:
 
@@ -116,6 +117,17 @@ generating until the cluster changes.
 Everything else the package exports is for the disruption controller and provisioning (`Executor`, `Steps`, `Pass`,
 `Memory`, `Rounds`, `Options`, `Clients`, `Install`) or for tests that inspect moves and steps.
 
+## Adding a rule for every move
+
+A rule that holds for every move (a limit across methods, say) goes in this package, never in a method. A counted
+limit follows the budgets, the model to copy: a required check (`requiredChecks`, `checks.go`) that reads the
+cluster afresh before step 1; the same function at planning, through the plan's copy of the counts, read once per
+pass before the first round executes (`Pass.planningBudgets`) and charged by `Plan.Add`; and the executor's admission
+(`Executor.admit`), which, under its lock, charges the moves executing and those ranked ahead, since the first
+round's non-Search methods plan without charging each other. A move counts in cluster state from step 1, which
+marks its sources before admission releases it. What a node contributes to the budget counts
+is `StateNode.BudgetFacts` (`state/budgets.go`).
+
 ## One function per rule
 
 A rule that planning applies early, to save a simulation or a doomed move, and that a check applies again before a
@@ -131,7 +143,7 @@ formula.
 | Drains under a PodDisruptionBudget up to what it allows | `Executor.admitDrain` (`executor.go`) | step 2 (`drainAndRemove`), before its checks |
 | A method's own rule | its `Check.Run` | `Plan.Allows` and `Plan.Add` at planning, and before the steps the check lists |
 | consolidateAfter, the consolidation candidate rule | `underutilized` (`disruption/consolidation.go`) | `ShouldDisrupt` of single-node, multi-node and pair consolidation, so the sources check too |
-| Cheaper replacement, spot-to-spot, pinning to spot | `consolidate` / `cheaperReplacement` (`disruption/consolidation.go`), `CapLaunchPrice` | the three consolidation methods |
+| Cheaper replacement, spot-to-spot, pinning to spot | `consolidate` / `cheaperReplacement` (`disruption/consolidation.go`), `PinToSpot` | the three consolidation methods |
 | Drift back-off | `DriftBackoff.Check` and `Record` (`disruption/backoff.go`) | drift and static drift, at planning and before step 1; their `Finished` |
 | Static replacement rule | `staticPool.decide` and `staticCheck` (`disruption/static.go`) | static drift and repair |
 | Unhealthy cutoff | `breakerCheck` / `unhealthyPools` (`disruption/repair.go`) | repair and legacy repair, at planning and before step 1 |

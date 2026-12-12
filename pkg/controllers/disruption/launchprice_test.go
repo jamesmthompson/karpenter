@@ -40,7 +40,7 @@ import (
 // cappedDeprecation is the test-only deprecation method with a price rule, written as a method author would: a
 // replacement costs at most 110% of the node it replaces. The rule is a check of the method's, so planning and the check
 // before step 1 call the same rule; it checks with MaxLaunchPrice, the most the launches can cost. pin narrows the
-// replacements to the cap first, pinning them to spot, as consolidation does (CapLaunchPrice).
+// replacements to the cap first (CapLaunchPrice) and pins them to spot, as consolidation does (PinToSpot).
 type cappedDeprecation struct {
 	deprecation
 	pin bool
@@ -84,6 +84,9 @@ func (d *cappedDeprecation) Generate(ctx context.Context, p *planner.Plan, candi
 			capped, err := planner.CapLaunchPrice(1.1*c.Price, sim.NewNodeClaims()...)
 			if err != nil {
 				continue
+			}
+			for _, nc := range capped {
+				planner.PinToSpot(nc)
 			}
 			opts = append(opts, planner.Launching(capped...))
 		}
