@@ -52,8 +52,8 @@ each step, ranking, running moves together, undo, resuming after a restart, even
      (do-not-disrupt, a PDB allowing 0), no drain deadline (emptiness, consolidation). `Eventual`: blocked pods are
      allowed if the NodeClaim has a terminationGracePeriod, which bounds the drain, and the simulation plans room for
      blocked pods a controller recreates (drift). `Repair`: every pod, with the repair policy's drain bound.
-   - `Priority`: its bit in the ranking (`order.go`). Moves compare by their bits; a method that ranks between two
-     existing ones needs a new bit there.
+   - `Priority`: its bit in the ranking. Moves compare by their bits; a method that ranks between two existing ones
+     needs a new bit in `order.go`'s list (a `1 << iota` list, least significant first; nothing stores the values).
    - `Checks`: its own rules, if any (a `Check`: `Run` returns nil, a `Fail(...)`, or an error reading the cluster).
      Each runs before the steps it lists (`Steps`; nil means before step 1), and one that runs before step 1 also runs
      when the plan judges a move (`Allows` on deleting the sources, `Add` on the move).
