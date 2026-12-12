@@ -23,6 +23,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
@@ -65,9 +66,11 @@ var _ = Describe("A counted rule", func() {
 		moves := emptinessMoves(exec)
 		Expect(moves).To(HaveLen(3))
 		DeferCleanup(planner.WithGroupCap(groupLabel, 1))
-		// A node of the group is being deleted for a reason Karpenter doesn't control: it counts, and the move stops.
-		cluster.MarkForDeletion(ExpectStateNodeExists(cluster, nodes[2]).ProviderID())
-		out := exec.Execute(ctx, moves[:1])
+		// Another node of the group is being deleted for a reason Karpenter doesn't control: it counts, and the move
+		// stops.
+		move, other := moves[0], lo.Filter(nodes, func(n *corev1.Node, _ int) bool { return n.Name != moves[0].Sources()[0].Name() })[0]
+		cluster.MarkForDeletion(ExpectStateNodeExists(cluster, other).ProviderID())
+		out := exec.Execute(ctx, []*planner.Move{move})
 		Expect(out.Started).To(BeEmpty())
 		for _, err := range out.Stopped {
 			Expect(planner.StoppedBy(err)).To(Equal(planner.CheckGroup))
