@@ -99,6 +99,7 @@ const (
 	CheckSources      = "sources"
 	CheckBudget       = "budget"
 	CheckLimits       = "limits"
+	CheckLaunchPrice  = "launch-price"
 	CheckDestinations = "destinations"
 	CheckBalanced     = "balanced"
 	CheckEmpty        = "empty"
@@ -108,7 +109,7 @@ const (
 // simulation or a read of every node (destinations, balanced, empty), so that the cheaper ones stop a move first.
 func (m *Move) Checks() []Check {
 	first, last := lo.FilterReject(requiredChecks(m), func(c Check, _ int) bool {
-		return c.Name == CheckSources || c.Name == CheckLimits || lo.ContainsBy(countedRules, func(r countedRule) bool { return r.name() == c.Name })
+		return c.Name == CheckSources || c.Name == CheckLimits || c.Name == CheckLaunchPrice || lo.ContainsBy(countedRules, func(r countedRule) bool { return r.name() == c.Name })
 	})
 	return slices.Concat(first, m.Facts.Checks, last)
 }
@@ -117,6 +118,7 @@ func (m *Move) Checks() []Check {
 // section 1):
 //   - a source: sources, then each counted rule's check (countedRules: the budget, ...);
 //   - add-node and a source: limits;
+//   - a cap on what the move launches (CapLaunches): launch-price;
 //   - unbind-pod: destinations, before steps 1 and 2;
 //   - unbind-pod under the Underutilized budget: balanced;
 //   - remove-node: empty, before steps 2 and 3.
@@ -132,6 +134,9 @@ func requiredChecks(m *Move) []Check {
 		if len(m.Launches()) > 0 {
 			out = append(out, limitsCheck)
 		}
+	}
+	if m.launchCap != nil {
+		out = append(out, launchPriceCheck)
 	}
 	if len(m.Of(UnbindPod)) > 0 {
 		out = append(out, destinationsCheck)

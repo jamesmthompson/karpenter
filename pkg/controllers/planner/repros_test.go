@@ -75,11 +75,7 @@ func consolidating() *testMethod {
 					m = sim.Move()
 				case 1:
 					// Cheaper than c: at most the largest price below c's.
-					capped, err := planner.CapLaunchPrice(math.Nextafter(c.Price, 0), ncs[0])
-					if err != nil {
-						continue
-					}
-					m = sim.Move(planner.Launching(capped...))
+					m = sim.Move(planner.CapLaunches(math.Nextafter(c.Price, 0)))
 				default:
 					continue
 				}

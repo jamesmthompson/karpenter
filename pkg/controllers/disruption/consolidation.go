@@ -148,12 +148,8 @@ func cheaperReplacement(ctx context.Context, nc *pscheduling.NodeClaim, sources 
 		return nil, "Can't replace with a cheaper node"
 	}
 	if !spot {
-		launchable, err := planner.CapLaunchPrice(math.MaxFloat64, capped)
-		if err != nil {
-			return nil, fmt.Sprintf("Filtering by price: %v", err)
-		}
-		planner.PinToSpot(launchable[0])
-		return launchable[0], ""
+		pinToSpot(capped)
+		return capped, ""
 	}
 	if len(sources) > 1 {
 		return capped, ""
@@ -172,6 +168,23 @@ func cheaperReplacement(ctx context.Context, nc *pscheduling.NodeClaim, sources 
 	}
 	capped.InstanceTypeOptions = lo.Slice(capped.InstanceTypeOptions, 0, keep)
 	return capped, ""
+}
+
+// pinToSpot requires spot for a launch that allows spot and on-demand and has a launchable spot offering, so a spot
+// shortage fails the launch instead of falling back to dearer on-demand: the price consolidation filtered by
+// (WorstLaunchPrice) is the spot price of such a launch. It changes nc.
+func pinToSpot(nc *pscheduling.NodeClaim) {
+	ct := nc.Requirements.Get(v1.CapacityTypeLabelKey)
+	if cloudprovider.HasCapacityTypeClass(ct, cloudprovider.CapacityTypeClassSpot) &&
+		cloudprovider.HasCapacityTypeClass(ct, cloudprovider.CapacityTypeClassOnDemand) && hasSpotOffering(nc) {
+		nc.Requirements.Add(scheduling.NewRequirement(v1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, v1.CapacityTypeSpot))
+	}
+}
+
+func hasSpotOffering(nc *pscheduling.NodeClaim) bool {
+	return lo.ContainsBy(nc.InstanceTypeOptions, func(it *cloudprovider.InstanceType) bool {
+		return it.Offerings.Launchable().Compatible(nc.Requirements).HasCompatible(cloudprovider.CapacityTypeClassRequirements(cloudprovider.CapacityTypeClassSpot))
+	})
 }
 
 // replacementOptions narrows nc, in place, to the instance types that may replace sources, cheapest first, before any

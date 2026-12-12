@@ -174,6 +174,15 @@ func (p *Plan) judge(ctx context.Context, m *Move, publish bool) bool {
 		log.FromContext(ctx).V(1).Info("not proposing a move, the budget left in the pass doesn't cover it", "move", m.String(), "reason", why)
 		return false
 	}
+	if err := m.overCap(); err != nil {
+		log.FromContext(ctx).V(1).Info("not proposing a move, its launches can cost more than its cap", "move", m.String(), "reason", err)
+		if publish {
+			for _, c := range m.Sources() {
+				p.Blocked(c, err.Error())
+			}
+		}
+		return false
+	}
 	if len(m.Sources()) > 0 && len(m.Launches()) > 0 {
 		if err := launchesWithinLimits(ctx, p.pass.reader, m); err != nil {
 			log.FromContext(ctx).V(1).Info("not proposing a move, its launches would exceed NodePool limits", "move", m.String(), "reason", err)

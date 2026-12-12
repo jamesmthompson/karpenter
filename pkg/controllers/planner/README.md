@@ -92,13 +92,16 @@ each step, ranking, running moves together, undo, resuming after a restart, even
    work for sources that can't go.
 
    A move comes from `sim.Move()`: remove the sources, launch what the simulation needs, move their pods. To cap
-   what it launches, `CapLaunchPrice(max, sim.NewNodeClaims()...)` narrows the launches so that together they cost at
-   most `max` per hour, and `sim.Move(Launching(capped...))` launches them; a check that keeps the cap before step 1
-   compares `MaxLaunchPrice` of each of `Move.Launches()` with `SumPrice(Move.Sources())`. `RemoveFirst(reason)`
-   removes the sources before provisioning replaces them. `Delete(c...)` removes nodes whose pods have somewhere to
-   go already, `Reboot(c)` reboots one, `ReplaceFromTemplate` replaces a node of a static NodePool. Set
-   `Move.DrainWithin` to bound a drain. `TerminateFirstIf(gate)` lets `Simulate` plan a node that holds a full
-   capacity reservation to go before its replacement.
+   what it launches, `sim.Move(CapLaunches(max))`: together its launches cost at most `max` per hour, at the most
+   they can cost (`MaxLaunchPrice`: any launchable offering they allow, of any capacity type). The framework narrows
+   the launches to the instance types and capacity types within the cap (a launch that allows spot and on-demand,
+   where only spot fits, launches spot), and `Add` and the check before step 1 check the same price, so a capped move
+   launches only what its cap was checked on. Write no price check and pin nothing; if nothing fits, `Add` refuses the
+   move and publishes why. `RemoveFirst(reason)` removes the sources before provisioning replaces them (such a move
+   can't be capped). `Delete(c...)` removes nodes whose pods have somewhere to go already, `Reboot(c)` reboots one,
+   `ReplaceFromTemplate` replaces a node of a static NodePool. Set `Move.DrainWithin` to bound a drain.
+   `TerminateFirstIf(gate)` lets `Simulate` plan a node that holds a full capacity reservation to go before its
+   replacement.
 4. Register the method in `disruption/methods.go` (`NewRounds`). The first round (repair, drift, emptiness) executes
    while the second (consolidation) generates against what the first leaves.
 
@@ -169,7 +172,8 @@ formula.
 | Drains under a PodDisruptionBudget up to what it allows | `Executor.admitDrain` (`executor.go`) | step 2 (`drainAndRemove`), before its checks |
 | A method's own rule | its `Check.Run` | `Plan.Allows` and `Plan.Add` at planning, and before the steps the check lists |
 | consolidateAfter, the consolidation candidate rule | `underutilized` (`disruption/consolidation.go`) | `ShouldDisrupt` of single-node, multi-node and pair consolidation, so the sources check too |
-| Cheaper replacement, spot-to-spot, pinning to spot | `consolidate` / `cheaperReplacement` (`disruption/consolidation.go`), `PinToSpot` | the three consolidation methods |
+| A cap on what a move launches | `CapLaunches`, narrowed by `capLaunches` and checked by `Move.overCap` (`launchprice.go`), on `MaxLaunchPrice` | `Simulation.Move` narrows; `Plan.Add` and the launch-price check before step 1 check |
+| Cheaper replacement, spot-to-spot, pinning to spot | `consolidate` / `cheaperReplacement` / `pinToSpot` (`disruption/consolidation.go`) | the three consolidation methods |
 | Drift back-off | `DriftBackoff.Check` and `Record` (`disruption/backoff.go`) | drift and static drift, at planning and before step 1; their `Finished` |
 | Static replacement rule | `staticPool.decide` and `staticCheck` (`disruption/static.go`) | static drift and repair |
 | Unhealthy cutoff | `breakerCheck` / `unhealthyPools` (`disruption/repair.go`) | repair and legacy repair, at planning and before step 1 |

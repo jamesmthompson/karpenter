@@ -21,7 +21,6 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -31,47 +30,20 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
-	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 )
 
 // cappedDeprecation is the test-only deprecation method with a price rule, written as a method author would: a
-// replacement costs at most 110% of the node it replaces. The rule is a check of the method's, so planning and the check
-// before step 1 call the same rule; it checks with MaxLaunchPrice, the most the launches can cost. pin narrows the
-// replacements to the cap first (CapLaunchPrice) and pins them to spot, as consolidation does (PinToSpot).
+// replacement costs at most 110% of the node it replaces. It says so with CapLaunches, and the framework narrows the
+// launch to what is within the cap and checks the cap at planning and before step 1.
 type cappedDeprecation struct {
 	deprecation
-	pin bool
-	// cheapest and most are the launches' two prices the last time the rule was checked.
-	cheapest, most float64
-}
-
-func (d *cappedDeprecation) Facts() planner.Facts {
-	f := d.deprecation.Facts()
-	f.Checks = []planner.Check{{Name: "price-cap", Run: func(_ context.Context, _ *planner.Reader, m *planner.Move) error {
-		return d.priceCap(m)
-	}}}
-	return f
-}
-
-// priceCap is the rule: the most the move's launches can cost is at most 110% of what its sources cost.
-func (d *cappedDeprecation) priceCap(m *planner.Move) error {
-	launches := lo.Map(m.Launches(), func(l *planner.Launch, _ int) *pscheduling.NodeClaim { return l.NodeClaim })
-	d.cheapest = lo.SumBy(launches, planner.CheapestLaunchPrice)
-	d.most = lo.SumBy(launches, planner.MaxLaunchPrice)
-	if limit := 1.1 * planner.SumPrice(m.Sources()); d.most > limit {
-		return planner.Fail("the replacement can cost %.2f, more than %.2f", d.most, limit)
-	}
-	return nil
 }
 
 func (d *cappedDeprecation) Generate(ctx context.Context, p *planner.Plan, candidates []*planner.Candidate) error {
 	for _, c := range candidates {
-		if !p.Allows(ctx, c) {
-			continue
-		}
 		sim, err := p.Simulate(ctx, []*planner.Candidate{c})
 		if err != nil {
 			return err
@@ -79,19 +51,7 @@ func (d *cappedDeprecation) Generate(ctx context.Context, p *planner.Plan, candi
 		if !sim.AllPlaced() || len(sim.NewNodeClaims()) == 0 {
 			continue
 		}
-		var opts []planner.MoveOption
-		if d.pin {
-			capped, err := planner.CapLaunchPrice(1.1*c.Price, sim.NewNodeClaims()...)
-			if err != nil {
-				continue
-			}
-			for _, nc := range capped {
-				planner.PinToSpot(nc)
-			}
-			opts = append(opts, planner.Launching(capped...))
-		}
-		// Add runs the method's checks, the price cap among them.
-		if p.Add(ctx, sim.Move(opts...)) {
+		if p.Add(ctx, sim.Move(planner.CapLaunches(1.1*c.Price))) {
 			return nil
 		}
 	}
@@ -151,17 +111,7 @@ var _ = Describe("A replacement price cap", func() {
 		method = &cappedDeprecation{}
 	})
 
-	It("refuses a replacement that is cheap on spot but over the cap on on-demand", Label("P4.8"), func() {
-		controller = newPlannerController(method)
-		disruptionController = controller
-		ExpectSingletonReconciled(ctx, controller)
-		Expect(steps().Moves()).To(BeEmpty())
-		// Savings see the spot price, but the launch can fall back to on-demand, so the rule sees that.
-		Expect(method.cheapest).To(BeNumerically("~", 0.4))
-		Expect(method.most).To(BeNumerically("~", 1.5))
-	})
-	It("accepts it once pinned to spot, so the price the rule checked is the most the launch can cost", Label("P4.8", "P4.9"), func() {
-		method.pin = true
+	It("launches the replacement on spot, the only capacity type within the cap", Label("P4.8", "P4.9"), func() {
 		controller = newPlannerController(method)
 		disruptionController = controller
 		ExpectSingletonReconciled(ctx, controller)

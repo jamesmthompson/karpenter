@@ -19,7 +19,6 @@ package planner
 import (
 	"encoding/binary"
 	"fmt"
-	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -167,6 +166,9 @@ type Move struct {
 	// settings are how the move's pods are simulated, kept from the simulation that planned it; nil for a move no
 	// simulation planned, which is simulated with its method's settings (settingsFor) and a tie order from its ID.
 	settings *settings
+
+	// launchCap is the cap on what the move launches (CapLaunches), or nil.
+	launchCap *launchCap
 
 	// method is the method that made the move; its ShouldDisrupt is the sources check's filter. Plan.Add sets it.
 	method Method
@@ -604,71 +606,6 @@ func (f Footprint) sharesLimits(o Footprint) bool { return f.Limits.Intersection
 
 // overlaps reports whether two moves must not run step 1 in parallel. Budgets are counted, not part of it.
 func (f Footprint) overlaps(o Footprint) bool { return f.sharesNodesOrPods(o) || f.sharesLimits(o) }
-
-// A planned launch has two prices. MaxLaunchPrice is the most it can cost: the cloud provider may launch any
-// launchable offering its requirements allow, so any cap on what a move launches uses it. CheapestLaunchPrice is the
-// least it can cost: what the move is expected to save, used only by savings, ranking and the Balanced score. To make
-// launches fit a cap, narrow them with CapLaunchPrice.
-
-// MaxLaunchPrice is the most a NodeClaim can launch at, per hour, or +Inf if it has no launchable offering.
-func MaxLaunchPrice(nc *pscheduling.NodeClaim) float64 {
-	offerings := launchableOfferings(nc.InstanceTypeOptions, nc.Requirements)
-	if len(offerings) == 0 {
-		return math.Inf(1)
-	}
-	return offerings.MostExpensive().Price
-}
-
-// CheapestLaunchPrice is the least a NodeClaim can launch at, per hour, or 0 if it has no launchable offering.
-func CheapestLaunchPrice(nc *pscheduling.NodeClaim) float64 {
-	return cheapestPrice(nc.InstanceTypeOptions, nc.Requirements)
-}
-
-// cheapestPrice is the least a launch of its with reqs can cost, per hour, or 0 if it has no launchable offering.
-func cheapestPrice(its []*cloudprovider.InstanceType, reqs scheduling.Requirements) float64 {
-	offerings := launchableOfferings(its, reqs)
-	if len(offerings) == 0 {
-		return 0
-	}
-	return offerings.Cheapest().Price
-}
-
-// launchableOfferings are the offerings of its that a launch with reqs can launch on.
-func launchableOfferings(its []*cloudprovider.InstanceType, reqs scheduling.Requirements) cloudprovider.Offerings {
-	return lo.FlatMap(its, func(it *cloudprovider.InstanceType, _ int) []*cloudprovider.Offering {
-		return it.Offerings.Launchable().Compatible(reqs)
-	})
-}
-
-// CapLaunchPrice narrows NodeClaims so that together the most they can launch at is at most max, per hour. Each gets
-// its cheapest launch price plus an equal share of what max leaves over all their cheapest prices; one NodeClaim gets
-// max. A NodeClaim drops the instance types whose launchable offerings cost more than its share (keeping minValues).
-// It returns an error if one has nothing left. Launch the result with Launching.
-func CapLaunchPrice(max float64, ncs ...*pscheduling.NodeClaim) ([]*pscheduling.NodeClaim, error) {
-	cheapest := lo.Map(ncs, func(nc *pscheduling.NodeClaim, _ int) float64 { return CheapestLaunchPrice(nc) })
-	share := (max - lo.Sum(cheapest)) / float64(len(ncs))
-	return lo.MapErr(ncs, func(nc *pscheduling.NodeClaim, i int) (*pscheduling.NodeClaim, error) {
-		bound := lo.Ternary(len(ncs) == 1, max, cheapest[i]+share)
-		// The filter keeps prices under its bound: the next float up keeps a price equal to it.
-		return nc.RemoveInstanceTypeOptionsByPriceAndMinValues(nc.Requirements, math.Nextafter(bound, math.Inf(1)))
-	})
-}
-
-// PinToSpot requires spot for a launch that allows spot and on-demand and has a launchable spot offering, so a spot
-// shortage fails the launch instead of falling back to dearer on-demand (consolidation's rule). It changes nc.
-func PinToSpot(nc *pscheduling.NodeClaim) {
-	ct := nc.Requirements.Get(v1.CapacityTypeLabelKey)
-	if cloudprovider.HasCapacityTypeClass(ct, cloudprovider.CapacityTypeClassSpot) &&
-		cloudprovider.HasCapacityTypeClass(ct, cloudprovider.CapacityTypeClassOnDemand) && hasSpotOffering(nc) {
-		nc.Requirements.Add(scheduling.NewRequirement(v1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, v1.CapacityTypeSpot))
-	}
-}
-
-func hasSpotOffering(nc *pscheduling.NodeClaim) bool {
-	return lo.ContainsBy(nc.InstanceTypeOptions, func(it *cloudprovider.InstanceType) bool {
-		return it.Offerings.Launchable().Compatible(nc.Requirements).HasCompatible(cloudprovider.CapacityTypeClassRequirements(cloudprovider.CapacityTypeClassSpot))
-	})
-}
 
 // launchCapacityType names a launch's capacity type in logs: the one type it allows, or the class of the types it
 // allows, in precedence order.

@@ -405,9 +405,10 @@ type moveOptions struct {
 	launches    []*pscheduling.NodeClaim
 	launching   bool
 	removeFirst TerminateFirstReason
+	launchCap   *float64
 }
 
-// Launching launches these NodeClaims, narrowed from the simulation's (CapLaunchPrice), instead of the simulation's.
+// Launching launches these NodeClaims, narrowed from the simulation's, instead of the simulation's.
 func Launching(ncs ...*pscheduling.NodeClaim) MoveOption {
 	return func(o *moveOptions) { o.launches, o.launching = ncs, true }
 }
@@ -437,6 +438,12 @@ func (s *Simulation) Move(opts ...MoveOption) *Move {
 	}
 	if m.TerminateFirst != "" {
 		m.Refills, launches = s.results.NewNodeClaims, nil
+	}
+	if o.launchCap != nil {
+		m.launchCap = &launchCap{max: *o.launchCap, refills: len(m.Refills) > 0}
+		if !m.launchCap.refills && len(launches) > 0 {
+			m.launchCap.unfit = capLaunches(*o.launchCap, launches)
+		}
 	}
 	for _, nc := range launches {
 		m.Actions = append(m.Actions, Action{Kind: AddNode, Launch: &Launch{NodeClaim: nc}})
