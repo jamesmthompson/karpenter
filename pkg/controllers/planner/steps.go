@@ -211,11 +211,20 @@ func (s *Steps) isEmpty() bool {
 	return len(s.byKey) == 0
 }
 
-// StartPass records that a disruption pass starts.
-func (s *Steps) StartPass() {
+// StartPass records that a disruption pass starts, and picks up after a restart: of the nodes that no move in flight
+// owns and that aren't being deleted or rebooted, it resumes those whose drain a restart interrupted (resume.go), and
+// returns the others. The caller reopens those: it removes their disruption taint, DisruptionReason condition and
+// drain record (ClearDrainRecords). A rebooting node keeps its DisruptionReason through its drain.
+func (s *Steps) StartPass(ctx context.Context, nodes []*state.StateNode) (reopen []*state.StateNode) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.pass++
+	s.mu.Unlock()
+	left := lo.Reject(nodes, func(n *state.StateNode, _ int) bool {
+		return s.HasAny(NodeKey(n)) || n.MarkedForDeletion() || n.RebootInProgress()
+	})
+	resumed, reopen := lo.FilterReject(left, func(n *state.StateNode, _ int) bool { return draining(n) })
+	s.resume(ctx, resumed...)
+	return reopen
 }
 
 // HeldBack reports whether a move gave up draining the node recently, or a check stopped a move of the node in this

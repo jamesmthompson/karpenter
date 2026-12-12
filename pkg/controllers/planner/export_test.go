@@ -17,8 +17,12 @@ limitations under the License.
 package planner
 
 import (
+	"context"
+
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+
+	"sigs.k8s.io/karpenter/pkg/controllers/state"
 )
 
 // What this package's external tests reach that nothing outside the package does.
@@ -26,11 +30,13 @@ import (
 var (
 	NewNodeName     = newNodeName
 	NewProvisioning = newProvisioningPlanner
+	Draining        = draining
 )
 
-func (f Footprint) Overlaps(o Footprint) bool         { return f.overlaps(o) }
-func (m *Move) Claim(nodes sets.Set[string])          { m.claim(nodes) }
-func (c *Candidate) Class() Class                     { return c.class }
-func (c *Candidate) ReschedulablePods() []*corev1.Pod { return c.reschedulablePods }
-func (c Check) RunsBefore(s Step) bool                { return c.runsBefore(s) }
-func (s *Steps) IsEmpty() bool                        { return s.isEmpty() }
+func (f Footprint) Overlaps(o Footprint) bool                          { return f.overlaps(o) }
+func (m *Move) Claim(nodes sets.Set[string])                           { m.claim(nodes) }
+func (c *Candidate) Class() Class                                      { return c.class }
+func (c *Candidate) ReschedulablePods() []*corev1.Pod                  { return c.reschedulablePods }
+func (c Check) RunsBefore(s Step) bool                                 { return c.runsBefore(s) }
+func (s *Steps) Resume(ctx context.Context, nodes ...*state.StateNode) { s.resume(ctx, nodes...) }
+func (s *Steps) IsEmpty() bool                                         { return s.isEmpty() }

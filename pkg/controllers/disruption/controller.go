@@ -159,16 +159,10 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 
 	// Karpenter taints nodes with a karpenter.sh/disruption taint as part of the disruption process while it progresses in memory.
 	// If Karpenter restarts or fails with an error during a disruption action, some nodes can be left tainted.
-	// Idempotently remove this taint from nodes that no move in flight owns before continuing. Reboot hands the node
-	// to the reboot controller, so its DisruptionReason is kept during its drain.
+	// Idempotently remove this taint from the nodes no move in flight owns before continuing; a drain a restart
+	// interrupted goes on instead (Steps.StartPass).
 	steps := c.executor.Steps()
-	steps.StartPass()
-	outdatedNodes := lo.Reject(c.cluster.ListNodes(), func(s *state.StateNode, _ int) bool {
-		return steps.HasAny(planner.NodeKey(s)) || s.MarkedForDeletion() || s.RebootInProgress()
-	})
-	// A drain a restart interrupted goes on if the node is still closed (draining); it is reopened otherwise.
-	resumed, outdatedNodes := lo.FilterReject(outdatedNodes, func(s *state.StateNode, _ int) bool { return planner.Draining(s) })
-	steps.Resume(ctx, resumed...)
+	outdatedNodes := steps.StartPass(ctx, c.cluster.ListNodes())
 	if err := state.RequireNoScheduleTaint(ctx, c.kubeClient, false, outdatedNodes...); err != nil {
 		if errors.IsConflict(err) {
 			return reconciler.Result{Requeue: true}, nil

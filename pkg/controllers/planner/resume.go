@@ -40,9 +40,9 @@ import (
 // deadline. The pass resumes the drain of such a node, if its taint is still there, as a move of its own; it reopens
 // the other closed nodes.
 
-// Draining reports whether a node is the source of a drain step 2 started and that no move in flight owns: its node
+// draining reports whether a node is the source of a drain step 2 started and that no move in flight owns: its node
 // still has the disruption taint, and its NodeClaim, not being deleted, has Drained=Unknown with the steps' reason.
-func Draining(n *state.StateNode) bool {
+func draining(n *state.StateNode) bool {
 	if n.Node == nil || n.NodeClaim == nil || !n.NodeClaim.DeletionTimestamp.IsZero() {
 		return false
 	}
@@ -54,12 +54,12 @@ func Draining(n *state.StateNode) bool {
 	})
 }
 
-// Resume puts a move in flight for each node whose drain a restart interrupted (Draining), at step 2: it is marked
+// resume puts a move in flight for each node whose drain a restart interrupted (draining), at step 2: it is marked
 // deleting again, before the pass counts budgets, and its drain goes on and removes it once it is empty. The drain
 // keeps its start (the Drained condition's transition), so the drain timeout counts from it, and its deadline (the
 // annotation). The checks before step 2 run again before it evicts more, since the cluster may have changed while no
 // move owned the drain; if one fails, the node is reopened as at any other stop.
-func (s *Steps) Resume(ctx context.Context, nodes ...*state.StateNode) {
+func (s *Steps) resume(ctx context.Context, nodes ...*state.StateNode) {
 	for _, n := range nodes {
 		np := &v1.NodePool{}
 		if err := s.KubeClient.Get(ctx, types.NamespacedName{Name: n.Labels()[v1.NodePoolLabelKey]}, np); err != nil {
