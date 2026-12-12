@@ -33,6 +33,7 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 
 	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
+	disruptionmetrics "sigs.k8s.io/karpenter/pkg/controllers/disruption/metrics"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 )
@@ -133,7 +134,7 @@ func (ps *Pass) stopped(p *Plan) {
 	p.state.behind = behindStopped
 	ps.stoppedIn = append(ps.stoppedIn, p.facts.Metric)
 	countf("generation-stopped-in/%s", p.facts.Metric)
-	ConsolidationTimeoutsTotal.Inc(map[string]string{ConsolidationTypeLabel: p.facts.Metric})
+	disruptionmetrics.ConsolidationTimeoutsTotal.Inc(map[string]string{disruptionmetrics.ConsolidationTypeLabel: p.facts.Metric})
 }
 
 // Generate runs one method: it lists the candidates of the method's class, leaves out the sources of the moves
@@ -147,8 +148,8 @@ func (ps *Pass) Generate(ctx context.Context, m Method, before []*Move) (*Plan, 
 // generate is Generate; a holding plan holds back what Add publishes and counts until Pass.dedupe.
 func (ps *Pass) generate(ctx context.Context, m Method, before []*Move, holding bool) (*Plan, error) {
 	facts := m.Facts()
-	defer metrics.Measure(EvaluationDurationSeconds, map[string]string{metrics.ReasonLabel: strings.ToLower(string(facts.Reason)),
-		ConsolidationTypeLabel: facts.Metric})()
+	defer metrics.Measure(disruptionmetrics.EvaluationDurationSeconds, map[string]string{metrics.ReasonLabel: strings.ToLower(string(facts.Reason)),
+		disruptionmetrics.ConsolidationTypeLabel: facts.Metric})()
 	p := &Plan{pass: ps, method: m, facts: facts, state: ps.memory.state(m), swept: true, holding: holding}
 	if facts.Search {
 		at := ps.reader.Cluster.ConsolidationState()
@@ -199,7 +200,7 @@ func (ps *Pass) generate(ctx context.Context, m Method, before []*Move, holding 
 		}
 		return ok
 	})
-	EligibleNodes.Set(float64(len(candidates)), map[string]string{metrics.ReasonLabel: strings.ToLower(string(facts.Reason))})
+	disruptionmetrics.EligibleNodes.Set(float64(len(candidates)), map[string]string{metrics.ReasonLabel: strings.ToLower(string(facts.Reason))})
 	p.state.behind = 0
 	if err := m.Generate(ctx, p, candidates); err != nil {
 		return p, fmt.Errorf("generating %s moves, %w", facts.Reason, err)
@@ -240,8 +241,8 @@ func (ps *Pass) planningBudgets(ctx context.Context, f Facts) (Budgets, error) {
 		}
 		for name, b := range pools {
 			labels := map[string]string{metrics.NodePoolLabel: name, metrics.ReasonLabel: strings.ToLower(string(f.Budget()))}
-			NodePoolAllowedDisruptions.Set(float64(b.Allowed), labels)
-			NodePoolNodesConsumingBudgets.Set(float64(b.Busy), labels)
+			disruptionmetrics.NodePoolAllowedDisruptions.Set(float64(b.Allowed), labels)
+			disruptionmetrics.NodePoolNodesConsumingBudgets.Set(float64(b.Busy), labels)
 			if b.Nodes != 0 && b.Allowed == 0 {
 				ps.recorder.Publish(disruptionevents.NodePoolBlockedForDisruptionReason(b.NodePool, f.Budget()))
 			}

@@ -50,6 +50,7 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
+	disruptionmetrics "sigs.k8s.io/karpenter/pkg/controllers/disruption/metrics"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	terminatorevents "sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator/events"
@@ -381,17 +382,17 @@ func (s *Steps) Reconcile(ctx context.Context, m *Move) (reconcile.Result, error
 		return reconcile.Result{}, nil
 	}
 	failed := lo.CountBy(m.Launches(), func(l *Launch) bool { return !l.Initialized })
-	DisruptionQueueFailuresTotal.Add(float64(failed), map[string]string{
-		DecisionLabel:          string(m.Decision()),
-		metrics.ReasonLabel:    strings.ToLower(string(m.Facts.Reason)),
-		ConsolidationTypeLabel: m.Facts.Metric,
+	disruptionmetrics.DisruptionQueueFailuresTotal.Add(float64(failed), map[string]string{
+		disruptionmetrics.DecisionLabel:          string(m.Decision()),
+		metrics.ReasonLabel:                      strings.ToLower(string(m.Facts.Reason)),
+		disruptionmetrics.ConsolidationTypeLabel: m.Facts.Metric,
 	})
 	// A source whose drain was given up stays out of disruption for as long as the drain ran, or the next pass could
 	// plan it, evict a few more pods and give up again.
 	if abandoned, ok := lo.ErrorsAs[*drainAbandonedError](err); ok {
 		s.holdBack(m.ActiveSources(), abandoned.timeout)
 		for _, c := range m.ActiveSources() {
-			DrainsAbandonedTotal.Inc(map[string]string{metrics.ReasonLabel: strings.ToLower(string(m.Facts.Reason)), metrics.NodePoolLabel: c.NodePool.Name})
+			disruptionmetrics.DrainsAbandonedTotal.Inc(map[string]string{metrics.ReasonLabel: strings.ToLower(string(m.Facts.Reason)), metrics.NodePoolLabel: c.NodePool.Name})
 		}
 	}
 	switch {
@@ -544,7 +545,7 @@ func (s *Steps) drainAndRemove(ctx context.Context, m *Move) error {
 		}
 		return errDraining
 	}
-	DrainDurationSeconds.Observe(s.Clock.Since(m.progress.drainStart).Seconds(), map[string]string{metrics.ReasonLabel: strings.ToLower(string(m.Facts.Reason))})
+	disruptionmetrics.DrainDurationSeconds.Observe(s.Clock.Since(m.progress.drainStart).Seconds(), map[string]string{metrics.ReasonLabel: strings.ToLower(string(m.Facts.Reason))})
 	return nil
 }
 
@@ -930,7 +931,7 @@ func reportStopped(recorder events.Recorder, m *Move, err error) {
 	if m.Facts.Metric == "" {
 		return
 	}
-	FailedValidationsTotal.Inc(map[string]string{ConsolidationTypeLabel: m.Facts.Metric})
+	disruptionmetrics.FailedValidationsTotal.Inc(map[string]string{disruptionmetrics.ConsolidationTypeLabel: m.Facts.Metric})
 	for _, c := range m.Sources() {
 		recorder.Publish(disruptionevents.ConsolidationRejected(c.Node, c.NodeClaim, m.StringForNode(c), StoppedBy(err), m.Savings())...)
 	}
@@ -959,13 +960,13 @@ func recordDisrupted(m *Move, c *Candidate) {
 // recordDecision counts a move whose step 1 is done.
 func recordDecision(m *Move) {
 	for _, pool := range lo.Uniq(lo.Map(m.Sources(), func(c *Candidate, _ int) string { return c.NodePool.Name })) {
-		NodepoolDecisionsPerformed.Inc(map[string]string{metrics.NodePoolLabel: pool, DecisionLabel: string(m.Decision()),
-			metrics.ReasonLabel: strings.ToLower(string(m.Facts.Reason)), ConsolidationTypeLabel: m.Facts.Metric})
+		disruptionmetrics.NodepoolDecisionsPerformed.Inc(map[string]string{metrics.NodePoolLabel: pool, disruptionmetrics.DecisionLabel: string(m.Decision()),
+			metrics.ReasonLabel: strings.ToLower(string(m.Facts.Reason)), disruptionmetrics.ConsolidationTypeLabel: m.Facts.Metric})
 		if m.TerminateFirst != "" {
-			TerminateFirstDecisionsTotal.Inc(map[string]string{metrics.NodePoolLabel: pool, metrics.ReasonLabel: strings.ToLower(string(m.Facts.Reason)),
-				TerminateFirstReasonLabel: string(m.TerminateFirst)})
+			disruptionmetrics.TerminateFirstDecisionsTotal.Inc(map[string]string{metrics.NodePoolLabel: pool, metrics.ReasonLabel: strings.ToLower(string(m.Facts.Reason)),
+				disruptionmetrics.TerminateFirstReasonLabel: string(m.TerminateFirst)})
 		}
 	}
-	DecisionsPerformedTotal.Inc(map[string]string{DecisionLabel: string(m.Decision()), metrics.ReasonLabel: strings.ToLower(string(m.Facts.Reason)),
-		ConsolidationTypeLabel: m.Facts.Metric})
+	disruptionmetrics.DecisionsPerformedTotal.Inc(map[string]string{disruptionmetrics.DecisionLabel: string(m.Decision()), metrics.ReasonLabel: strings.ToLower(string(m.Facts.Reason)),
+		disruptionmetrics.ConsolidationTypeLabel: m.Facts.Metric})
 }

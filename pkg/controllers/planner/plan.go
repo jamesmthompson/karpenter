@@ -28,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
+	disruptionmetrics "sigs.k8s.io/karpenter/pkg/controllers/disruption/metrics"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 )
 
@@ -181,7 +182,7 @@ func (p *Plan) judge(ctx context.Context, m *Move, publish bool) bool {
 // counts it in GenerationErrorsTotal. An error the method returns instead ends the pass's round.
 func (p *Plan) Errored(ctx context.Context, err error, msg string, keysAndValues ...any) {
 	log.FromContext(ctx).Error(err, msg, keysAndValues...)
-	GenerationErrorsTotal.Inc(map[string]string{metrics.ReasonLabel: strings.ToLower(string(p.facts.Reason)), ConsolidationTypeLabel: p.facts.Metric})
+	disruptionmetrics.GenerationErrorsTotal.Inc(map[string]string{metrics.ReasonLabel: strings.ToLower(string(p.facts.Reason)), disruptionmetrics.ConsolidationTypeLabel: p.facts.Metric})
 }
 
 // Blocked publishes why a candidate the method considered can't be disrupted, as Pass.Generate publishes why a node
@@ -350,11 +351,11 @@ func recordScores(m *Move, scores map[string]Score) {
 	for pool, cs := range lo.GroupBy(m.Sources(), func(c *Candidate) string { return c.NodePool.Name }) {
 		s, scored := scores[pool]
 		decision := lo.Ternary(scored && !s.Approved(), RejectedDecision, ApprovedDecision)
-		labels := map[string]string{DecisionLabel: string(decision), metrics.NodePoolLabel: pool,
-			PolicyLabel: string(cs[0].NodePool.Spec.Disruption.ConsolidationPolicy)}
-		ConsolidationMovesTotal.Inc(labels)
+		labels := map[string]string{disruptionmetrics.DecisionLabel: string(decision), metrics.NodePoolLabel: pool,
+			disruptionmetrics.PolicyLabel: string(cs[0].NodePool.Spec.Disruption.ConsolidationPolicy)}
+		disruptionmetrics.ConsolidationMovesTotal.Inc(labels)
 		if scored {
-			ConsolidationScoreHistogram.Observe(s.Value(), labels)
+			disruptionmetrics.ConsolidationScoreHistogram.Observe(s.Value(), labels)
 		}
 	}
 }

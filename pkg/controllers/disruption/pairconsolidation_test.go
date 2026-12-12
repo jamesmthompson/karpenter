@@ -34,6 +34,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	disruptionmetrics "sigs.k8s.io/karpenter/pkg/controllers/disruption/metrics"
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/events"
@@ -162,8 +163,8 @@ var _ = Describe("PairConsolidation", func() {
 		Expect(pairs).To(HaveLen(1))
 		Expect(pairs[0].SameAs(multi[0])).To(BeTrue())
 		recorder.Reset()
-		approved := map[string]string{planner.DecisionLabel: string(planner.ApprovedDecision), metrics.NodePoolLabel: nodePool.Name,
-			planner.PolicyLabel: string(v1.ConsolidationPolicyBalanced)}
+		approved := map[string]string{disruptionmetrics.DecisionLabel: string(planner.ApprovedDecision), metrics.NodePoolLabel: nodePool.Name,
+			disruptionmetrics.PolicyLabel: string(v1.ConsolidationPolicyBalanced)}
 		counted := counterValue("karpenter_consolidation_moves_total", approved)
 
 		ExpectSingletonReconciled(ctx, disruptionController)

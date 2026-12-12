@@ -31,6 +31,7 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	disruptionmetrics "sigs.k8s.io/karpenter/pkg/controllers/disruption/metrics"
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
@@ -95,7 +96,7 @@ var _ = Describe("Repair/TerminateFirst", func() {
 		cmds := steps().Moves()
 		Expect(cmds).To(HaveLen(1))
 		Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
-		ExpectMetricCounterValue(planner.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "unhealthy", disruption.TerminateFirstReasonDim.Name: string(planner.TerminateFirstStaticAtLimit)})
+		ExpectMetricCounterValue(disruptionmetrics.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "unhealthy", disruption.TerminateFirstReasonDim.Name: string(planner.TerminateFirstStaticAtLimit)})
 		Expect(cmds[0].Launches()).To(HaveLen(0))
 		// The drain bound and matched repair condition must be stamped on the terminate-first path too (not only on the
 		// replace-first path) — otherwise a TF drain of PDB/do-not-disrupt pods is unbounded and the per-condition repair
@@ -389,7 +390,7 @@ var _ = Describe("Repair/TerminateFirst", func() {
 		cmds := steps().Moves()
 		Expect(cmds).To(HaveLen(1))
 		Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
-		ExpectMetricCounterValue(planner.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "unhealthy", disruption.TerminateFirstReasonDim.Name: string(planner.TerminateFirstNoReservedCapacity)})
+		ExpectMetricCounterValue(disruptionmetrics.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "unhealthy", disruption.TerminateFirstReasonDim.Name: string(planner.TerminateFirstNoReservedCapacity)})
 		Expect(cmds[0].Launches()).To(HaveLen(0))
 		// The delete-only move is built from the pass-2 (credit-back) simulation, not pass-1's: pass 2 places the
 		// reserved-bound pod on the slot the candidate frees, so the move binds it to a new node (which reactive
@@ -683,7 +684,7 @@ var _ = Describe("Repair/TerminateFirst", func() {
 			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
 			Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
-			ExpectMetricCounterValue(planner.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "unhealthy", disruption.TerminateFirstReasonDim.Name: string(planner.TerminateFirstNoReservedCapacity)})
+			ExpectMetricCounterValue(disruptionmetrics.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "unhealthy", disruption.TerminateFirstReasonDim.Name: string(planner.TerminateFirstNoReservedCapacity)})
 			Expect(cmds[0].Launches()).To(HaveLen(0))
 			// The delete-only path must not hold the limits.nodes slot it never uses.
 			Expect(cluster.NodePoolState.ReserveNodeCount(nodePool.Name, 2, 1)).To(BeEquivalentTo(int64(1)))

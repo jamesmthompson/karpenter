@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	disruptionmetrics "sigs.k8s.io/karpenter/pkg/controllers/disruption/metrics"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination"
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
@@ -266,12 +267,12 @@ var _ = Describe("A move removes only empty nodes", func() {
 			ExpectStepReconciled(sourceNC)
 			Expect(steps().Moves()).To(HaveLen(1))
 
-			planner.DrainsAbandonedTotal.Reset()
+			disruptionmetrics.DrainsAbandonedTotal.Reset()
 			env.Clock.Step(options.FromContext(ctx).DisruptionDrainTimeout + time.Second)
 			ExpectStepReconciled(sourceNC)
 			Expect(steps().Moves()).To(BeEmpty())
 			expectReopened(sourceNC, source)
-			ExpectMetricCounterValue(planner.DrainsAbandonedTotal, 1, map[string]string{"reason": "underutilized", "nodepool": nodePool.Name})
+			ExpectMetricCounterValue(disruptionmetrics.DrainsAbandonedTotal, 1, map[string]string{"reason": "underutilized", "nodepool": nodePool.Name})
 			Expect(steps().HeldBack(sourceNC.Status.ProviderID)).To(BeTrue())
 
 			// The source isn't a candidate again until the hold ends.

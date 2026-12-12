@@ -17,46 +17,46 @@ limitations under the License.
 package disruption
 
 import (
-	"sigs.k8s.io/karpenter/pkg/controllers/planner"
+	disruptionmetrics "sigs.k8s.io/karpenter/pkg/controllers/disruption/metrics"
 )
 
-// The disruption metrics are defined in the planner (planner/report.go), which reports them for the moves it
-// executes; upstream's disruption path reports the same metrics through these names while both exist.
+// The disruption metrics are defined in package disruption/metrics, which the planner reports them through; these are
+// the names they had here upstream.
 
 const (
-	decisionLabel             = planner.DecisionLabel
-	ConsolidationTypeLabel    = planner.ConsolidationTypeLabel
-	CandidatesIneligible      = planner.CandidatesIneligible
-	policyLabel               = planner.PolicyLabel
-	terminateFirstReasonLabel = planner.TerminateFirstReasonLabel
-	conditionLabel            = planner.ConditionLabel
-	imageIDLabel              = planner.ImageIDLabel
+	decisionLabel             = disruptionmetrics.DecisionLabel
+	ConsolidationTypeLabel    = disruptionmetrics.ConsolidationTypeLabel
+	CandidatesIneligible      = disruptionmetrics.CandidatesIneligible
+	policyLabel               = disruptionmetrics.PolicyLabel
+	terminateFirstReasonLabel = disruptionmetrics.TerminateFirstReasonLabel
+	conditionLabel            = disruptionmetrics.ConditionLabel
+	imageIDLabel              = disruptionmetrics.ImageIDLabel
 )
 
 var (
-	MultiNodeConsolidationType        = planner.MultiNodeConsolidationType
-	SingleNodeConsolidationType       = planner.SingleNodeConsolidationType
-	EmptyConsolidationType            = planner.EmptyConsolidationType
-	ConsolidationType                 = planner.ConsolidationType
-	DecisionDim                       = planner.DecisionDim
-	ApprovalDim                       = planner.ApprovalDim
-	Policy                            = planner.Policy
-	TerminateFirstReasonDim           = planner.TerminateFirstReasonDim
-	EvaluationDurationSeconds         = planner.EvaluationDurationSeconds
-	DecisionsPerformedTotal           = planner.DecisionsPerformedTotal
-	NodepoolDecisionsPerformed        = planner.NodepoolDecisionsPerformed
-	TerminateFirstDecisionsTotal      = planner.TerminateFirstDecisionsTotal
-	EligibleNodes                     = planner.EligibleNodes
-	ConsolidationTimeoutsTotal        = planner.ConsolidationTimeoutsTotal
-	FailedValidationsTotal            = planner.FailedValidationsTotal
-	GenerationErrorsTotal             = planner.GenerationErrorsTotal
-	NodePoolAllowedDisruptions        = planner.NodePoolAllowedDisruptions
-	NodePoolNodesConsumingBudgets     = planner.NodePoolNodesConsumingBudgets
-	DisruptionQueueFailuresTotal      = planner.DisruptionQueueFailuresTotal
-	ConsolidationScoreHistogram       = planner.ConsolidationScoreHistogram
-	ConsolidationMovesTotal           = planner.ConsolidationMovesTotal
-	NodeClaimsUnhealthyDisruptedTotal = planner.NodeClaimsUnhealthyDisruptedTotal
-	DriftBackoffsTotal                = planner.DriftBackoffsTotal
-	RepairCondition                   = planner.RepairCondition
-	ImageID                           = planner.ImageID
+	MultiNodeConsolidationType        = disruptionmetrics.MultiNodeConsolidationType
+	SingleNodeConsolidationType       = disruptionmetrics.SingleNodeConsolidationType
+	EmptyConsolidationType            = disruptionmetrics.EmptyConsolidationType
+	ConsolidationType                 = disruptionmetrics.ConsolidationType
+	DecisionDim                       = disruptionmetrics.DecisionDim
+	ApprovalDim                       = disruptionmetrics.ApprovalDim
+	Policy                            = disruptionmetrics.Policy
+	TerminateFirstReasonDim           = disruptionmetrics.TerminateFirstReasonDim
+	EvaluationDurationSeconds         = disruptionmetrics.EvaluationDurationSeconds
+	DecisionsPerformedTotal           = disruptionmetrics.DecisionsPerformedTotal
+	NodepoolDecisionsPerformed        = disruptionmetrics.NodepoolDecisionsPerformed
+	TerminateFirstDecisionsTotal      = disruptionmetrics.TerminateFirstDecisionsTotal
+	EligibleNodes                     = disruptionmetrics.EligibleNodes
+	ConsolidationTimeoutsTotal        = disruptionmetrics.ConsolidationTimeoutsTotal
+	FailedValidationsTotal            = disruptionmetrics.FailedValidationsTotal
+	GenerationErrorsTotal             = disruptionmetrics.GenerationErrorsTotal
+	NodePoolAllowedDisruptions        = disruptionmetrics.NodePoolAllowedDisruptions
+	NodePoolNodesConsumingBudgets     = disruptionmetrics.NodePoolNodesConsumingBudgets
+	DisruptionQueueFailuresTotal      = disruptionmetrics.DisruptionQueueFailuresTotal
+	ConsolidationScoreHistogram       = disruptionmetrics.ConsolidationScoreHistogram
+	ConsolidationMovesTotal           = disruptionmetrics.ConsolidationMovesTotal
+	NodeClaimsUnhealthyDisruptedTotal = disruptionmetrics.NodeClaimsUnhealthyDisruptedTotal
+	DriftBackoffsTotal                = disruptionmetrics.DriftBackoffsTotal
+	RepairCondition                   = disruptionmetrics.RepairCondition
+	ImageID                           = disruptionmetrics.ImageID
 )

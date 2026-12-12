@@ -32,6 +32,7 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	disruptionmetrics "sigs.k8s.io/karpenter/pkg/controllers/disruption/metrics"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/events"
@@ -141,7 +142,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
 			Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
-			ExpectMetricCounterValue(planner.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "drifted", disruption.TerminateFirstReasonDim.Name: string(planner.TerminateFirstStaticAtLimit)})
+			ExpectMetricCounterValue(disruptionmetrics.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "drifted", disruption.TerminateFirstReasonDim.Name: string(planner.TerminateFirstStaticAtLimit)})
 			Expect(cmds[0].Launches()).To(HaveLen(0))
 		})
 
@@ -232,7 +233,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 				cmds := steps().Moves()
 				Expect(cmds).To(HaveLen(1))
 				Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
-				ExpectMetricCounterValue(planner.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "drifted", disruption.TerminateFirstReasonDim.Name: string(planner.TerminateFirstNoReservedCapacity)})
+				ExpectMetricCounterValue(disruptionmetrics.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "drifted", disruption.TerminateFirstReasonDim.Name: string(planner.TerminateFirstNoReservedCapacity)})
 				Expect(cmds[0].Launches()).To(HaveLen(0))
 				// The delete-only path must not hold the limits.nodes slot it never uses.
 				Expect(cluster.NodePoolState.ReserveNodeCount(nodePool.Name, 2, 1)).To(BeEquivalentTo(int64(1)))
@@ -551,7 +552,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 			cmds := steps().Moves()
 			Expect(cmds).To(HaveLen(1))
 			Expect(cmds[0].Decision()).To(Equal(planner.TerminateFirstDecision))
-			ExpectMetricCounterValue(planner.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "drifted", disruption.TerminateFirstReasonDim.Name: string(planner.TerminateFirstNoReservedCapacity)})
+			ExpectMetricCounterValue(disruptionmetrics.TerminateFirstDecisionsTotal, 1, map[string]string{metrics.NodePoolLabel: nodePool.Name, metrics.ReasonLabel: "drifted", disruption.TerminateFirstReasonDim.Name: string(planner.TerminateFirstNoReservedCapacity)})
 			Expect(cmds[0].Launches()).To(HaveLen(0))
 			// The delete-only move is built from the pass-2 (credit-back) simulation: pass 2 places the pod on the credited
 			// reservation, a new node, so the move binds it there; pass-1/empty results would leave it unplaced.

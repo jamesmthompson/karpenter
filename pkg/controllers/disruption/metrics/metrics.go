@@ -14,7 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package planner
+// Package metrics defines the disruption metrics. The planner reports them for the moves it plans and carries out; the
+// disruption package refers to them by the same names.
+package metrics
 
 import (
 	opmetrics "github.com/awslabs/operatorpkg/metrics"
@@ -24,9 +26,6 @@ import (
 	"sigs.k8s.io/karpenter/pkg/metrics"
 )
 
-// This file is the disruption metrics, which the planner reports from a move's facts. Upstream's disruption package
-// refers to these variables while both exist, since registering a metric twice panics.
-
 const (
 	voluntaryDisruptionSubsystem = "voluntary_disruption"
 	DecisionLabel                = "decision"
@@ -34,6 +33,25 @@ const (
 	CandidatesIneligible         = "candidates_ineligible"
 	PolicyLabel                  = "policy"
 	TerminateFirstReasonLabel    = "terminate_first_reason"
+)
+
+// The decision label's values: what a move does to its sources (planner.Decision), and, for the Balanced metrics,
+// whether the score approved a move.
+const (
+	NoOpDecision           = "no-op"
+	ReplaceDecision        = "replace"
+	DeleteDecision         = "delete"
+	TerminateFirstDecision = "terminate-first"
+	RebootDecision         = "reboot"
+	ApprovedDecision       = "approved"
+	RejectedDecision       = "rejected"
+)
+
+// The terminate_first_reason label's values (planner.TerminateFirstReason).
+const (
+	TerminateFirstNoReservedCapacity = "no-reserved-capacity"
+	TerminateFirstStaticAtLimit      = "static-at-limit"
+	TerminateFirstLegacyRepair       = "legacy-repair"
 )
 
 var (
@@ -64,23 +82,23 @@ var (
 		Help: "The disruption decision taken for the candidate(s).",
 		Values: []opmetrics.Value{
 			{
-				Name: string(NoOpDecision),
+				Name: NoOpDecision,
 				Help: "No disruption action was taken.",
 			},
 			{
-				Name: string(ReplaceDecision),
+				Name: ReplaceDecision,
 				Help: "The candidate(s) were replaced with more efficient capacity.",
 			},
 			{
-				Name: string(DeleteDecision),
+				Name: DeleteDecision,
 				Help: "The candidate(s) were deleted without replacement.",
 			},
 			{
-				Name: string(TerminateFirstDecision),
+				Name: TerminateFirstDecision,
 				Help: "The candidate(s) were deleted without staging a replacement first; reactive provisioning refills afterward.",
 			},
 			{
-				Name: string(RebootDecision),
+				Name: RebootDecision,
 				Help: "The candidate(s) were rebooted in place.",
 			},
 		},
@@ -93,11 +111,11 @@ var (
 		Help: "Whether a scored balanced-consolidation move was approved or rejected.",
 		Values: []opmetrics.Value{
 			{
-				Name: string(ApprovedDecision),
+				Name: ApprovedDecision,
 				Help: "The move's cost savings justified the pod disruption; it was approved.",
 			},
 			{
-				Name: string(RejectedDecision),
+				Name: RejectedDecision,
 				Help: "The move's cost savings did not justify the pod disruption; it was rejected.",
 			},
 		},
@@ -111,15 +129,15 @@ var (
 		Help: "Why the terminate-first command couldn't stage its replacement before terminating the node.",
 		Values: []opmetrics.Value{
 			{
-				Name: string(TerminateFirstNoReservedCapacity),
+				Name: TerminateFirstNoReservedCapacity,
 				Help: "The replacement has no reserved capacity to launch into except the slot the node holds in a full capacity reservation.",
 			},
 			{
-				Name: string(TerminateFirstStaticAtLimit),
+				Name: TerminateFirstStaticAtLimit,
 				Help: "The node's static NodePool is at its node limit, so the replacement can't launch alongside it.",
 			},
 			{
-				Name: string(TerminateFirstLegacyRepair),
+				Name: TerminateFirstLegacyRepair,
 				Help: "Legacy node repair (--legacy-node-repair) deletes the unhealthy node and lets provisioning replace it.",
 			},
 		},

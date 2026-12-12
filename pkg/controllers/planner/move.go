@@ -35,6 +35,7 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	disruptionmetrics "sigs.k8s.io/karpenter/pkg/controllers/disruption/metrics"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
@@ -105,11 +106,11 @@ type TerminateFirstReason string
 const (
 	// TerminateFirstNoReservedCapacity: the replacement has no reserved capacity to launch into except the slot the
 	// node holds in a full capacity reservation.
-	TerminateFirstNoReservedCapacity TerminateFirstReason = "no-reserved-capacity"
+	TerminateFirstNoReservedCapacity TerminateFirstReason = disruptionmetrics.TerminateFirstNoReservedCapacity
 	// TerminateFirstStaticAtLimit: a static NodePool at its node limit can't launch the replacement beside the node.
-	TerminateFirstStaticAtLimit TerminateFirstReason = "static-at-limit"
+	TerminateFirstStaticAtLimit TerminateFirstReason = disruptionmetrics.TerminateFirstStaticAtLimit
 	// TerminateFirstLegacyRepair: legacy node repair deletes the node and lets provisioning replace it.
-	TerminateFirstLegacyRepair TerminateFirstReason = "legacy-repair"
+	TerminateFirstLegacyRepair TerminateFirstReason = disruptionmetrics.TerminateFirstLegacyRepair
 )
 
 // Explanation says in plain words why the node goes before its replacement, and is empty when it doesn't.
@@ -130,14 +131,14 @@ func (r TerminateFirstReason) Explanation() string {
 type Decision string
 
 const (
-	NoOpDecision           Decision = "no-op"
-	ReplaceDecision        Decision = "replace"
-	DeleteDecision         Decision = "delete"
-	TerminateFirstDecision Decision = "terminate-first"
-	RebootDecision         Decision = "reboot"
+	NoOpDecision           Decision = disruptionmetrics.NoOpDecision
+	ReplaceDecision        Decision = disruptionmetrics.ReplaceDecision
+	DeleteDecision         Decision = disruptionmetrics.DeleteDecision
+	TerminateFirstDecision Decision = disruptionmetrics.TerminateFirstDecision
+	RebootDecision         Decision = disruptionmetrics.RebootDecision
 	// ApprovedDecision and RejectedDecision label the Balanced score's verdict on a move.
-	ApprovedDecision Decision = "approved"
-	RejectedDecision Decision = "rejected"
+	ApprovedDecision Decision = disruptionmetrics.ApprovedDecision
+	RejectedDecision Decision = disruptionmetrics.RejectedDecision
 )
 
 // Move is an ordered list of actions, with the facts of the method that made it. The framework derives everything
