@@ -74,9 +74,6 @@ type Candidate struct {
 // Key names the node in actions and footprints (NodeKey).
 func (c *Candidate) Key() string { return NodeKey(c.StateNode) }
 
-// Class is the class the candidate was read as.
-func (c *Candidate) Class() Class { return c.class }
-
 // InstanceType is the node's instance type, or nil if it isn't known.
 func (c *Candidate) InstanceType() *cloudprovider.InstanceType { return c.instanceType }
 
@@ -85,9 +82,6 @@ func (c *Candidate) Zone() string { return c.zone }
 
 // CapacityType is the node's capacity type label.
 func (c *Candidate) CapacityType() string { return c.capacityType }
-
-// ReschedulablePods are the pods that move when the node is disrupted.
-func (c *Candidate) ReschedulablePods() []*corev1.Pod { return c.reschedulablePods }
 
 // PodRequests sums the requests of the pods that would move.
 func (c *Candidate) PodRequests() corev1.ResourceList {
@@ -146,7 +140,7 @@ type Reader struct {
 	step     Step
 	removing *Candidate
 	// claims serializes destinations checks' claims (the executor); nil outside it.
-	claims Claims
+	claims claimer
 	// dry marks a reader shadow mode reruns a check with: the check claims nothing and records nothing in the move.
 	dry bool
 }
@@ -412,10 +406,10 @@ func (r *Reader) sourcesIn(ctx context.Context, sources []*Candidate, class Clas
 	return out, nil
 }
 
-// Totals returns the Balanced score's denominators for each NodePool in pools (every NodePool if none is given) with
+// totals returns the Balanced score's denominators for each NodePool in pools (every NodePool if none is given) with
 // the Balanced policy: its total cost and disruption cost, over all its nodes, each node's graceful candidate where it
 // has one. This is the one way planning and the balanced check read them. It publishes nothing.
-func (r *Reader) Totals(ctx context.Context, pools ...string) (map[string]Totals, error) {
+func (r *Reader) totals(ctx context.Context, pools ...string) (map[string]nodePoolTotals, error) {
 	in, err := r.listing(ctx)
 	if err != nil {
 		return nil, err
@@ -424,7 +418,7 @@ func (r *Reader) Totals(ctx context.Context, pools ...string) (map[string]Totals
 }
 
 // totalsIn is Totals against a listing already read.
-func (r *Reader) totalsIn(ctx context.Context, in *listing, pools ...string) map[string]Totals {
+func (r *Reader) totalsIn(ctx context.Context, in *listing, pools ...string) map[string]nodePoolTotals {
 	listed := sets.New(pools...)
 	balanced := func(pool string) bool {
 		np, ok := in.pools[pool]

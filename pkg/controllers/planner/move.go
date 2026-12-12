@@ -79,8 +79,8 @@ type Action struct {
 
 const newNodePrefix = "new-node/"
 
-// NewNodeName is the placeholder for the i-th node a move's pods are planned onto: its launches, then its refills.
-func NewNodeName(i int) string { return newNodePrefix + strconv.Itoa(i) }
+// newNodeName is the placeholder for the i-th node a move's pods are planned onto: its launches, then its refills.
+func newNodeName(i int) string { return newNodePrefix + strconv.Itoa(i) }
 
 // IsNewNode reports whether an action's node is a placeholder for a new node.
 func IsNewNode(name string) bool { return strings.HasPrefix(name, newNodePrefix) }
@@ -113,8 +113,8 @@ const (
 	TerminateFirstLegacyRepair TerminateFirstReason = disruptionmetrics.TerminateFirstLegacyRepair
 )
 
-// Explanation says in plain words why the node goes before its replacement, and is empty when it doesn't.
-func (r TerminateFirstReason) Explanation() string {
+// explanation says in plain words why the node goes before its replacement, and is empty when it doesn't.
+func (r TerminateFirstReason) explanation() string {
 	switch r {
 	case TerminateFirstNoReservedCapacity:
 		return "its capacity reservation is full"
@@ -210,7 +210,7 @@ func (m *Move) ForgetPlacementRecord() { m.setRecord(nil) }
 // destination planned. It is the move for sources with no pods to move; for sources with pods, a simulation's move
 // plans their destinations (Simulation.Move).
 func Delete(sources ...*Candidate) *Move {
-	pods := lo.SumBy(sources, func(c *Candidate) int { return len(c.ReschedulablePods()) })
+	pods := lo.SumBy(sources, func(c *Candidate) int { return len(c.reschedulablePods) })
 	m := &Move{ID: uuid.New(), Actions: make([]Action, 0, 2*len(sources)+pods)}
 	for _, c := range sources {
 		m.Actions = append(m.Actions, Action{Kind: CloseNode, Source: c})
@@ -219,7 +219,7 @@ func Delete(sources ...*Candidate) *Move {
 		m.Actions = append(m.Actions, Action{Kind: RemoveNode, Source: c})
 	}
 	for _, c := range sources {
-		for _, p := range c.ReschedulablePods() {
+		for _, p := range c.reschedulablePods {
 			m.Actions = append(m.Actions, Action{Kind: UnbindPod, Pod: p, Node: c.Key()})
 		}
 	}
@@ -324,7 +324,7 @@ func (m *Move) keepSources(keep []*Candidate) {
 // Results are the move's add-node and bind-pod actions in the form the provisioner records: the existing nodes the
 // move binds pods to, with those pods, and the NodeClaims it adds, with the pods it binds to each. Step 1 records and
 // nominates from them.
-func (m *Move) Results() pscheduling.Results {
+func (m *Move) results() pscheduling.Results {
 	launches := m.Launches()
 	out := pscheduling.Results{PodErrors: map[*corev1.Pod]error{}}
 	existing := map[string]*pscheduling.ExistingNode{}
@@ -355,14 +355,14 @@ func (m *Move) Results() pscheduling.Results {
 	return out
 }
 
-// LogValues are the move's key-value pairs for a log line.
-func (m *Move) LogValues() []any {
+// logValues are the move's key-value pairs for a log line.
+func (m *Move) logValues() []any {
 	sources, launches := m.Sources(), m.Launches()
 	return []any{
 		"decision", m.Decision(),
 		"disrupted-node-count", len(sources),
 		"replacement-node-count", len(launches),
-		"pod-count", lo.SumBy(sources, func(c *Candidate) int { return len(c.ReschedulablePods()) }),
+		"pod-count", lo.SumBy(sources, func(c *Candidate) int { return len(c.reschedulablePods) }),
 		"disrupted-nodes", lo.Map(sources, func(c *Candidate, _ int) any {
 			return map[string]any{"Node": klog.KObj(c.Node), "NodeClaim": klog.KObj(c.NodeClaim),
 				"instance-type": c.Labels()[corev1.LabelInstanceTypeStable], "capacity-type": c.Labels()[v1.CapacityTypeLabelKey]}
@@ -417,16 +417,16 @@ func (m *Move) Launches() []*Launch {
 	return lo.FilterMap(m.Actions, func(a Action, _ int) (*Launch, bool) { return a.Launch, a.Kind == AddNode })
 }
 
-// NewNodes are the NodeClaims the move's pods are planned onto: its launches, then its refills.
-func (m *Move) NewNodes() []*pscheduling.NodeClaim {
+// newNodes are the NodeClaims the move's pods are planned onto: its launches, then its refills.
+func (m *Move) newNodes() []*pscheduling.NodeClaim {
 	return append(lo.Map(m.Launches(), func(l *Launch, _ int) *pscheduling.NodeClaim { return l.NodeClaim }), m.Refills...)
 }
 
 // IsReboot reports whether the move reboots its source instead of removing it.
 func (m *Move) IsReboot() bool { return len(m.Of(RebootNode)) > 0 }
 
-// PendingPods are the UIDs of the pending pods the move binds.
-func (m *Move) PendingPods() sets.Set[types.UID] {
+// pendingPods are the UIDs of the pending pods the move binds.
+func (m *Move) pendingPods() sets.Set[types.UID] {
 	out := sets.New[types.UID]()
 	for _, a := range m.Of(BindPod) {
 		if a.Pending {
@@ -436,8 +436,8 @@ func (m *Move) PendingPods() sets.Set[types.UID] {
 	return out
 }
 
-// PlacesPendingPods reports whether the move binds at least one pending pod.
-func (m *Move) PlacesPendingPods() bool {
+// placesPendingPods reports whether the move binds at least one pending pod.
+func (m *Move) placesPendingPods() bool {
 	return lo.ContainsBy(m.Actions, func(a Action) bool { return a.Kind == BindPod && a.Pending })
 }
 
@@ -468,8 +468,8 @@ func (m *Move) Savings() float64 {
 	return SumPrice(m.Sources()) - lo.SumBy(m.Launches(), func(l *Launch) float64 { return CheapestLaunchPrice(l.NodeClaim) })
 }
 
-// DisruptionCost sums the sources' RescheduleDisruptionCost.
-func (m *Move) DisruptionCost() float64 {
+// disruptionCost sums the sources' RescheduleDisruptionCost.
+func (m *Move) disruptionCost() float64 {
 	return lo.SumBy(m.Sources(), func(c *Candidate) float64 { return c.RescheduleDisruptionCost })
 }
 
@@ -498,9 +498,9 @@ func (m *Move) String() string {
 	return fmt.Sprintf("%s/%s: %s: nodepools=[%s]: [%s] (savings: $%.2f)", m.Facts.Reason, m.ID, m.Decision(), nodePools, sources, m.Savings())
 }
 
-// StringForNode names the move as one of its sources sees it: the move, or for a move with several sources, the
+// stringForNode names the move as one of its sources sees it: the move, or for a move with several sources, the
 // node and how many there are.
-func (m *Move) StringForNode(c *Candidate) string {
+func (m *Move) stringForNode(c *Candidate) string {
 	if n := len(m.Sources()); n != 1 {
 		return fmt.Sprintf("%s: [%s] (part of %d-node consolidation)", m.Decision(), c.Name(), n)
 	}
@@ -578,8 +578,8 @@ func (m *Move) Footprint() Footprint {
 	return f
 }
 
-// Claim adds existing nodes a destinations check placed the move's pods on to its footprint.
-func (m *Move) Claim(nodes sets.Set[string]) {
+// claim adds existing nodes a destinations check placed the move's pods on to its footprint.
+func (m *Move) claim(nodes sets.Set[string]) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.claimed == nil {
@@ -588,20 +588,20 @@ func (m *Move) Claim(nodes sets.Set[string]) {
 	m.claimed = m.claimed.Union(nodes)
 }
 
-// Nodes is every existing node the footprint touches.
-func (f Footprint) Nodes() sets.Set[string] { return f.Sources.Union(f.Destinations) }
+// nodes is every existing node the footprint touches.
+func (f Footprint) nodes() sets.Set[string] { return f.Sources.Union(f.Destinations) }
 
-// SharesNodesOrPods reports whether two moves touch the same node or pod. Only one such move can start in a pass.
-func (f Footprint) SharesNodesOrPods(o Footprint) bool {
-	return f.Nodes().Intersection(o.Nodes()).Len() > 0 || f.Pods.Intersection(o.Pods).Len() > 0
+// sharesNodesOrPods reports whether two moves touch the same node or pod. Only one such move can start in a pass.
+func (f Footprint) sharesNodesOrPods(o Footprint) bool {
+	return f.nodes().Intersection(o.nodes()).Len() > 0 || f.Pods.Intersection(o.Pods).Len() > 0
 }
 
-// SharesLimits reports whether two moves add nodes under the same NodePool's limits and recheck them: they can both
+// sharesLimits reports whether two moves add nodes under the same NodePool's limits and recheck them: they can both
 // run, but not at the same time.
-func (f Footprint) SharesLimits(o Footprint) bool { return f.Limits.Intersection(o.Limits).Len() > 0 }
+func (f Footprint) sharesLimits(o Footprint) bool { return f.Limits.Intersection(o.Limits).Len() > 0 }
 
-// Overlaps reports whether two moves must not run step 1 in parallel. Budgets are counted, not part of it.
-func (f Footprint) Overlaps(o Footprint) bool { return f.SharesNodesOrPods(o) || f.SharesLimits(o) }
+// overlaps reports whether two moves must not run step 1 in parallel. Budgets are counted, not part of it.
+func (f Footprint) overlaps(o Footprint) bool { return f.sharesNodesOrPods(o) || f.sharesLimits(o) }
 
 // A planned launch has two prices. MaxLaunchPrice is the most it can cost: the cloud provider may launch any
 // launchable offering its requirements allow, so any cap on what a move launches uses it. CheapestLaunchPrice is the

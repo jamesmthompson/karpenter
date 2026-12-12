@@ -53,8 +53,8 @@ func Rank(moves []*Move) []*Move {
 		if a.Facts.Priority != b.Facts.Priority {
 			return a.Facts.Priority > b.Facts.Priority
 		}
-		if a.PlacesPendingPods() != b.PlacesPendingPods() {
-			return a.PlacesPendingPods()
+		if a.placesPendingPods() != b.placesPendingPods() {
+			return a.placesPendingPods()
 		}
 		if savings[a] != savings[b] {
 			return savings[a] > savings[b]
@@ -62,8 +62,8 @@ func Rank(moves []*Move) []*Move {
 		if a.Score != b.Score {
 			return a.Score > b.Score
 		}
-		if a.DisruptionCost() != b.DisruptionCost() {
-			return a.DisruptionCost() < b.DisruptionCost()
+		if a.disruptionCost() != b.disruptionCost() {
+			return a.disruptionCost() < b.disruptionCost()
 		}
 		return a.ID.String() < b.ID.String()
 	})

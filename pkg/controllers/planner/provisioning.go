@@ -31,10 +31,10 @@ import (
 	"sigs.k8s.io/karpenter/pkg/events"
 )
 
-// Provisioning is the copy of the planner that runs in the provisioner's batch loop: it implements
+// provisioningPlanner is the copy of the planner that runs in the provisioner's batch loop: it implements
 // provisioning.Planner. Each batch's simulation is a move of add-node and bind-pod actions with no sources, so it has
 // no checks and nothing to undo. The executor starts it at once, so pending pods wait as long as upstream.
-type Provisioning struct {
+type provisioningPlanner struct {
 	executor *Executor
 }
 
@@ -42,27 +42,29 @@ type Provisioning struct {
 // provisioning copy that executes on it. It returns the executor, which the disruption controller shares.
 func Install(c Clients, recorder events.Recorder) *Executor {
 	e := NewExecutor(c, NewSteps(c, recorder))
-	c.Provisioner.SetPlanner(NewProvisioning(e))
+	c.Provisioner.SetPlanner(newProvisioningPlanner(e))
 	return e
 }
 
-// NewProvisioning returns the provisioning copy, executing on e: the executor the disruption controller shares.
-func NewProvisioning(e *Executor) *Provisioning { return &Provisioning{executor: e} }
+// newProvisioningPlanner returns the provisioning copy, executing on e: the executor the disruption controller shares.
+func newProvisioningPlanner(e *Executor) *provisioningPlanner {
+	return &provisioningPlanner{executor: e}
+}
 
 // PlanProvisioning records the batch's pods that can't be placed, and executes the batch's move, which records the
 // simulation's other decisions, nominates its existing nodes and creates its NodeClaims (Steps.Start).
-func (p *Provisioning) PlanProvisioning(ctx context.Context, results pscheduling.Results) error {
+func (p *provisioningPlanner) PlanProvisioning(ctx context.Context, results pscheduling.Results) error {
 	p.executor.steps.Provisioner.RecordDecisions(ctx, pscheduling.Results{PodErrors: results.PodErrors})
-	res := p.executor.Execute(ctx, []*Move{ProvisioningMove(results)})
+	res := p.executor.Execute(ctx, []*Move{provisioningMove(results)})
 	if len(res.Failed) > 0 {
 		return fmt.Errorf("executing the provisioning move, %w", errors.Join(lo.Values(res.Failed)...))
 	}
 	return nil
 }
 
-// ProvisioningMove is the move of a provisioning simulation: add each new NodeClaim, and bind each pod it placed. It
+// provisioningMove is the move of a provisioning simulation: add each new NodeClaim, and bind each pod it placed. It
 // deletes nothing, so it saves nothing and has no score.
-func ProvisioningMove(results pscheduling.Results) *Move {
+func provisioningMove(results pscheduling.Results) *Move {
 	m := &Move{ID: uuid.New(), Facts: Facts{Priority: PriorityCost}}
 	for _, nc := range results.NewNodeClaims {
 		m.Actions = append(m.Actions, Action{Kind: AddNode, Launch: &Launch{NodeClaim: nc}})

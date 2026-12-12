@@ -302,9 +302,9 @@ func (ps *Pass) Run(ctx context.Context, exec *Executor, rounds Rounds, opts Opt
 			return Result{}, err
 		}
 	}
-	ranked := exec.Ranked(first)
+	ranked := exec.ranked(first)
 	executed := make(chan Result, 1)
-	go func() { executed <- ranked.Execute(ctx) }()
+	go func() { executed <- ranked.execute(ctx) }()
 	second, err := ps.generateTogether(ctx, rounds.Second, before, opts)
 	if err != nil {
 		<-executed
@@ -319,7 +319,7 @@ func (ps *Pass) Run(ctx context.Context, exec *Executor, rounds Rounds, opts Opt
 	if moves := all[len(first):]; len(moves) > 0 {
 		res = exec.Execute(ctx, moves, footprints...)
 	}
-	res = res.Merge(<-executed)
+	res = res.merge(<-executed)
 	if len(all) > 0 {
 		ps.log(ctx, counts, len(all), res, start)
 	}

@@ -151,9 +151,9 @@ func (r *Reader) simulate(ctx context.Context, pdbs *pdb.Limits, sim simulation,
 	}
 	sourcePods := lo.FlatMap(sources, func(c *Candidate, _ int) []*corev1.Pod {
 		if sim.settings.allBlocked {
-			return c.ReschedulablePods()
+			return c.reschedulablePods
 		}
-		return lo.Filter(c.ReschedulablePods(), func(p *corev1.Pod, _ int) bool {
+		return lo.Filter(c.reschedulablePods, func(p *corev1.Pod, _ int) bool {
 			return pdbs.IsCurrentlyReschedulable(p, r.Clock, r.recorder) || sim.settings.includesBlocked(p)
 		})
 	})
@@ -221,7 +221,7 @@ func (r *Reader) simulate(ctx context.Context, pdbs *pdb.Limits, sim simulation,
 		}
 		for _, p := range n.Pods {
 			if !onDeleting.Has(client.ObjectKeyFromObject(p)) {
-				results.PodErrors[p] = &UninitializedNodeError{ExistingNode: n}
+				results.PodErrors[p] = &uninitializedNodeError{ExistingNode: n}
 			}
 		}
 	}
@@ -258,12 +258,12 @@ func (r *Reader) onDestinations(in *replayInput, sources []*Candidate) *replayIn
 	return &out
 }
 
-// UninitializedNodeError says a simulation placed a pod on a node that hasn't initialized, so a move can't rely on it.
-type UninitializedNodeError struct {
+// uninitializedNodeError says a simulation placed a pod on a node that hasn't initialized, so a move can't rely on it.
+type uninitializedNodeError struct {
 	*pscheduling.ExistingNode
 }
 
-func (u *UninitializedNodeError) Error() string {
+func (u *uninitializedNodeError) Error() string {
 	var info []string
 	if u.NodeClaim != nil {
 		info = append(info, fmt.Sprintf("nodeclaim/%s", u.NodeClaim.Name))
@@ -380,9 +380,6 @@ func (s *Simulation) Errors() string {
 // NewNodeClaims are the new NodeClaims the simulation needs, in order.
 func (s *Simulation) NewNodeClaims() []*pscheduling.NodeClaim { return s.results.NewNodeClaims }
 
-// TerminateFirst is why the sources must go before what replaces them, or "".
-func (s *Simulation) TerminateFirst() TerminateFirstReason { return s.terminateFirst }
-
 // MoveOption changes the move a simulation makes.
 type MoveOption func(*moveOptions)
 
@@ -441,7 +438,7 @@ func (s *Simulation) Move(opts ...MoveOption) *Move {
 			launchOf[nc.Hostname()] = i
 		}
 	}
-	m.setRecord(newPlacementRecord(s.results, moving.Union(m.PendingPods())).withLaunches(launchOf))
+	m.setRecord(newPlacementRecord(s.results, moving.Union(m.pendingPods())).withLaunches(launchOf))
 	return m
 }
 
@@ -458,7 +455,7 @@ func bindActions(results pscheduling.Results, moving sets.Set[types.UID]) []Acti
 	for i, nc := range results.NewNodeClaims {
 		for _, p := range nc.Pods {
 			if moving.Has(p.UID) {
-				out = append(out, Action{Kind: BindPod, Pod: p, Node: NewNodeName(i), Pending: p.Spec.NodeName == ""})
+				out = append(out, Action{Kind: BindPod, Pod: p, Node: newNodeName(i), Pending: p.Spec.NodeName == ""})
 			}
 		}
 	}
@@ -476,7 +473,7 @@ func awaitsTransientCapacity(ctx context.Context, cp cloudprovider.CloudProvider
 		return true
 	}
 	nct := pscheduling.NewNodeClaimTemplate(c.NodePool)
-	reqs := lo.Map(c.ReschedulablePods(), func(p *corev1.Pod, _ int) scheduling.Requirements { return scheduling.NewStrictPodRequirements(p) })
+	reqs := lo.Map(c.reschedulablePods, func(p *corev1.Pod, _ int) scheduling.Requirements { return scheduling.NewStrictPodRequirements(p) })
 	for _, it := range its {
 		if !nct.Requirements.IsCompatible(it.Requirements, scheduling.AllowUndefined(v1.WellKnownLabels)) {
 			continue

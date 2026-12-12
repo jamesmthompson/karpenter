@@ -78,17 +78,17 @@ var destinationsCheck = Check{Name: CheckDestinations, Steps: []Step{Step1, Step
 	}
 }}
 
-// Claims serializes the claims destinations checks make on existing nodes: the executor.
-type Claims interface {
-	// ClaimCount is how many claims have been made.
-	ClaimCount() uint64
-	// Claim claims nodes into m's footprint. It refuses (a Failure) nodes another executing move uses, and returns a
+// claimer serializes the claims destinations checks make on existing nodes: the executor.
+type claimer interface {
+	// claimCount is how many claims have been made.
+	claimCount() uint64
+	// claim claims nodes into m's footprint. It refuses (a Failure) nodes another executing move uses, and returns a
 	// *claimedSinceError for nodes another move claimed after the count at.
-	Claim(m *Move, used sets.Set[string], at uint64) error
+	claim(m *Move, used sets.Set[string], at uint64) error
 }
 
-// WithClaims returns a reader whose destinations checks claim through claims.
-func (r *Reader) WithClaims(claims Claims) *Reader {
+// withClaims returns a reader whose destinations checks claim through claims.
+func (r *Reader) withClaims(claims claimer) *Reader {
 	c := *r
 	c.claims = claims
 	return &c
@@ -98,7 +98,7 @@ func (r *Reader) claimCount() uint64 {
 	if r.claims == nil {
 		return 0
 	}
-	return r.claims.ClaimCount()
+	return r.claims.claimCount()
 }
 
 // claim claims the nodes through the reader's Claims; outside the executor nothing else executes, so the move just
@@ -108,9 +108,9 @@ func (r *Reader) claim(m *Move, used sets.Set[string], at uint64) error {
 		return nil
 	}
 	if r.claims != nil {
-		return r.claims.Claim(m, used, at)
+		return r.claims.claim(m, used, at)
 	}
-	m.Claim(used)
+	m.claim(used)
 	return nil
 }
 
@@ -123,11 +123,11 @@ func destinations(ctx context.Context, r *Reader, m *Move) (sets.Set[string], er
 	}
 	sourcePods := sets.New[types.UID]()
 	for _, c := range sources {
-		for _, p := range c.ReschedulablePods() {
+		for _, p := range c.reschedulablePods {
 			sourcePods.Insert(p.UID)
 		}
 	}
-	moving := sourcePods.Union(m.PendingPods())
+	moving := sourcePods.Union(m.pendingPods())
 	if moving.Len() == 0 {
 		return sets.New[string](), nil
 	}
@@ -135,7 +135,7 @@ func destinations(ctx context.Context, r *Reader, m *Move) (sets.Set[string], er
 	if err != nil {
 		return nil, err
 	}
-	planned := m.NewNodes()
+	planned := m.newNodes()
 	_, used, why := replay(ctx, r, m, &pdbs, sources, moving, planned)
 	if why == "" {
 		count("destinations/kept")
@@ -162,7 +162,7 @@ func destinations(ctx context.Context, r *Reader, m *Move) (sets.Set[string], er
 // staticTemplates are the templates of the move's static NodeClaims, launches or refills, opened before each
 // simulation: a static NodePool isn't reactively scheduled.
 func (m *Move) staticTemplates() []*pscheduling.NodeClaimTemplate {
-	return lo.FilterMap(m.NewNodes(), func(nc *pscheduling.NodeClaim, _ int) (*pscheduling.NodeClaimTemplate, bool) {
+	return lo.FilterMap(m.newNodes(), func(nc *pscheduling.NodeClaim, _ int) (*pscheduling.NodeClaimTemplate, bool) {
 		return &nc.NodeClaimTemplate, nc.IsStaticNodeClaim
 	})
 }

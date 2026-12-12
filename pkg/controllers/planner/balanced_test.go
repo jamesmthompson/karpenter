@@ -116,7 +116,7 @@ func scoringNodes(candidates []*Candidate) []*state.StateNode {
 }
 
 // scoreWithK is score with the Balanced parameter k in place of v1.BalancedK.
-func scoreWithK(savings, disruption float64, t Totals, k int32) Score {
+func scoreWithK(savings, disruption float64, t nodePoolTotals, k int32) balancedScore {
 	s := score(savings, disruption, t)
 	s.K = k
 	return s
@@ -176,7 +176,7 @@ var _ = ginkgo.Describe("Balanced Scoring", func() {
 		// unbinds pods under the Underutilized budget (isBalanced), so a move with no sources is never judged by it,
 		// and balancedVerdict scores it in no NodePool.
 		ginkgo.It("should reject when command has zero candidates", func() {
-			nodePoolTotals := map[string]Totals{
+			nodePoolTotals := map[string]nodePoolTotals{
 				"pool-a": {Cost: 100.0, DisruptionCost: 50.0},
 			}
 			cmd := testMove{Candidates: []*Candidate{}}.build()
@@ -212,14 +212,14 @@ var _ = ginkgo.Describe("Balanced Scoring", func() {
 			candidates := []*Candidate{
 				scoringCandidate("node-0", np, it, []*corev1.Pod{pod}),
 			}
-			emptyTotals := map[string]Totals{}
+			emptyTotals := map[string]nodePoolTotals{}
 			cmd := testMove{
 				Candidates: candidates,
 			}.build()
 			allApproved, perPool, _ := balancedVerdict(cmd.Savings(), cmd.Sources(), emptyTotals)
 			poolResult := perPool["pool-missing"]
-			Expect(poolResult.Value()).To(Equal(0.0))
-			Expect(poolResult.Approved()).To(BeFalse())
+			Expect(poolResult.value()).To(Equal(0.0))
+			Expect(poolResult.approved()).To(BeFalse())
 			Expect(allApproved).To(BeFalse())
 		})
 
@@ -245,8 +245,8 @@ var _ = ginkgo.Describe("Balanced Scoring", func() {
 
 			// savings_fraction = 0.10, disruption_fraction = 0.10, score = 1.0
 			// threshold = 1/2 = 0.50 => approved
-			Expect(allApproved).To(BeTrue(), "expected approved, got rejected (score=%.2f)", result.Value())
-			Expect(result.Value()).To(BeNumerically("~", 1.0, 0.05))
+			Expect(allApproved).To(BeTrue(), "expected approved, got rejected (score=%.2f)", result.value())
+			Expect(result.value()).To(BeNumerically("~", 1.0, 0.05))
 		})
 
 		ginkgo.It("should attribute savings proportionally in cross-NodePool scenarios", func() {
@@ -276,8 +276,8 @@ var _ = ginkgo.Describe("Balanced Scoring", func() {
 			result := perPool["pool-balanced"]
 
 			// score = 1.0 => approved (threshold 0.5)
-			Expect(allApproved).To(BeTrue(), "expected approved, got rejected (score=%.2f)", result.Value())
-			Expect(result.Value()).To(BeNumerically("~", 1.0, 0.05))
+			Expect(allApproved).To(BeTrue(), "expected approved, got rejected (score=%.2f)", result.value())
+			Expect(result.value()).To(BeNumerically("~", 1.0, 0.05))
 		})
 
 		ginkgo.Context("AllPoolsMustApprove", func() {
@@ -384,10 +384,10 @@ var _ = ginkgo.Describe("Balanced Scoring", func() {
 	})
 
 	ginkgo.Describe("ScoreMove (SavingsRatio)", func() {
-		var totals Totals
+		var totals nodePoolTotals
 
 		ginkgo.BeforeEach(func() {
-			totals = Totals{
+			totals = nodePoolTotals{
 				Cost:           100.0,
 				DisruptionCost: 100.0,
 			}
@@ -398,11 +398,11 @@ var _ = ginkgo.Describe("Balanced Scoring", func() {
 				result := scoreWithK(savings, disruptionCost, totals, int32(2))
 
 				if wantInf {
-					Expect(math.IsInf(result.Value(), 1)).To(BeTrue(), "expected +Inf score, got %.2f", result.Value())
+					Expect(math.IsInf(result.value(), 1)).To(BeTrue(), "expected +Inf score, got %.2f", result.value())
 				} else {
-					Expect(result.Value()).To(BeNumerically("~", wantScore, 0.01))
+					Expect(result.value()).To(BeNumerically("~", wantScore, 0.01))
 				}
-				Expect(result.Approved()).To(Equal(wantApproved))
+				Expect(result.approved()).To(Equal(wantApproved))
 			},
 			ginkgo.Entry("high savings low disruption", 20.0, 5.0, 4.0, true, false),
 			ginkgo.Entry("equal fractions", 10.0, 10.0, 1.0, true, false),
@@ -468,13 +468,13 @@ var _ = ginkgo.Describe("Balanced Scoring", func() {
 					},
 				},
 			}.build()
-			poolTotals := Totals{Cost: 1.0, DisruptionCost: 10.0}
+			poolTotals := nodePoolTotals{Cost: 1.0, DisruptionCost: 10.0}
 
 			savings := cmd.Savings()
-			result := score(savings, cmd.DisruptionCost(), poolTotals)
+			result := score(savings, cmd.disruptionCost(), poolTotals)
 
 			Expect(savings).To(BeNumerically("~", 0.10, 0.001))
-			Expect(result.Approved()).To(BeFalse())
+			Expect(result.approved()).To(BeFalse())
 		})
 	})
 
@@ -491,7 +491,7 @@ var _ = ginkgo.Describe("Balanced Scoring", func() {
 				scoringCandidate("emit-node-1", np, it, []*corev1.Pod{pod}),
 			}
 			cmd := testMove{Candidates: candidates}.build()
-			perPool := map[string]Score{
+			perPool := map[string]balancedScore{
 				"pool-emit-a": {SavingsFraction: 0.15, DisruptionFraction: 0.10, K: 2},
 			}
 			(&Plan{pass: &Pass{recorder: rec}}).publishApproved(cmd, perPool)
@@ -508,7 +508,7 @@ var _ = ginkgo.Describe("Balanced Scoring", func() {
 				scoringCandidate("emit-node-0", np, it, []*corev1.Pod{pod}),
 			}
 			cmd := testMove{Candidates: candidates}.build()
-			perPool := map[string]Score{
+			perPool := map[string]balancedScore{
 				"pool-emit-b": {SavingsFraction: 0.03, DisruptionFraction: 0.10, K: 1},
 			}
 			(&Plan{pass: &Pass{recorder: rec}}).publishApproved(cmd, perPool)
@@ -526,7 +526,7 @@ var _ = ginkgo.Describe("Balanced Scoring", func() {
 			}
 			cmd := testMove{Candidates: candidates}.build()
 			// Only pool-a has a result; pool-b is missing and does not produce a score event.
-			perPool := map[string]Score{
+			perPool := map[string]balancedScore{
 				"pool-a-emit": {SavingsFraction: 0.10, DisruptionFraction: 0.05, K: v1.BalancedK},
 			}
 			(&Plan{pass: &Pass{recorder: rec}}).publishApproved(cmd, perPool)
@@ -559,7 +559,7 @@ var _ = ginkgo.Describe("Adversarial", func() {
 
 		// score must not produce NaN score from poisoned totals.
 		result := scoreWithK(4.84, 2.0, poolTotals, 2)
-		Expect(math.IsNaN(result.Value())).To(BeFalse(),
+		Expect(math.IsNaN(result.value())).To(BeFalse(),
 			"score produced NaN score from poisoned totals; moves are silently rejected forever")
 	})
 
@@ -690,7 +690,7 @@ var _ = ginkgo.Describe("Adversarial", func() {
 		// threshold = 1/2 = 0.5
 		// 1.0 >= 0.5 => approved
 		Expect(allApproved).To(BeTrue(),
-			"single-node DELETE unexpectedly rejected (score=%.2f)", result.Value())
+			"single-node DELETE unexpectedly rejected (score=%.2f)", result.value())
 
 		// Design decision: single-node DELETE scoring 1.0 is accepted behavior.
 		// consolidateAfter and disruption budgets are the guards against infinite loops.
@@ -704,7 +704,7 @@ var _ = ginkgo.Describe("Adversarial", func() {
 var _ = ginkgo.Describe("ScoreMove", func() {
 	// RFC example pool: 10 nodes, eight m7i.xlarge ($4.84/day) and two m7i.2xlarge ($9.68/day).
 	// Total NodePool cost = $58.08/day. 80 pods, total disruption cost = 90 (10 nodes * 1.0 + 80 pods * 1.0).
-	var defaultTotals = Totals{
+	var defaultTotals = nodePoolTotals{
 		Cost:           58.08,
 		DisruptionCost: 90,
 	}
@@ -719,8 +719,8 @@ var _ = ginkgo.Describe("ScoreMove", func() {
 			expectedDisruptionFrac := disruptionCost / defaultTotals.DisruptionCost
 			expectedScore := expectedSavingsFrac / expectedDisruptionFrac
 
-			Expect(result.Approved()).To(BeTrue(), "score=%.2f", result.Value())
-			Expect(result.Value()).To(BeNumerically("~", expectedScore, 0.02))
+			Expect(result.approved()).To(BeTrue(), "score=%.2f", result.value())
+			Expect(result.value()).To(BeNumerically("~", expectedScore, 0.02))
 			Expect(result.SavingsFraction).To(BeNumerically("~", expectedSavingsFrac, 0.001))
 			Expect(result.DisruptionFraction).To(BeNumerically("~", expectedDisruptionFrac, 0.001))
 		})
@@ -732,8 +732,8 @@ var _ = ginkgo.Describe("ScoreMove", func() {
 
 			expectedScore := (savings / defaultTotals.Cost) / (disruptionCost / defaultTotals.DisruptionCost)
 
-			Expect(result.Approved()).To(BeTrue(), "score=%.2f", result.Value())
-			Expect(result.Value()).To(BeNumerically("~", expectedScore, 0.02))
+			Expect(result.approved()).To(BeTrue(), "score=%.2f", result.value())
+			Expect(result.value()).To(BeNumerically("~", expectedScore, 0.02))
 		})
 	})
 
@@ -745,8 +745,8 @@ var _ = ginkgo.Describe("ScoreMove", func() {
 
 			expectedScore := (savings / defaultTotals.Cost) / (disruptionCost / defaultTotals.DisruptionCost)
 
-			Expect(result.Approved()).To(BeFalse(), "score=%.2f", result.Value())
-			Expect(result.Value()).To(BeNumerically("~", expectedScore, 0.01))
+			Expect(result.approved()).To(BeFalse(), "score=%.2f", result.value())
+			Expect(result.value()).To(BeNumerically("~", expectedScore, 0.01))
 		})
 
 		ginkgo.It("should reject a well-packed node with zero savings", func() {
@@ -754,14 +754,14 @@ var _ = ginkgo.Describe("ScoreMove", func() {
 			disruptionCost := 11.0 // 1.0 per-node + 10 pods
 			result := score(savings, disruptionCost, defaultTotals)
 
-			Expect(result.Approved()).To(BeFalse(), "score=%.2f", result.Value())
-			Expect(result.Value()).To(BeZero())
+			Expect(result.approved()).To(BeFalse(), "score=%.2f", result.value())
+			Expect(result.value()).To(BeZero())
 		})
 	})
 
 	ginkgo.Context("when the pool is uniform", func() {
 		ginkgo.It("should approve a replace in a uniform pool", func() {
-			uniformTotals := Totals{
+			uniformTotals := nodePoolTotals{
 				Cost:           48.40,
 				DisruptionCost: 90, // 10 nodes + 80 pods
 			}
@@ -771,15 +771,15 @@ var _ = ginkgo.Describe("ScoreMove", func() {
 
 			expectedScore := (savings / uniformTotals.Cost) / (disruptionCost / uniformTotals.DisruptionCost)
 
-			Expect(result.Approved()).To(BeTrue(), "score=%.2f", result.Value())
-			Expect(result.Value()).To(BeNumerically("~", expectedScore, 0.01))
+			Expect(result.approved()).To(BeTrue(), "score=%.2f", result.value())
+			Expect(result.value()).To(BeNumerically("~", expectedScore, 0.01))
 		})
 	})
 
 	ginkgo.Context("when disruption costs vary across nodes", func() {
 		ginkgo.It("should approve low-disruption nodes and reject high-disruption nodes", func() {
 			// 10 nodes * 1.0 + 107 pod disruption = 117
-			hetTotals := Totals{
+			hetTotals := nodePoolTotals{
 				Cost:           58.08,
 				DisruptionCost: 117,
 			}
@@ -789,16 +789,16 @@ var _ = ginkgo.Describe("ScoreMove", func() {
 			disruptionA := 5.0
 			expectedA := (savingsA / hetTotals.Cost) / (disruptionA / hetTotals.DisruptionCost)
 			resultA := score(savingsA, disruptionA, hetTotals)
-			Expect(resultA.Approved()).To(BeTrue(), "Node A score=%.2f", resultA.Value())
-			Expect(resultA.Value()).To(BeNumerically("~", expectedA, 0.02))
+			Expect(resultA.approved()).To(BeTrue(), "Node A score=%.2f", resultA.value())
+			Expect(resultA.value()).To(BeNumerically("~", expectedA, 0.02))
 
 			// Node B: disruption = 1.0 (node) + 31.0 (pods) = 32.0
 			savingsB := 4.84
 			disruptionB := 32.0
 			expectedB := (savingsB / hetTotals.Cost) / (disruptionB / hetTotals.DisruptionCost)
 			resultB := score(savingsB, disruptionB, hetTotals)
-			Expect(resultB.Approved()).To(BeFalse(), "Node B score=%.2f", resultB.Value())
-			Expect(resultB.Value()).To(BeNumerically("~", expectedB, 0.01))
+			Expect(resultB.approved()).To(BeFalse(), "Node B score=%.2f", resultB.value())
+			Expect(resultB.value()).To(BeNumerically("~", expectedB, 0.01))
 		})
 	})
 
@@ -809,7 +809,7 @@ var _ = ginkgo.Describe("ScoreMove", func() {
 
 			result10 := score(savings, disruptionCost, defaultTotals)
 
-			scaledTotals := Totals{
+			scaledTotals := nodePoolTotals{
 				Cost:           580.80,
 				DisruptionCost: 900, // 100 nodes + 800 pods
 			}
@@ -817,63 +817,63 @@ var _ = ginkgo.Describe("ScoreMove", func() {
 
 			expectedScore := (savings / defaultTotals.Cost) / (disruptionCost / defaultTotals.DisruptionCost)
 
-			Expect(result10.Value()).To(BeNumerically("~", result100.Value(), 0.01))
-			Expect(result10.Value()).To(BeNumerically("~", expectedScore, 0.02))
+			Expect(result10.value()).To(BeNumerically("~", result100.value(), 0.01))
+			Expect(result10.value()).To(BeNumerically("~", expectedScore, 0.02))
 		})
 	})
 
 	ginkgo.Context("edge cases with zero values", func() {
 		ginkgo.It("should approve with +Inf score when move disruption is zero and savings positive", func() {
 			result := score(4.84, 0.0, defaultTotals)
-			Expect(result.Approved()).To(BeTrue())
-			Expect(math.IsInf(result.Value(), 1)).To(BeTrue())
+			Expect(result.approved()).To(BeTrue())
+			Expect(math.IsInf(result.value(), 1)).To(BeTrue())
 		})
 
 		ginkgo.It("should reject when both savings and disruption are zero", func() {
 			result := score(0.0, 0.0, defaultTotals)
-			Expect(result.Approved()).To(BeFalse())
+			Expect(result.approved()).To(BeFalse())
 		})
 
 		ginkgo.It("should reject when nodepool cost is zero", ginkgo.Label("P4.10"), func() {
-			zeroTotals := Totals{Cost: 0, DisruptionCost: 90}
+			zeroTotals := nodePoolTotals{Cost: 0, DisruptionCost: 90}
 			result := score(4.84, 5.0, zeroTotals)
-			Expect(result.Approved()).To(BeFalse())
+			Expect(result.approved()).To(BeFalse())
 		})
 
 		ginkgo.It("should approve when move disruption is zero (division by zero guard)", func() {
 			result := score(4.84, 0.0, defaultTotals)
-			Expect(result.Approved()).To(BeTrue())
+			Expect(result.approved()).To(BeTrue())
 		})
 	})
 
 	ginkgo.Context("consolidation threshold tuning", func() {
 		ginkgo.It("should reject at k=2 for a marginal move", func() {
 			result := scoreWithK(2.42, 9.0, defaultTotals, 2)
-			Expect(result.Approved()).To(BeFalse(), "k=2: score=%.2f, threshold=0.50", result.Value())
+			Expect(result.approved()).To(BeFalse(), "k=2: score=%.2f, threshold=0.50", result.value())
 		})
 
 		ginkgo.It("should approve at k=3 for the same move", func() {
 			result := scoreWithK(2.42, 9.0, defaultTotals, 3)
-			Expect(result.Approved()).To(BeTrue(), "k=3: score=%.2f, threshold=0.33", result.Value())
+			Expect(result.approved()).To(BeTrue(), "k=3: score=%.2f, threshold=0.33", result.value())
 		})
 
 		ginkgo.It("should reject at k=1 for the same move", func() {
 			result := scoreWithK(2.42, 9.0, defaultTotals, 1)
-			Expect(result.Approved()).To(BeFalse(), "k=1: score=%.2f, threshold=1.00", result.Value())
+			Expect(result.approved()).To(BeFalse(), "k=1: score=%.2f, threshold=1.00", result.value())
 		})
 	})
 
 	ginkgo.Context("cross-NodePool scoring", func() {
 		ginkgo.It("should produce identical scores for proportionally equivalent moves", func() {
-			odTotals := Totals{Cost: 48.40, DisruptionCost: 90}
-			spotTotals := Totals{Cost: 14.50, DisruptionCost: 90}
+			odTotals := nodePoolTotals{Cost: 48.40, DisruptionCost: 90}
+			spotTotals := nodePoolTotals{Cost: 14.50, DisruptionCost: 90}
 
 			odResult := score(4.84, 4.0, odTotals)
 			spotResult := score(1.45, 4.0, spotTotals)
 
-			Expect(odResult.Value()).To(BeNumerically("~", spotResult.Value(), 0.01))
-			Expect(odResult.Approved()).To(BeTrue())
-			Expect(spotResult.Approved()).To(BeTrue())
+			Expect(odResult.value()).To(BeNumerically("~", spotResult.value(), 0.01))
+			Expect(odResult.approved()).To(BeTrue())
+			Expect(spotResult.approved()).To(BeTrue())
 		})
 	})
 })

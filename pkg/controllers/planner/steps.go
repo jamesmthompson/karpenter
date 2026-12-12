@@ -204,8 +204,8 @@ func (s *Steps) Moves() []*Move {
 	return lo.UniqValues(s.byKey)
 }
 
-// IsEmpty reports whether no move is in flight.
-func (s *Steps) IsEmpty() bool {
+// isEmpty reports whether no move is in flight.
+func (s *Steps) isEmpty() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.byKey) == 0
@@ -292,7 +292,7 @@ func (s *Steps) MaxRetryDuration() time.Duration { return s.maxRetryDuration() }
 func (s *Steps) Start(ctx context.Context, m *Move, launched *Executor) error {
 	sources := m.Sources()
 	if len(sources) == 0 {
-		results := m.Results()
+		results := m.results()
 		s.Provisioner.RecordDecisions(ctx, results)
 		if len(results.NewNodeClaims) == 0 {
 			return nil
@@ -302,7 +302,7 @@ func (s *Steps) Start(ctx context.Context, m *Move, launched *Executor) error {
 		launched.recordLaunched(names, results.NewNodeClaims)
 		return err
 	}
-	log.FromContext(ctx).WithValues(append([]any{"command", m.String()}, m.LogValues()...)...).Info("disrupting node(s)")
+	log.FromContext(ctx).WithValues(append([]any{"command", m.String()}, m.logValues()...)...).Info("disrupting node(s)")
 	if m.IsReboot() {
 		r, ok := m.method.(Rebooter)
 		if !ok {
@@ -345,7 +345,7 @@ func (s *Steps) Start(ctx context.Context, m *Move, launched *Executor) error {
 	s.Cluster.MarkForDeletion(lo.Map(deleting, func(c *Candidate, _ int) string { return c.ProviderID() })...)
 	// Nominate the existing nodes the move's bind-pod actions place pods on, so that later moves in the pass and
 	// provisioning respect them.
-	m.Results().Record(log.IntoContext(ctx, operatorlogging.NopLogger), s.recorder, s.Cluster)
+	m.results().Record(log.IntoContext(ctx, operatorlogging.NopLogger), s.recorder, s.Cluster)
 	defer recordDecision(m)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -361,7 +361,7 @@ func (s *Steps) Start(ctx context.Context, m *Move, launched *Executor) error {
 // Reconcile carries out steps 2 and 3 of a move in flight, until it completes or stops.
 func (s *Steps) Reconcile(ctx context.Context, m *Move) (reconcile.Result, error) {
 	ctx = injection.WithControllerName(ctx, s.Name())
-	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues(m.LogValues()...))
+	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues(m.logValues()...))
 	// A move that stopped and couldn't give its sources back retries that, and nothing else.
 	if m.progress.stopped {
 		return s.finishStop(ctx, m)
@@ -566,10 +566,10 @@ func (s *Steps) startDrain(ctx context.Context, m *Move) error {
 	}
 	m.progress.drainStart = s.Clock.Now()
 	for _, src := range m.Sources() {
-		s.recorder.Publish(disruptionevents.Terminating(src.Node, src.NodeClaim, string(m.Facts.Reason), m.TerminateFirst.Explanation())...)
+		s.recorder.Publish(disruptionevents.Terminating(src.Node, src.NodeClaim, string(m.Facts.Reason), m.TerminateFirst.explanation())...)
 		recordDisrupted(m, src)
 	}
-	pscheduling.Results{ExistingNodes: m.Results().ExistingNodes}.Record(log.IntoContext(ctx, operatorlogging.NopLogger), s.recorder, s.Cluster)
+	pscheduling.Results{ExistingNodes: m.results().ExistingNodes}.Record(log.IntoContext(ctx, operatorlogging.NopLogger), s.recorder, s.Cluster)
 	log.FromContext(ctx).V(1).Info("draining sources")
 	return nil
 }
@@ -933,7 +933,7 @@ func reportStopped(recorder events.Recorder, m *Move, err error) {
 	}
 	disruptionmetrics.FailedValidationsTotal.Inc(map[string]string{disruptionmetrics.ConsolidationTypeLabel: m.Facts.Metric})
 	for _, c := range m.Sources() {
-		recorder.Publish(disruptionevents.ConsolidationRejected(c.Node, c.NodeClaim, m.StringForNode(c), StoppedBy(err), m.Savings())...)
+		recorder.Publish(disruptionevents.ConsolidationRejected(c.Node, c.NodeClaim, m.stringForNode(c), StoppedBy(err), m.Savings())...)
 	}
 }
 
@@ -951,7 +951,7 @@ func recordDisrupted(m *Move, c *Candidate) {
 		metrics.TerminationModeLabel:     nodeclaimutils.DisruptionTerminationMode(c.NodeClaim),
 	}
 	metrics.NodeClaimsDisruptedTotal.Inc(labels)
-	metrics.PodsDisruptionInitiatedTotal.Add(float64(len(c.ReschedulablePods())), labels)
+	metrics.PodsDisruptionInitiatedTotal.Add(float64(len(c.reschedulablePods)), labels)
 	if r, ok := m.method.(Reporter); ok {
 		r.Disrupted(m, c)
 	}

@@ -34,8 +34,8 @@ import (
 // against the NodePool's total cost, is at least 1/k of its share of the disruption, against the NodePool's total
 // disruption cost. Planning (Allows, Add) and the balanced check both call balancedVerdict.
 
-// Totals are a NodePool's Balanced denominators: its total cost and total disruption cost.
-type Totals struct {
+// nodePoolTotals are a NodePool's Balanced denominators: its total cost and total disruption cost.
+type nodePoolTotals struct {
 	Cost           float64
 	DisruptionCost float64
 }
@@ -43,7 +43,7 @@ type Totals struct {
 // poolTotals are the totals of each NodePool with nodes. Cost is ClusterCost's when it has one, else the candidates'
 // prices summed. DisruptionCost sums every node of the NodePool, candidate or not: a candidate's
 // RescheduleDisruptionCost, read from its pods, and another node's DisruptionCost, which cluster state keeps.
-func poolTotals(candidates []*Candidate, nodes []*state.StateNode, clusterCost *cost.ClusterCost) map[string]Totals {
+func poolTotals(candidates []*Candidate, nodes []*state.StateNode, clusterCost *cost.ClusterCost) map[string]nodePoolTotals {
 	byName := lo.KeyBy(candidates, func(c *Candidate) string { return c.Name() })
 	pools := map[string]*v1.NodePool{}
 	prices := map[string]float64{}
@@ -63,7 +63,7 @@ func poolTotals(candidates []*Candidate, nodes []*state.StateNode, clusterCost *
 			disruption[pool] += n.DisruptionCost()
 		}
 	}
-	out := make(map[string]Totals, len(pools))
+	out := make(map[string]nodePoolTotals, len(pools))
 	for name, np := range pools {
 		total := prices[name]
 		if clusterCost != nil {
@@ -71,20 +71,20 @@ func poolTotals(candidates []*Candidate, nodes []*state.StateNode, clusterCost *
 				total = cc
 			}
 		}
-		out[name] = Totals{Cost: total, DisruptionCost: disruption[name]}
+		out[name] = nodePoolTotals{Cost: total, DisruptionCost: disruption[name]}
 	}
 	return out
 }
 
-// Score is a move's Balanced score in one NodePool.
-type Score struct {
+// balancedScore is a move's Balanced score in one NodePool.
+type balancedScore struct {
 	SavingsFraction    float64
 	DisruptionFraction float64
 	K                  int32
 }
 
-// Value is savings over disruption: 0 for no savings, +Inf for no disruption.
-func (s Score) Value() float64 {
+// value is savings over disruption: 0 for no savings, +Inf for no disruption.
+func (s balancedScore) value() float64 {
 	if s.SavingsFraction <= 0 {
 		return 0
 	}
@@ -94,16 +94,16 @@ func (s Score) Value() float64 {
 	return s.SavingsFraction / s.DisruptionFraction
 }
 
-func (s Score) Threshold() float64 { return 1.0 / float64(s.K) }
-func (s Score) Approved() bool     { return s.Value() >= s.Threshold() }
+func (s balancedScore) threshold() float64 { return 1.0 / float64(s.K) }
+func (s balancedScore) approved() bool     { return s.value() >= s.threshold() }
 
 // score scores savings and disruption against a NodePool's totals; with no totals there is nothing to normalize
 // against, and the score is 0.
-func score(savings, disruption float64, t Totals) Score {
+func score(savings, disruption float64, t nodePoolTotals) balancedScore {
 	if t.Cost <= 0 || t.DisruptionCost <= 0 {
-		return Score{K: v1.BalancedK}
+		return balancedScore{K: v1.BalancedK}
 	}
-	return Score{SavingsFraction: savings / t.Cost, DisruptionFraction: disruption / t.DisruptionCost, K: v1.BalancedK}
+	return balancedScore{SavingsFraction: savings / t.Cost, DisruptionFraction: disruption / t.DisruptionCost, K: v1.BalancedK}
 }
 
 type poolShare struct {
@@ -126,10 +126,10 @@ func poolShares(sources []*Candidate) map[string]poolShare {
 // balancedVerdict scores a move that saves savings by disrupting sources in each of their NodePools with the Balanced
 // policy, each NodePool's savings in proportion to its share of the sources' price, and approves it if every one
 // approves; a move judged in no NodePool is approved. It also returns the scores and the lowest (0 if none).
-func balancedVerdict(savings float64, sources []*Candidate, totals map[string]Totals) (bool, map[string]Score, float64) {
+func balancedVerdict(savings float64, sources []*Candidate, totals map[string]nodePoolTotals) (bool, map[string]balancedScore, float64) {
 	pools := poolShares(sources)
 	totalPrice := lo.SumBy(lo.Values(pools), func(s poolShare) float64 { return s.price })
-	scores := map[string]Score{}
+	scores := map[string]balancedScore{}
 	for pool, s := range pools {
 		if !s.nodePool.Spec.Disruption.ConsolidationPolicy.IsBalanced() {
 			continue
@@ -142,9 +142,9 @@ func balancedVerdict(savings float64, sources []*Candidate, totals map[string]To
 	}
 	lowest := 0.0
 	if len(scores) > 0 {
-		lowest = lo.Min(lo.Map(lo.Values(scores), func(s Score, _ int) float64 { return s.Value() }))
+		lowest = lo.Min(lo.Map(lo.Values(scores), func(s balancedScore, _ int) float64 { return s.value() }))
 	}
-	return lo.EveryBy(lo.Values(scores), func(s Score) bool { return s.Approved() }), scores, lowest
+	return lo.EveryBy(lo.Values(scores), func(s balancedScore) bool { return s.approved() }), scores, lowest
 }
 
 // isBalanced reports whether a move is judged by the Balanced rule: it unbinds pods under the Underutilized budget.
@@ -176,20 +176,20 @@ func balancedNow(ctx context.Context, r *Reader, m *Move) (bool, float64, error)
 }
 
 // logScores logs a move's Balanced score in each NodePool it was judged in.
-func logScores(ctx context.Context, m *Move, scores map[string]Score, totals map[string]Totals) {
+func logScores(ctx context.Context, m *Move, scores map[string]balancedScore, totals map[string]nodePoolTotals) {
 	shares := poolShares(m.Sources())
 	for pool, s := range scores {
 		log.FromContext(ctx).V(1).Info("consolidation score",
 			"nodepool", pool,
-			"score", s.Value(),
+			"score", s.value(),
 			"savings_fraction", s.SavingsFraction,
 			"disruption_fraction", s.DisruptionFraction,
 			"disruption_cost", shares[pool].disruption,
 			"nodepool_total_cost", totals[pool].Cost,
 			"nodepool_total_disruption_cost", totals[pool].DisruptionCost,
-			"threshold", s.Threshold(),
+			"threshold", s.threshold(),
 			"k", s.K,
-			"approved", s.Approved(),
+			"approved", s.approved(),
 			"decision", m.Decision(),
 			"candidates", lo.FilterMap(m.Sources(), func(c *Candidate, _ int) (string, bool) { return c.Name(), c.NodePool.Name == pool }),
 		)

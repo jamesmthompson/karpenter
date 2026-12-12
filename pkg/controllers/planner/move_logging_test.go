@@ -482,7 +482,7 @@ var _ = ginkgo.Describe("Move.LogValues", func() {
 			Replacements: []*Replacement{},
 		}.build()
 
-		logValues := cmd.LogValues()
+		logValues := cmd.logValues()
 		// LogValues returns key-value pairs: find the "pod-count" key and check its value
 		var podCount int
 		for i := 0; i < len(logValues)-1; i += 2 {

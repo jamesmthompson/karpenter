@@ -104,7 +104,7 @@ func NewExecutor(c Clients, steps *Steps) *Executor {
 		awaiting: map[*Move]bool{}, launched: map[string]launchedClaim{}, draining: map[uuid.UUID]*drainHolder{}}
 	e.cond = sync.NewCond(&e.mu)
 	steps.exec = e
-	e.base = NewReader(c, steps, e).WithClaims(e)
+	e.base = NewReader(c, steps, e).withClaims(e)
 	return e
 }
 
@@ -127,8 +127,8 @@ type Result struct {
 	Failed map[*Move]error
 }
 
-// Merge returns the results of both plans.
-func (r Result) Merge(o Result) Result {
+// merge returns the results of both plans.
+func (r Result) merge(o Result) Result {
 	return Result{Started: append(append([]*Move(nil), r.Started...), o.Started...),
 		Deferred: append(append([]*Move(nil), r.Deferred...), o.Deferred...),
 		Stopped:  lo.Assign(r.Stopped, o.Stopped), Failed: lo.Assign(r.Failed, o.Failed)}
@@ -140,17 +140,17 @@ func (r Result) String() string {
 
 // Execute ranks a plan and executes it (Ranked.Execute).
 func (e *Executor) Execute(ctx context.Context, moves []*Move, earlier ...Footprint) Result {
-	return e.Ranked(moves).Execute(ctx, earlier...)
+	return e.ranked(moves).execute(ctx, earlier...)
 }
 
-// Ranked is a plan the executor has ranked and not yet run.
-type Ranked struct {
+// rankedPlan is a plan the executor has ranked and not yet run.
+type rankedPlan struct {
 	e       *Executor
 	ordered []*Move
 }
 
-// Ranked ranks a plan's moves, so that they get budget ahead of the plans ranked after it.
-func (e *Executor) Ranked(moves []*Move) Ranked {
+// ranked ranks a plan's moves, so that they get budget ahead of the plans ranked after it.
+func (e *Executor) ranked(moves []*Move) rankedPlan {
 	ordered := Rank(moves)
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -161,10 +161,10 @@ func (e *Executor) Ranked(moves []*Move) Ranked {
 			e.awaiting[m] = true
 		}
 	}
-	return Ranked{e: e, ordered: ordered}
+	return rankedPlan{e: e, ordered: ordered}
 }
 
-// Execute walks the plan in rank order:
+// execute walks the plan in rank order:
 //
 //   - A move with no delay runs as soon as the higher-ranked moves it can't run alongside have finished.
 //   - A move with a delay waits until its delay has passed since it was generated, then runs its first check. A
@@ -174,7 +174,7 @@ func (e *Executor) Ranked(moves []*Move) Ranked {
 //
 // earlier are the footprints of moves of plans executed before this one, which may still be executing: a move that
 // shares a node or pod with any of them is deferred.
-func (r Ranked) Execute(ctx context.Context, earlier ...Footprint) Result {
+func (r rankedPlan) execute(ctx context.Context, earlier ...Footprint) Result {
 	deps := dependencies(r.ordered, earlier)
 	errs, deferred := r.e.runAll(ctx, r.ordered, deps)
 	return r.e.result(ctx, r.ordered, errs, deferred)
@@ -193,12 +193,12 @@ func dependencies(ordered []*Move, earlier []Footprint) moveDependencies {
 	d := moveDependencies{waitFor: make([][]int, len(ordered)), conflictsWith: make([][]int, len(ordered)), blocked: make([]bool, len(ordered))}
 	footprints := lo.Map(ordered, func(m *Move, _ int) Footprint { return m.Footprint() })
 	for i, f := range footprints {
-		d.blocked[i] = lo.SomeBy(earlier, func(b Footprint) bool { return b.SharesNodesOrPods(f) })
+		d.blocked[i] = lo.SomeBy(earlier, func(b Footprint) bool { return b.sharesNodesOrPods(f) })
 		for j, prev := range footprints[:i] {
-			if prev.Overlaps(f) {
+			if prev.overlaps(f) {
 				d.waitFor[i] = append(d.waitFor[i], j)
 			}
-			if prev.SharesNodesOrPods(f) {
+			if prev.sharesNodesOrPods(f) {
 				d.conflictsWith[i] = append(d.conflictsWith[i], j)
 			}
 		}
@@ -295,23 +295,23 @@ func (e *Executor) run(ctx context.Context, m *Move) error {
 	return e.steps.Start(ctx, m, e)
 }
 
-// ClaimCount returns the number of claims made so far.
-func (e *Executor) ClaimCount() uint64 {
+// claimCount returns the number of claims made so far.
+func (e *Executor) claimCount() uint64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.claims
 }
 
-// Claim is the optimistic claim a destinations check makes: under the executor's lock, it refuses nodes another
+// claim is the optimistic claim a destinations check makes: under the executor's lock, it refuses nodes another
 // executing move uses (the move stops) and nodes claimed after the check's simulation began, when the claim count was
 // at (the check runs again), and otherwise claims the nodes into the move's footprint.
-func (e *Executor) Claim(m *Move, used sets.Set[string], at uint64) error {
+func (e *Executor) claim(m *Move, used sets.Set[string], at uint64) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	taken := sets.New[string]()
 	for id, other := range e.inflight {
 		if id != m.ID {
-			taken = taken.Union(other.Footprint().Nodes().Intersection(used))
+			taken = taken.Union(other.Footprint().nodes().Intersection(used))
 		}
 	}
 	if taken.Len() > 0 {
@@ -324,7 +324,7 @@ func (e *Executor) Claim(m *Move, used sets.Set[string], at uint64) error {
 	for n := range used {
 		e.claimedAt[n] = e.claims
 	}
-	m.Claim(used)
+	m.claim(used)
 	return nil
 }
 
@@ -537,7 +537,7 @@ func (e *Executor) releaseDrain(m *Move, drained bool) {
 
 func (e *Executor) overlapsInflight(m *Move) bool {
 	for id, other := range e.inflight {
-		if id != m.ID && other.Footprint().Overlaps(m.Footprint()) {
+		if id != m.ID && other.Footprint().overlaps(m.Footprint()) {
 			return true
 		}
 	}

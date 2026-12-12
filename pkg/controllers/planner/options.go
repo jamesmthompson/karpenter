@@ -24,8 +24,8 @@ import (
 	"time"
 )
 
-// DefaultTimeBudget is how long the Search methods may generate in each pass, together.
-const DefaultTimeBudget = 30 * time.Second
+// defaultTimeBudget is how long the Search methods may generate in each pass, together.
+const defaultTimeBudget = 30 * time.Second
 
 // Options configure the planner.
 type Options struct {
@@ -38,7 +38,7 @@ type Options struct {
 }
 
 func DefaultOptions() Options {
-	return Options{ConsolidationTimeBudget: DefaultTimeBudget, ParallelGeneration: true}
+	return Options{ConsolidationTimeBudget: defaultTimeBudget, ParallelGeneration: true}
 }
 
 // Environment variables that override Options. Each is read once, when the operator builds the planner.

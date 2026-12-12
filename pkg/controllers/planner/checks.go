@@ -57,8 +57,8 @@ type Check struct {
 	Run func(ctx context.Context, r *Reader, m *Move) error
 }
 
-// RunsBefore reports whether the check runs before step s.
-func (c Check) RunsBefore(s Step) bool {
+// runsBefore reports whether the check runs before step s.
+func (c Check) runsBefore(s Step) bool {
 	if len(c.Steps) == 0 {
 		return s == Step1
 	}
@@ -86,9 +86,6 @@ func (f *Failure) Publish(evts ...events.Event) *Failure {
 	f.events = append(f.events, evts...)
 	return f
 }
-
-// Events are the events Publish attached.
-func (f *Failure) Events() []events.Event { return f.events }
 
 // IsFailure reports whether err is a check's Failure, not an error reading the cluster.
 func IsFailure(err error) bool {
@@ -273,28 +270,28 @@ func evictable(ctx context.Context, r *Reader, m *Move) error {
 	return nil
 }
 
-// StopError says which check stopped a move, before which step.
-type StopError struct {
+// stopError says which check stopped a move, before which step.
+type stopError struct {
 	// Check is the failing check's name; it labels metrics and events.
 	Check string
 	Step  Step
 	Err   error
 }
 
-func (e *StopError) Error() string {
+func (e *stopError) Error() string {
 	return fmt.Sprintf("check %q failed before %s, %s", e.Check, e.Step, e.Err)
 }
-func (e *StopError) Unwrap() error { return e.Err }
+func (e *stopError) Unwrap() error { return e.Err }
 
 // IsStop reports whether a check stopped the move, rather than an error carrying it out.
 func IsStop(err error) bool {
-	_, ok := lo.ErrorsAs[*StopError](err)
+	_, ok := lo.ErrorsAs[*stopError](err)
 	return ok
 }
 
 // StoppedBy is the name of the check that stopped the move, or "".
 func StoppedBy(err error) string {
-	if e, ok := lo.ErrorsAs[*StopError](err); ok {
+	if e, ok := lo.ErrorsAs[*stopError](err); ok {
 		return e.Check
 	}
 	return ""
@@ -304,14 +301,14 @@ func StoppedBy(err error) string {
 // fails, or the error of one that couldn't read the cluster.
 func RunChecks(ctx context.Context, r *Reader, m *Move, s Step) error {
 	for _, c := range m.Checks() {
-		if !c.RunsBefore(s) {
+		if !c.runsBefore(s) {
 			continue
 		}
 		countf("check-runs/%s", c.Name)
 		if err := c.Run(ctx, r, m); err != nil {
 			if IsFailure(err) {
 				shadowCheckFailed(ctx, r, m, c, s, err)
-				return &StopError{Check: c.Name, Step: s, Err: err}
+				return &stopError{Check: c.Name, Step: s, Err: err}
 			}
 			return err
 		}
@@ -321,5 +318,5 @@ func RunChecks(ctx context.Context, r *Reader, m *Move, s Step) error {
 
 // rechecked reports whether a move has a check before step 1: every move with a source.
 func rechecked(m *Move) bool {
-	return lo.SomeBy(m.Checks(), func(c Check) bool { return c.RunsBefore(Step1) })
+	return lo.SomeBy(m.Checks(), func(c Check) bool { return c.runsBefore(Step1) })
 }

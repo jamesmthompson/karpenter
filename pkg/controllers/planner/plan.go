@@ -43,7 +43,7 @@ type Plan struct {
 	// sources of the moves before it and of the moves it took.
 	budgets Budgets
 	// totals are the Balanced NodePools' totals, read once, when a move first needs them.
-	totals map[string]Totals
+	totals map[string]nodePoolTotals
 	moves  []*Move
 	// refused: the budget refused a source (Allows, Covered or Add), so finding nothing doesn't mean there is nothing.
 	refused bool
@@ -75,9 +75,6 @@ func (p *Plan) publish(m *Move, f func()) {
 
 // Moves are the moves the plan took, in order.
 func (p *Plan) Moves() []*Move { return p.moves }
-
-// Method is the method the plan is for.
-func (p *Plan) Method() Method { return p.method }
 
 // Reader reads the cluster as checks read it: NodePools, budgets, totals.
 func (p *Plan) Reader() *Reader { return p.pass.reader }
@@ -132,7 +129,7 @@ func (p *Plan) Add(ctx context.Context, m *Move) bool {
 	if isBalanced(m) {
 		p.publish(m, func() {
 			for _, c := range m.Sources() {
-				p.pass.recorder.Publish(disruptionevents.ConsolidationCandidate(c.Node, c.NodeClaim, m.StringForNode(c), m.Savings())...)
+				p.pass.recorder.Publish(disruptionevents.ConsolidationCandidate(c.Node, c.NodeClaim, m.stringForNode(c), m.Savings())...)
 			}
 		})
 	}
@@ -292,7 +289,7 @@ func (p *Plan) own(m *Move) *Move {
 // ownChecksPass runs the method's checks before step 1 on m, publishing a failing check's events if publish.
 func (p *Plan) ownChecksPass(ctx context.Context, m *Move, publish bool) bool {
 	for _, c := range p.facts.Checks {
-		if !c.RunsBefore(Step1) {
+		if !c.runsBefore(Step1) {
 			continue
 		}
 		err := c.Run(ctx, p.pass.reader, m)
@@ -301,7 +298,7 @@ func (p *Plan) ownChecksPass(ctx context.Context, m *Move, publish bool) bool {
 		}
 		if f, ok := lo.ErrorsAs[*Failure](err); ok {
 			if publish {
-				p.pass.recorder.Publish(f.Events()...)
+				p.pass.recorder.Publish(f.events...)
 			}
 			log.FromContext(ctx).V(1).Info("not proposing a move, a check failed", "check", c.Name, "move", m.String(), "reason", err)
 		} else {
@@ -314,32 +311,32 @@ func (p *Plan) ownChecksPass(ctx context.Context, m *Move, publish bool) bool {
 
 // balancedTotals are the Balanced NodePools' totals, read once for the plan. If they can't be read, no NodePool has
 // any, and the Balanced rule approves nothing in a Balanced NodePool.
-func (p *Plan) balancedTotals(ctx context.Context) map[string]Totals {
+func (p *Plan) balancedTotals(ctx context.Context) map[string]nodePoolTotals {
 	if p.totals == nil {
-		totals, err := p.pass.reader.Totals(ctx)
+		totals, err := p.pass.reader.totals(ctx)
 		if err != nil {
 			log.FromContext(ctx).Error(err, "failed reading NodePool totals")
 		}
-		p.totals = lo.Ternary(totals == nil, map[string]Totals{}, totals)
+		p.totals = lo.Ternary(totals == nil, map[string]nodePoolTotals{}, totals)
 	}
 	return p.totals
 }
 
 // publishApproved publishes the Balanced approvals of a move: for one source, its NodePool's; for several, each
 // approving NodePool's.
-func (p *Plan) publishApproved(m *Move, scores map[string]Score) {
+func (p *Plan) publishApproved(m *Move, scores map[string]balancedScore) {
 	sources := m.Sources()
 	for pool, s := range scores {
-		if !s.Approved() {
+		if !s.approved() {
 			continue
 		}
 		if len(sources) == 1 {
-			p.pass.recorder.Publish(disruptionevents.ConsolidationApproved(sources[0].Node, sources[0].NodeClaim, s.Value(), s.Threshold(), s.K,
+			p.pass.recorder.Publish(disruptionevents.ConsolidationApproved(sources[0].Node, sources[0].NodeClaim, s.value(), s.threshold(), s.K,
 				s.SavingsFraction*100, s.DisruptionFraction*100)...)
 			continue
 		}
 		if c, ok := lo.Find(sources, func(c *Candidate) bool { return c.NodePool.Name == pool }); ok {
-			p.pass.recorder.Publish(disruptionevents.ConsolidationApprovedMultiNode(c.NodePool, s.Value(), s.Threshold(), s.K,
+			p.pass.recorder.Publish(disruptionevents.ConsolidationApprovedMultiNode(c.NodePool, s.value(), s.threshold(), s.K,
 				s.SavingsFraction*100, s.DisruptionFraction*100))
 		}
 	}
@@ -347,15 +344,15 @@ func (p *Plan) publishApproved(m *Move, scores map[string]Score) {
 
 // recordScores counts a move the Balanced rule judged in ConsolidationMovesTotal, in each of its sources' NodePools,
 // and observes its score in each NodePool it was scored in.
-func recordScores(m *Move, scores map[string]Score) {
+func recordScores(m *Move, scores map[string]balancedScore) {
 	for pool, cs := range lo.GroupBy(m.Sources(), func(c *Candidate) string { return c.NodePool.Name }) {
 		s, scored := scores[pool]
-		decision := lo.Ternary(scored && !s.Approved(), RejectedDecision, ApprovedDecision)
+		decision := lo.Ternary(scored && !s.approved(), RejectedDecision, ApprovedDecision)
 		labels := map[string]string{disruptionmetrics.DecisionLabel: string(decision), metrics.NodePoolLabel: pool,
 			disruptionmetrics.PolicyLabel: string(cs[0].NodePool.Spec.Disruption.ConsolidationPolicy)}
 		disruptionmetrics.ConsolidationMovesTotal.Inc(labels)
 		if scored {
-			disruptionmetrics.ConsolidationScoreHistogram.Observe(s.Value(), labels)
+			disruptionmetrics.ConsolidationScoreHistogram.Observe(s.value(), labels)
 		}
 	}
 }
