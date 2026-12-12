@@ -295,7 +295,9 @@ type Simulation struct {
 	skipped bool
 }
 
-// Simulate simulates removing sources, with the settings their method's facts require: a move under the Underutilized
+// Simulate simulates removing sources, if the plan allows removing them (Allows): if it doesn't, the simulation places
+// nothing and runs no scheduling. When one source's pods can't all be placed, it publishes why (Blocked). It simulates
+// with the settings the method's facts require: a move under the Underutilized
 // budget doesn't use nodes within their consolidateAfter as destinations; an eventual move plans room for blocked pods
 // a controller recreates; a repair move for every pod. It records the placements; the move made from it keeps them and
 // the settings, so its destinations check reruns what planning ran.
@@ -305,6 +307,18 @@ type Simulation struct {
 // first and lets provisioning refill the slot (RFC kubernetes-sigs/karpenter#3203). It doesn't when a non-reserved
 // offering the pods could use is only transiently unavailable: the move waits for it instead.
 func (p *Plan) Simulate(ctx context.Context, sources []*Candidate, opts ...SimulateOption) (*Simulation, error) {
+	if !p.Allows(ctx, sources...) {
+		return &Simulation{sources: sources, skipped: true}, nil
+	}
+	s, err := p.simulate(ctx, sources, opts...)
+	if err == nil && len(sources) == 1 && !s.AllPlaced() {
+		p.Blocked(sources[0], s.Errors())
+	}
+	return s, err
+}
+
+// simulate is Simulate's simulation.
+func (p *Plan) simulate(ctx context.Context, sources []*Candidate, opts ...SimulateOption) (*Simulation, error) {
 	o := simulateOptions{}
 	for _, opt := range opts {
 		opt(&o)
@@ -369,8 +383,8 @@ func (p *Plan) simulationContext(ctx context.Context) (context.Context, context.
 // AllPlaced reports whether every pod of the sources, and every pending pod, has somewhere to go.
 func (s *Simulation) AllPlaced() bool { return !s.skipped && s.results.AllNonPendingPodsScheduled() }
 
-// Errors says why pods have nowhere to go, as a sentence for Plan.Blocked: "" if every pod has somewhere, or the
-// simulation didn't run to an answer.
+// Errors says why pods have nowhere to go, as the sentence Simulate publishes for one source: "" if every pod has
+// somewhere, or the simulation didn't run to an answer.
 func (s *Simulation) Errors() string {
 	if s.skipped {
 		return ""

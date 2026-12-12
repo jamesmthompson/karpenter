@@ -59,15 +59,11 @@ func (d *Drift) Generate(ctx context.Context, p *planner.Plan, candidates []*pla
 	terminateFirst := planner.TerminateFirstIf(options.FromContext(ctx).FeatureGates.TerminateFirstDrift)
 	for _, c := range slices.Concat(empty, busy) {
 		// The budget covers c and its NodePool isn't backed off.
-		if !p.Allows(ctx, c) {
-			continue
-		}
 		sim, err := p.Simulate(ctx, []*planner.Candidate{c}, terminateFirst)
 		if err != nil {
 			return err
 		}
 		if !sim.AllPlaced() {
-			p.Blocked(c, sim.Errors())
 			continue
 		}
 		// Delete if the pods fit on existing nodes, replace with what the simulation needs otherwise, or remove

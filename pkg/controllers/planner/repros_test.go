@@ -22,6 +22,7 @@ package planner_test
 
 import (
 	"context"
+	"math"
 	"regexp"
 	"sort"
 	"sync/atomic"
@@ -61,15 +62,11 @@ func consolidating() *testMethod {
 			cs = append([]*planner.Candidate(nil), cs...)
 			sort.SliceStable(cs, func(i, j int) bool { return cs[i].DisruptionCost < cs[j].DisruptionCost })
 			for _, c := range cs {
-				if !p.Allows(ctx, c) {
-					continue
-				}
 				sim, err := p.Simulate(ctx, []*planner.Candidate{c})
 				if err != nil {
 					return err
 				}
 				if !sim.AllPlaced() {
-					p.Blocked(c, sim.Errors())
 					continue
 				}
 				var m *planner.Move
@@ -77,11 +74,12 @@ func consolidating() *testMethod {
 				case 0:
 					m = sim.Move()
 				case 1:
-					capped, err := planner.CapLaunchPrice(ncs[0], c.Price)
+					// Cheaper than c: at most the largest price below c's.
+					capped, err := planner.CapLaunchPrice(math.Nextafter(c.Price, 0), ncs[0])
 					if err != nil {
 						continue
 					}
-					m = sim.Move(planner.Launching(capped))
+					m = sim.Move(planner.Launching(capped...))
 				default:
 					continue
 				}

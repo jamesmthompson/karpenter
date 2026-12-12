@@ -44,8 +44,8 @@ moves. A method writes none of them: not budgets, PDBs, do-not-disrupt, NodePool
 each step, ranking, running moves together, undo, resuming after a restart, events or metrics.
 
 1. `Facts()` says what all its moves share:
-   - `Reason`: the reason on its events, metrics and the NodeClaims' DisruptionReason condition. A new reason needs no
-     API change; add it to the reason label's values in `pkg/metrics/labels.go`, which document the metrics.
+   - `Reason`: the reason on its events, metrics and the NodeClaims' DisruptionReason condition. Any value will do; a
+     new reason needs no change elsewhere.
    - `BudgetReason`: the NodePool budget its moves count against, if not `Reason` (a reason of its own budgeted as
      `Drifted`, say).
    - `Class`: how its candidates' pods may block it and how its drain is bounded. `Graceful`: no pod may block
@@ -56,7 +56,7 @@ each step, ranking, running moves together, undo, resuming after a restart, even
      needs a new bit in `order.go`'s list (a `1 << iota` list, least significant first; nothing stores the values).
    - `Checks`: its own rules, if any (a `Check`: `Run` returns nil, a `Fail(...)`, or an error reading the cluster).
      Each runs before the steps it lists (`Steps`; nil means before step 1), and one that runs before step 1 also runs
-     when the plan judges a move (`Allows` on deleting the sources, `Add` on the move).
+     when the plan judges a move (`Simulate` and `Allows` on deleting the sources, `Add` on the move).
    - `Delay`, `Search`, `Metric` are for emptiness and consolidation: a wait from generation to the first check, a
      search that shares the pass's time budget (below), and the `consolidation_type` metric label. Leave them unset
      otherwise.
@@ -69,15 +69,11 @@ each step, ranking, running moves together, undo, resuming after a restart, even
 
    ```go
    for _, c := range candidates {
-       if !p.Allows(ctx, c) { // the budget or the method's checks would refuse removing c: skip the simulation
-           continue
-       }
        sim, err := p.Simulate(ctx, []*planner.Candidate{c}) // where c's pods go, and what must launch for them
        if err != nil {
            return err // ends the pass's round; p.Errored(ctx, err, msg) logs it and goes on instead
        }
-       if !sim.AllPlaced() {
-           p.Blocked(c, sim.Errors()) // publishes why as an event
+       if !sim.AllPlaced() { // or the budget or a check refuses removing c; Simulate published why
            continue
        }
        if p.Add(ctx, sim.Move()) { // judges the move by every rule, and takes it if they all pass
@@ -87,13 +83,18 @@ each step, ranking, running moves together, undo, resuming after a restart, even
    return nil
    ```
 
-   `Add` is the only call that matters for correctness: it charges the budget and runs the limits, Balanced and the
-   method's checks, so a move it takes is one the framework may execute. `Allows` only saves a simulation.
-   A move comes from `sim.Move()` (remove the sources, launch what the simulation needs, move their pods), with
-   `Launching(nc...)` to launch narrowed NodeClaims instead (`CapLaunchPrice` narrows one to a price cap; a check
-   can compare `MaxLaunchPrice` of `Move.Launches()` with `SumPrice(Move.Sources())`), or `RemoveFirst(reason)` to
-   remove the sources before provisioning replaces them. `Delete(c...)` removes nodes whose pods have somewhere to go
-   already, `Reboot(c)` reboots one, `ReplaceFromTemplate` replaces a node of a static NodePool. Set
+   `Simulate` first asks `Allows` (the budget left covers the sources, and the method's checks and the Balanced
+   bound pass on deleting them) and simulates nothing if not. When one source's pods can't all be placed it publishes
+   why. `Add` is the call that matters for correctness: it charges the budget and runs the limits, Balanced and the
+   method's checks, so a move it takes is one the framework may execute. Call `Allows` yourself only to skip other
+   work for sources that can't go.
+
+   A move comes from `sim.Move()`: remove the sources, launch what the simulation needs, move their pods. To cap
+   what it launches, `CapLaunchPrice(max, sim.NewNodeClaims()...)` narrows the launches so that together they cost at
+   most `max` per hour, and `sim.Move(Launching(capped...))` launches them; a check that keeps the cap before step 1
+   compares `MaxLaunchPrice` of each of `Move.Launches()` with `SumPrice(Move.Sources())`. `RemoveFirst(reason)`
+   removes the sources before provisioning replaces them. `Delete(c...)` removes nodes whose pods have somewhere to
+   go already, `Reboot(c)` reboots one, `ReplaceFromTemplate` replaces a node of a static NodePool. Set
    `Move.DrainWithin` to bound a drain. `TerminateFirstIf(gate)` lets `Simulate` plan a node that holds a full
    capacity reservation to go before its replacement.
 4. Register the method in `disruption/methods.go` (`NewRounds`). The first round (repair, drift, emptiness) executes
@@ -104,10 +105,10 @@ source is disrupted: repair's per-condition metric), `Rebooter` (carries out its
 
 **Search methods** (`Facts.Search`: emptiness and the consolidations) share a time budget per pass and resume where it
 stopped them; the framework records the stop and keeps where to resume. A loop over a list uses
-`Each(p, items, key)` (optionally `AtMost(n)`), which stops at the time budget and starts the next pass where it
-stopped. A search that isn't a loop keeps its progress in `planner.Resume(p, key, start)` (the state the last pass
-stopped at, for the same key, or start) and returns when `p.OutOfTime()` reports true; the state it holds then is
-where the next pass resumes. `Covered` returns the candidates the budget covers together, and `Takes` asks whether
+`Each(p, items)` (items with a `Key()`, such as candidates; optionally `AtMost(n)`), which stops at the time budget and
+starts the next pass where it stopped. A search that isn't a loop keeps its progress in `planner.Resume(p, items,
+start)` (the state the last pass stopped at, if it searched the same items, or start) and returns when
+`p.OutOfTime()` reports true; the state it holds then is where the next pass resumes. `Covered` returns the candidates the budget covers together, and `Takes` asks whether
 `Add` would take a move without adding it (multi-node consolidation compares moves before it adds one). A Search
 method that searched every candidate, wasn't stopped, was never refused for budget and added nothing skips
 generating until the cluster changes.

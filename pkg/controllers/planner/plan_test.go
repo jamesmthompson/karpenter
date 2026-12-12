@@ -61,7 +61,7 @@ func (t *testMethod) Generate(ctx context.Context, p *planner.Plan, cs []*planne
 // deleteEach is a generator that deletes every candidate the plan allows, in Each's order, recording the order.
 func deleteEach(visited *[]string, opts ...planner.EachOption) func(context.Context, *planner.Plan, []*planner.Candidate) error {
 	return func(ctx context.Context, p *planner.Plan, cs []*planner.Candidate) error {
-		for c := range planner.Each(p, cs, (*planner.Candidate).Key, opts...) {
+		for c := range planner.Each(p, cs, opts...) {
 			if visited != nil {
 				*visited = append(*visited, c.Name())
 			}
@@ -206,7 +206,7 @@ var _ = Describe("Plan", func() {
 		facts := emptyFacts()
 		facts.Search = true
 		m := &testMethod{facts: facts, generate: func(ctx context.Context, p *planner.Plan, cs []*planner.Candidate) error {
-			for c := range planner.Each(p, cs, (*planner.Candidate).Key) {
+			for c := range planner.Each(p, cs) {
 				visited = append(visited, c.Name())
 				env.Clock.Step(2 * time.Second)
 			}

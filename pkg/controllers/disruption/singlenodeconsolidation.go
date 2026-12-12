@@ -40,11 +40,8 @@ func (s *SingleNodeConsolidation) ShouldDisrupt(ctx context.Context, c *planner.
 // Generate adds the first candidate's move that the plan takes, trying the candidates in consolidation order, each
 // NodePool's in turn.
 func (s *SingleNodeConsolidation) Generate(ctx context.Context, p *planner.Plan, candidates []*planner.Candidate) error {
-	for c := range planner.Each(p, interweaved(s.order(candidates)), (*planner.Candidate).Key) {
+	for c := range planner.Each(p, interweaved(s.order(candidates))) {
 		// The budget covers c, and deleting it, the best a move of c can do, passes Balanced.
-		if !p.Allows(ctx, c) {
-			continue
-		}
 		added, err := s.consolidate(ctx, p, c)
 		if err != nil {
 			p.Errored(ctx, err, "failed computing consolidation")

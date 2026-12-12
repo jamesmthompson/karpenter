@@ -81,9 +81,7 @@ func (d *cappedDeprecation) Generate(ctx context.Context, p *planner.Plan, candi
 		}
 		var opts []planner.MoveOption
 		if d.pin {
-			capped, err := lo.MapErr(sim.NewNodeClaims(), func(nc *pscheduling.NodeClaim, _ int) (*pscheduling.NodeClaim, error) {
-				return planner.CapLaunchPrice(nc, 1.1*c.Price)
-			})
+			capped, err := planner.CapLaunchPrice(1.1*c.Price, sim.NewNodeClaims()...)
 			if err != nil {
 				continue
 			}

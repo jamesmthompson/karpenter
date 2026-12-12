@@ -111,7 +111,6 @@ func consolidationMove(ctx context.Context, p *planner.Plan, sources ...*planner
 		return nil, err
 	}
 	if !sim.AllPlaced() {
-		blocked(sim.Errors())
 		return nil, nil
 	}
 	ncs := sim.NewNodeClaims()
@@ -149,11 +148,11 @@ func cheaperReplacement(ctx context.Context, nc *pscheduling.NodeClaim, sources 
 		return nil, "Can't replace with a cheaper node"
 	}
 	if !spot {
-		capped, err = planner.CapLaunchPrice(capped, math.MaxFloat64)
+		pinned, err := planner.CapLaunchPrice(math.MaxFloat64, capped)
 		if err != nil {
 			return nil, fmt.Sprintf("Filtering by price: %v", err)
 		}
-		return capped, ""
+		return pinned[0], ""
 	}
 	if len(sources) > 1 {
 		return capped, ""

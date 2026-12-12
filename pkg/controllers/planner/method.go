@@ -18,9 +18,9 @@ limitations under the License.
 // generates moves; the framework checks, ranks, executes and undoes them, and holds every rule that applies to all
 // moves. Nothing in this package names a method.
 //
-// A method implements Method, states its Facts, and in Generate calls the Plan: Allows, Simulate, Blocked and Add
-// (Errored for an error it goes on past), building moves with Simulation.Move, Delete, Reboot or
-// ReplaceFromTemplate. Search methods also use Each, OutOfTime, Resume, Covered and Takes. README.md has the
+// A method implements Method, states its Facts, and in Generate calls the Plan: Simulate and Add (Allows, Blocked and
+// Errored where it needs them), building moves with Simulation.Move, Delete, Reboot or ReplaceFromTemplate. Search
+// methods also use Each, OutOfTime, Resume, Covered and Takes. README.md has the
 // whole contract and an example; the rest of the package serves the disruption controller, provisioning and tests.
 package planner
 

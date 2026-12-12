@@ -216,11 +216,12 @@ func (p *Plan) Blocked(c *Candidate, why string) {
 	p.pass.recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim, why)...)
 }
 
-// Resume returns the state of a search that isn't a loop over a list (a loop uses Each): where the time budget
-// stopped the method's last search, if that search had the same key, or start. The method keeps its progress in the
-// state it points to; if this pass stops (OutOfTime), the framework keeps the state then as where the next pass
-// resumes, and otherwise forgets it. key names what the search is over, such as its candidates.
-func Resume[T any](p *Plan, key string, start T) *T {
+// Resume returns the state of a search over items that isn't a loop over them (a loop uses Each): where the time
+// budget stopped the method's last search, if it was over the same items, or start. The method keeps its progress in
+// the state it points to; if this pass stops (OutOfTime), the framework keeps the state then as where the next pass
+// resumes, and otherwise forgets it.
+func Resume[T any, K Keyed](p *Plan, over []K, start T) *T {
+	key := strings.Join(lo.Map(over, func(k K, _ int) string { return k.Key() }), ",")
 	state := &start
 	if r, ok := p.state.resume.(searchResume); ok && r.key == key {
 		if v, ok := r.state.(T); ok {
@@ -253,12 +254,16 @@ type eachOptions struct{ atMost int }
 // AtMost stops Each after n items; the next pass resumes after the last.
 func AtMost(n int) EachOption { return func(o *eachOptions) { o.atMost = n } }
 
-// Each iterates items, named by key, from where the method's last pass stopped, through the end and round to the
-// start. It stops when the pass's time budget runs out, before the item it stops at, or after AtMost(n) items,
-// recording where the next pass starts. A loop that breaks starts over next pass. A search covers the items once all
-// of them were reached since the cluster last changed, over as many passes as it takes; only then can the method
-// have found nothing.
-func Each[T any](p *Plan, items []T, key func(T) string, opts ...EachOption) iter.Seq[T] {
+// Keyed is what Each and Resume search over: something with a name that stays the same from pass to pass, such as a
+// Candidate.
+type Keyed interface{ Key() string }
+
+// Each iterates items from where the method's last pass stopped, through the end and round to the start. It stops when
+// the pass's time budget runs out, before the item it stops at, or after AtMost(n) items, recording where the next pass
+// starts. A loop that breaks starts over next pass. A search covers the items once all of them were reached since the
+// cluster last changed, over as many passes as it takes; only then can the method have found nothing.
+func Each[T Keyed](p *Plan, items []T, opts ...EachOption) iter.Seq[T] {
+	key := T.Key
 	o := eachOptions{}
 	for _, opt := range opts {
 		opt(&o)

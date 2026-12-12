@@ -492,6 +492,9 @@ var _ = Describe("Simulate Scheduling", func() {
 		})
 	})
 	It("should allow pods on deleting nodes to reschedule to uninitialized nodes", func() {
+		// The budget allows removing the candidate while the other nodes are deleting, since a simulation runs only for
+		// sources the plan allows removing.
+		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "100%"}}
 		numNodes := 10
 		nodeClaims, nodes := test.NodeClaimsAndNodes(numNodes, v1.NodeClaim{
 			ObjectMeta: metav1.ObjectMeta{

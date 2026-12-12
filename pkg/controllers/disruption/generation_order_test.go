@@ -86,13 +86,18 @@ func loggedRounds(r planner.Rounds, log *generationLog) planner.Rounds {
 // every pass, and every pass resumes it where the last one stopped.
 type slowSearch struct{}
 
+// item is an item of slowSearch's search, named by itself.
+type item string
+
+func (i item) Key() string { return string(i) }
+
 func (slowSearch) Facts() planner.Facts {
 	return planner.Facts{Reason: v1.DisruptionReasonUnderutilized, Class: planner.Graceful, Search: true, Metric: "slow"}
 }
 func (slowSearch) ShouldDisrupt(context.Context, *planner.Candidate) (bool, string) { return true, "" }
 func (slowSearch) Generate(_ context.Context, p *planner.Plan, _ []*planner.Candidate) error {
-	items := lo.Times(1000, func(i int) string { return fmt.Sprint(i) })
-	for range planner.Each(p, items, func(s string) string { return s }) {
+	items := lo.Times(1000, func(i int) item { return item(fmt.Sprint(i)) })
+	for range planner.Each(p, items) {
 	}
 	return nil
 }

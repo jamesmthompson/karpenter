@@ -62,10 +62,10 @@ func (pc *PairConsolidation) Generate(ctx context.Context, p *planner.Plan, cand
 		// The time budget ran out building the estimate (OutOfTime): the next pass resumes where its last search stopped.
 		return nil
 	}
-	for pr := range planner.Each(p, pairs, pair.key, planner.AtMost(50)) {
+	for pr := range planner.Each(p, pairs, planner.AtMost(50)) {
 		added, err := pc.consolidate(ctx, p, pr.a, pr.b)
 		if err != nil {
-			p.Errored(ctx, err, "failed computing pair consolidation", "pair", pr.key())
+			p.Errored(ctx, err, "failed computing pair consolidation", "pair", pr.Key())
 			continue
 		}
 		if added {
@@ -80,7 +80,8 @@ type pair struct {
 	estimate float64
 }
 
-func (pr pair) key() string { return pr.a.Key() + "|" + pr.b.Key() }
+// Key names the pair for Each.
+func (pr pair) Key() string { return pr.a.Key() + "|" + pr.b.Key() }
 
 // pairs are the pairs of one NodePool and zone, among the first 100 of each in consolidation order (at most 4,950
 // estimates), that the plan allows and that are estimated to save, highest estimate first. Building them counts
@@ -126,7 +127,7 @@ func (pc *PairConsolidation) pairs(ctx context.Context, p *planner.Plan, candida
 		}
 	}
 	slices.SortStableFunc(out, func(x, y pair) int {
-		return cmp.Or(cmp.Compare(y.estimate, x.estimate), strings.Compare(x.key(), y.key()))
+		return cmp.Or(cmp.Compare(y.estimate, x.estimate), strings.Compare(x.Key(), y.Key()))
 	})
 	return out, true
 }

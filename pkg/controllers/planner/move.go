@@ -608,7 +608,7 @@ func (f Footprint) overlaps(o Footprint) bool { return f.sharesNodesOrPods(o) ||
 // A planned launch has two prices. MaxLaunchPrice is the most it can cost: the cloud provider may launch any
 // launchable offering its requirements allow, so any cap on what a move launches uses it. CheapestLaunchPrice is the
 // least it can cost: what the move is expected to save, used only by savings, ranking and the Balanced score. To make
-// a launch fit a cap, narrow it with CapLaunchPrice.
+// launches fit a cap, narrow them with CapLaunchPrice.
 
 // MaxLaunchPrice is the most a NodeClaim can launch at, per hour, or +Inf if it has no launchable offering.
 func MaxLaunchPrice(nc *pscheduling.NodeClaim) float64 {
@@ -640,17 +640,25 @@ func launchableOfferings(its []*cloudprovider.InstanceType, reqs scheduling.Requ
 	})
 }
 
-// CapLaunchPrice narrows a NodeClaim so that the most it can cost is under max: it drops the instance types whose
-// launchable offerings reach max (keeping minValues), then pins it to spot if it allows spot and on-demand and has a
-// spot offering, so a spot shortage fails the launch instead of falling back to dearer on-demand. It returns an error
-// if nothing is left.
-func CapLaunchPrice(nc *pscheduling.NodeClaim, max float64) (*pscheduling.NodeClaim, error) {
-	capped, err := nc.RemoveInstanceTypeOptionsByPriceAndMinValues(nc.Requirements, max)
-	if err != nil {
-		return nil, err
-	}
-	pinToSpot(capped)
-	return capped, nil
+// CapLaunchPrice narrows NodeClaims so that together the most they can launch at is at most max, per hour. Each gets
+// its cheapest launch price plus an equal share of what max leaves over all their cheapest prices; one NodeClaim gets
+// max. A NodeClaim drops the instance types whose launchable offerings cost more than its share (keeping minValues),
+// and is then pinned to spot if it allows spot and on-demand and has a spot offering, so a spot shortage fails the
+// launch instead of falling back to dearer on-demand. It returns an error if one has nothing left. Launch the result
+// with Launching.
+func CapLaunchPrice(max float64, ncs ...*pscheduling.NodeClaim) ([]*pscheduling.NodeClaim, error) {
+	cheapest := lo.Map(ncs, func(nc *pscheduling.NodeClaim, _ int) float64 { return CheapestLaunchPrice(nc) })
+	share := (max - lo.Sum(cheapest)) / float64(len(ncs))
+	return lo.MapErr(ncs, func(nc *pscheduling.NodeClaim, i int) (*pscheduling.NodeClaim, error) {
+		bound := lo.Ternary(len(ncs) == 1, max, cheapest[i]+share)
+		// The filter keeps prices under its bound: the next float up keeps a price equal to it.
+		capped, err := nc.RemoveInstanceTypeOptionsByPriceAndMinValues(nc.Requirements, math.Nextafter(bound, math.Inf(1)))
+		if err != nil {
+			return nil, err
+		}
+		pinToSpot(capped)
+		return capped, nil
+	})
 }
 
 // pinToSpot requires spot for a launch that allows spot and on-demand and has a launchable spot offering.

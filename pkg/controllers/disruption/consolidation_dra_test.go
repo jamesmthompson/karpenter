@@ -211,7 +211,9 @@ var _ = Describe("Consolidation/DRA", func() {
 	It("re-allocates devices from multiple candidate nodes onto one replacement (B, multi-candidate)", func() {
 		// Two candidate nodes, each hosting a GPU pod holding its node's published device. A single replacement instance
 		// type with two template GPUs can host both pods. Multi-node consolidation must free both candidates' devices
-		// (B1 over all candidates) and re-allocate both claims (B2) onto the one replacement.
+		// (B1 over all candidates) and re-allocate both claims (B2) onto the one replacement. The budget allows removing
+		// both, since a simulation runs only for sources the plan allows removing.
+		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "100%"}}
 		cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{fake.GPUInstanceType("gpu-it", 2)}
 		ExpectApplied(ctx, env.Client, nodePool, test.DeviceClassWithSelector("gpu", test.GPUDriver))
 		_, node1 := gpuNodeClaimAndNode("gpu-it")

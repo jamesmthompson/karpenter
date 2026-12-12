@@ -18,7 +18,6 @@ package disruption
 
 import (
 	"context"
-	"strings"
 
 	"github.com/awslabs/operatorpkg/option"
 	"github.com/samber/lo"
@@ -59,7 +58,7 @@ func (m *MultiNodeConsolidation) Generate(ctx context.Context, p *planner.Plan, 
 		return nil
 	}
 	start := prefixSearch{min: 1, max: len(candidates) - 1, savedMid: -1}
-	s := planner.Resume(p, strings.Join(lo.Map(candidates, func(c *planner.Candidate, _ int) string { return c.Key() }), ","), start)
+	s := planner.Resume(p, candidates, start)
 	if *s != start {
 		log.FromContext(ctx).V(1).Info("resuming multi-node consolidation search where the time budget stopped it", "min", s.min, "max", s.max)
 	}

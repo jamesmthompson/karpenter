@@ -123,15 +123,11 @@ func (l *LegacyRepair) ShouldDisrupt(ctx context.Context, c *planner.Candidate) 
 func (l *LegacyRepair) Generate(ctx context.Context, p *planner.Plan, candidates []*planner.Candidate) error {
 	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].Name() < candidates[j].Name() })
 	for _, c := range candidates {
-		if !p.Allows(ctx, c) {
-			continue
-		}
 		sim, err := p.Simulate(ctx, []*planner.Candidate{c})
 		if err != nil {
 			return err
 		}
 		if !sim.AllPlaced() {
-			p.Blocked(c, sim.Errors())
 			continue
 		}
 		// The legacy contract: the node is drained at once, and replaced by provisioning once it is gone.

@@ -66,10 +66,8 @@ func (e *Emptiness) ShouldDisrupt(_ context.Context, c *planner.Candidate) (bool
 
 // Generate deletes each empty candidate the budget allows, those that save the most per unit of disruption first.
 func (e *Emptiness) Generate(ctx context.Context, p *planner.Plan, candidates []*planner.Candidate) error {
-	for c := range planner.Each(p, bySavingsRatio(candidates), (*planner.Candidate).Key) {
-		if p.Allows(ctx, c) {
-			p.Add(ctx, planner.Delete(c))
-		}
+	for c := range planner.Each(p, bySavingsRatio(candidates)) {
+		p.Add(ctx, planner.Delete(c))
 	}
 	return nil
 }
