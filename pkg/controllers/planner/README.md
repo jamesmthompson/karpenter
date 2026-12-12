@@ -119,7 +119,18 @@ Everything else the package exports is for the disruption controller and provisi
 
 ## Adding a rule for every move
 
-A rule that holds for every move goes in this package, never in a method. A rule that caps how many of something the
+A rule that holds for every move goes in the framework, never in a method. There are three kinds:
+
+- **Where a pod may go** (taints, requirements, a pod that needs a node with some label): a placement rule, one
+  entry in `placementRules` (`provisioning/scheduling/placement.go`) with its check on an existing node and on a
+  planned NodeClaim. Provisioning, every planning simulation, the destinations check before each step and its replay
+  all place pods through those rules, so nothing in this package or in a method changes. A check on a planned
+  NodeClaim may narrow its requirements; a single-valued requirement becomes a label of the NodeClaim it creates.
+- **How many of something the moves in flight take together**: a counted rule (below).
+- **Anything else about a move** (NodePool limits, a PDB's drains): a required check (`requiredChecks`, `checks.go`),
+  with its own admission if moves running together could break it.
+
+A rule that caps how many of something the
 moves in flight take together (the disruption budget; a limit per zone, say) is a counted rule (`counts.go`): write a
 `countedRule` in a file of its own and list it in `countedRules`. It has four parts:
 
@@ -139,8 +150,7 @@ The framework applies it the same way everywhere: at planning (`Plan.Allows`, `C
 `Simulate` through `Allows`) against counts read once per pass and budget reason before the first round executes and
 charged with each move planned; in its own check before step 1, reading afresh; and at the executor's admission, which
 charges what the executing moves and those ranked ahead need. A node counts in cluster state from step 1, which marks
-a move's sources before admission releases the move. `budgetRule` (`budgets.go`) is the example. A rule that isn't a
-count (NodePool limits, a PDB's drains) is a required check (`requiredChecks`, `checks.go`) with its own admission.
+a move's sources before admission releases the move. `budgetRule` (`budgets.go`) is the example.
 
 ## One function per rule
 

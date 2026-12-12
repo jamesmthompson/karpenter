@@ -120,18 +120,6 @@ type existingNodeStep struct {
 	replay func(placed) Replay
 }
 
-// existingNodeSteps are the steps of ExistingNode.CanAdd, in order. A new constraint is a new step here, with its
-// replay; TestPlacementSteps lists the steps and says what else adding one takes.
-var existingNodeSteps = []existingNodeStep{
-	{name: "consolidate-after", check: (*ExistingNode).checkConsolidateAfter, replay: replayed},
-	{name: "taints", check: (*ExistingNode).checkTaints, replay: replayed},
-	{name: "volume-limits", check: (*ExistingNode).checkVolumeLimits, replay: replayed},
-	{name: "host-ports", check: (*ExistingNode).checkHostPorts, replay: replayed},
-	{name: "resources", check: (*ExistingNode).checkResources, replay: replayed},
-	{name: "requirements", check: (*ExistingNode).checkRequirements, replay: replayed},
-	{name: "volume-topology-and-topology", check: (*ExistingNode).checkAlternatives, replay: replayAlternatives},
-}
-
 // CanAdd returns whether the pod can be added to the ExistingNode: whether it passes every step of existingNodeSteps.
 // It returns the node's requirements with the pod placed, and the pod's DRA allocation.
 func (n *ExistingNode) CanAdd(ctx context.Context, pod *v1.Pod, podData *PodData, volumes scheduling.Volumes, allocator *dynamicresources.Allocator) (updatedRequirements scheduling.Requirements, allocationResult *dynamicresources.AllocationResult, err error) {
