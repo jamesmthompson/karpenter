@@ -142,7 +142,9 @@ const (
 )
 
 // Move is an ordered list of actions, with the facts of the method that made it. The framework derives everything
-// else from them: its checks, footprint, savings, steps and undo.
+// else from them: its checks, footprint, savings, steps and undo. A method builds one with Simulation.Move, Delete,
+// Reboot or ReplaceFromTemplate and may set DrainWithin; its checks and Finisher read Sources, Launches, CreatedAt,
+// RemovedAny, IsReboot and DrainBound. The rest is for the framework and its tests.
 type Move struct {
 	ID        uuid.UUID
 	CreatedAt time.Time

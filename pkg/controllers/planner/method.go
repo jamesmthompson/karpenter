@@ -17,6 +17,11 @@ limitations under the License.
 // Package planner is the framework disruption methods and provisioning plan through. A method finds candidates and
 // generates moves; the framework checks, ranks, executes and undoes them, and holds every rule that applies to all
 // moves. Nothing in this package names a method.
+//
+// A method implements Method, states its Facts, and in Generate calls the Plan: Allows, Simulate, Blocked and Add
+// (Errored for an error it goes on past), building moves with Simulation.Move, Delete, Reboot or
+// ReplaceFromTemplate. Search methods also use Each, OutOfTime, StopAt, Resume, Covered and Takes. README.md has the
+// whole contract and an example; the rest of the package serves the disruption controller, provisioning and tests.
 package planner
 
 import (
@@ -51,14 +56,15 @@ type Facts struct {
 	Class Class
 	// Priority is the method's bits in the ranking (order.go).
 	Priority Priority
-	// Delay is how long a move waits from generation to its first check, holding its budget.
+	// Delay is how long a move waits from generation to its first check, holding its budget (emptiness and
+	// consolidation; usually 0).
 	Delay time.Duration
 	// Search marks a method that shares the pass's time budget, resumes where it stopped, and skips generating
-	// while nothing changed since it last found nothing.
+	// while nothing changed since it last found nothing (emptiness and consolidation).
 	Search bool
-	// Metric is the consolidation_type label: "empty", "single", "multi", "pair" or "".
+	// Metric is the consolidation_type label: "empty", "single", "multi", "pair", or "" for any other method.
 	Metric string
-	// Checks are the checks of the method's reason, run at planning and before the steps they name.
+	// Checks are the method's own rules: each runs before the steps it names, and at planning if before step 1.
 	Checks []Check
 }
 

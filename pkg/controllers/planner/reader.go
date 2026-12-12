@@ -124,7 +124,8 @@ type Clients struct {
 
 // Reader is how checks and planning read the cluster. It keeps nothing: each method reads cluster state, the API
 // server, the cloud provider and the clock as they are when it is called. Records are replaced, never edited, so
-// nothing is copied.
+// nothing is copied. Methods and their checks read the Clients, NodePool, NodePools, NodeClaim, Node, InstanceTypes,
+// PDBs, Now and Step; the rest is for the framework and its tests.
 type Reader struct {
 	Clients
 	// busy names the nodes no method may take; nil names none.
