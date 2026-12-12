@@ -30,8 +30,9 @@ the disruption methods are written against; nothing in it names a method. The me
 - **Executor** (`executor.go`, `order.go`): ranks moves (priority bits, then pending pods, savings, score, disruption
   cost, ID), runs moves together only if their footprints don't overlap, counts budgets rather than holding them, and
   defers a move that shares a node or pod with one that started earlier in the pass. Moves that evict pods under
-  one PodDisruptionBudget drain at the same time only while their pods under it are no more than it allows; the rest
-  wait before step 2 (`admitDrain`).
+  one PodDisruptionBudget drain at the same time only while the pods they still have to evict under it are no more than
+  it allows; the rest wait before step 2 (`admitDrain`), but never on a PDB that can't allow the eviction before the
+  drain's deadline deletes the pod.
 - **Provisioning as a move** (`provisioning.go`): each provisioner batch is a move of add-node and bind-pod actions
   with no sources, so no checks and nothing to undo; the executor starts it at once. Provisioning and disruption
   share one executor.

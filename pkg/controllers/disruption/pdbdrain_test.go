@@ -18,6 +18,7 @@ package disruption_test
 
 import (
 	"context"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -47,6 +48,9 @@ var _ = Describe("Moves whose pods share a PodDisruptionBudget", func() {
 	var nodePool *v1.NodePool
 	var nodeClaims []*v1.NodeClaim
 	var nodes []*corev1.Node
+	// tgp is the terminationGracePeriod of the nodes' NodeClaims: a drift move's drain of them has a deadline then, and
+	// what it can't evict by then is deleted.
+	var tgp *metav1.Duration
 	BeforeEach(func() {
 		var ok bool
 		it, ok = lo.Find(cloudProvider.InstanceTypes, func(it *cloudprovider.InstanceType) bool {
@@ -58,6 +62,10 @@ var _ = Describe("Moves whose pods share a PodDisruptionBudget", func() {
 		Expect(ok).To(BeTrue())
 		nodePool = test.NodePool(v1.NodePool{Spec: v1.NodePoolSpec{Disruption: v1.Disruption{Budgets: []v1.Budget{{Nodes: "100%"}}}}})
 		ExpectApplied(ctx, env.Client, nodePool)
+		tgp = nil
+	})
+	// The nodes are made after every BeforeEach, so a Context can give their NodeClaims a terminationGracePeriod (tgp).
+	JustBeforeEach(func() {
 		// Three 2-cpu nodes, each with a 1.5-cpu pod: a node, or a replacement of it (2 cpu), holds one such pod, so a
 		// move's pod can only go to its own replacement.
 		nodeClaims, nodes = nil, nil
@@ -72,6 +80,7 @@ var _ = Describe("Moves whose pods share a PodDisruptionBudget", func() {
 				}},
 				Status: v1.NodeClaimStatus{ProviderID: test.RandomProviderID(), Capacity: capacity, Allocatable: capacity},
 			})
+			nc.Spec.TerminationGracePeriod = tgp
 			// A finalizer keeps a deleted NodeClaim readable, as the termination finalizer does.
 			nc.Finalizers = append(nc.Finalizers, "test/keep")
 			ExpectApplied(ctx, env.Client, nc, n)
@@ -97,13 +106,14 @@ var _ = Describe("Moves whose pods share a PodDisruptionBudget", func() {
 		ExpectPodsStateUpdated(p)
 		return p
 	}
-	// podsOn binds two of a ReplicaSet's 750m-cpu pods labeled app to node: a replacement of the node holds both.
-	podsOn := func(node *corev1.Node, app string) {
+	// podsOn binds n of a ReplicaSet's pods labeled app, 1.5 cpu between them, to node: a replacement of the node holds
+	// them all.
+	podsOn := func(node *corev1.Node, app string, n int) {
 		GinkgoHelper()
-		for range 2 {
+		for range n {
 			p := rsPod(test.PodOptions{
 				ObjectMeta:           metav1.ObjectMeta{Labels: map[string]string{"app": app}},
-				ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("750m")}},
+				ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: *resource.NewMilliQuantity(int64(1500/n), resource.DecimalSI)}},
 			})
 			ExpectManualBinding(ctx, env.Client, p, node)
 			ExpectPodsStateUpdated(p)
@@ -196,14 +206,15 @@ var _ = Describe("Moves whose pods share a PodDisruptionBudget", func() {
 			ExpectExists(ctx, env.Client, &v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: l.Name}})
 		}
 	})
-	It("holds the second move while a PDB that allows 1 still reads 1: the first move's pod counts against it", Label("P4.4"), func() {
+	It("holds the second move while the first, under a PDB that allows 1, has a pod left to evict", Label("P4.4"), func() {
 		pdbFor("paced")
 		podOn(nodes[0], "paced")
 		podOn(nodes[1], "paced")
 		moves := start(nodes[0], nodes[1])
 		first, second := moves[0], moves[1]
-		// The PDB's status hasn't caught up with the first move's eviction.
-		drained(first)
+		// The first drain started; its pod isn't evicted yet.
+		ExpectStepReconciled(first.Sources()[0].NodeClaim)
+		Expect(drainStarted(first.Sources()[0].NodeClaim)).To(BeTrue())
 		ExpectStepReconciled(second.Sources()[0].NodeClaim)
 		waiting(second)
 	})
@@ -211,25 +222,73 @@ var _ = Describe("Moves whose pods share a PodDisruptionBudget", func() {
 		pdb := pdbAllowing("wide", 3)
 		podOn(nodes[0], "wide")
 		podOn(nodes[1], "wide")
-		podsOn(nodes[2], "wide")
+		podsOn(nodes[2], "wide", 2)
 		moves := start(nodes[0], nodes[1], nodes[2])
 		a, b, c := moves[0], moves[1], moves[2]
 
-		drained(a)
-		// The PDB's status counts a's evicted pod: 2 more allowed, and b's 1 pod with a's draining one is 2.
-		allow(pdb, 2)
-		drained(b)
-		Expect(moveFor(a.Sources()[0].NodeClaim)).ToNot(BeNil(), "the first drain is still going")
-		// a's and b's pods with c's 2 are 4, more than the PDB allows even before the two evictions.
-		allow(pdb, 3)
+		// a's and b's drains start; neither pod is evicted yet: with c's 2, 4 pods against the 3 the PDB allows.
+		for _, m := range []*planner.Move{a, b} {
+			ExpectStepReconciled(m.Sources()[0].NodeClaim)
+			Expect(drainStarted(m.Sources()[0].NodeClaim)).To(BeTrue())
+		}
 		ExpectStepReconciled(c.Sources()[0].NodeClaim)
 		waiting(c)
-
-		// a's drain ends and its evicted pod is Ready again: b's 1 pod and c's 2 are 3.
-		ExpectStepReconciled(a.Sources()[0].NodeClaim)
-		Expect(moveFor(a.Sources()[0].NodeClaim)).To(BeNil())
+		// a's pod is evicted: the PDB allows 2, and b's pod left with c's 2 is 3.
+		ExpectEvictionsCompleted(a)
+		allow(pdb, 2)
+		ExpectStepReconciled(c.Sources()[0].NodeClaim)
+		waiting(c)
+		// b's pod is evicted too: nothing is left to evict under the PDB, and it allows 1.
+		ExpectEvictionsCompleted(b)
+		allow(pdb, 1)
 		ExpectStepReconciled(c.Sources()[0].NodeClaim)
 		Expect(drainStarted(c.Sources()[0].NodeClaim)).To(BeTrue())
+	})
+	It("drains the next move as soon as the PDB allows a disruption again, after a move that evicted 3 pods (pdbpacelim)", Label("P4.4"), func() {
+		pdb := pdbFor("paced")
+		podsOn(nodes[0], "paced", 3)
+		podOn(nodes[1], "paced")
+		moves := start(nodes[0], nodes[1])
+		first, second := moves[0], moves[1]
+		// The first move drains alone; the PDB lets its 3 pods go.
+		allow(pdb, 3)
+		drained(first)
+		ExpectStepReconciled(first.Sources()[0].NodeClaim)
+		Expect(moveFor(first.Sources()[0].NodeClaim)).To(BeNil(), "the first drain ended")
+		// Its last evicted pod's replacement isn't Ready.
+		allow(pdb, 0)
+		ExpectStepReconciled(second.Sources()[0].NodeClaim)
+		waiting(second)
+		// It is Ready, 10 s later: the PDB allows one disruption, and the second move drains, without the 2-minute hold.
+		env.Clock.Step(10 * time.Second)
+		allow(pdb, 1)
+		ExpectStepReconciled(second.Sources()[0].NodeClaim)
+		Expect(drainStarted(second.Sources()[0].NodeClaim)).To(BeTrue())
+	})
+	Context("drift moves whose drains have a deadline (a terminationGracePeriod)", func() {
+		BeforeEach(func() { tgp = &metav1.Duration{Duration: 5 * time.Minute} })
+		It("drains drift moves with a deadline side by side under a PDB that allows no disruption (driftblock)", Label("P4.4"), func() {
+			pdbAllowing("blocked", 0)
+			podOn(nodes[0], "blocked")
+			podOn(nodes[1], "blocked")
+			moves := start(nodes[0], nodes[1])
+			// The pods are never evicted; each drain deletes them at its deadline. Waiting can't help.
+			for _, m := range moves {
+				ExpectStepReconciled(m.Sources()[0].NodeClaim)
+				Expect(drainStarted(m.Sources()[0].NodeClaim)).To(BeTrue())
+			}
+		})
+		It("drains moves with a deadline side by side under a PDB that allows 1 but none now", Label("P4.4"), func() {
+			pdb := pdbFor("paced")
+			podOn(nodes[0], "paced")
+			podOn(nodes[1], "paced")
+			moves := start(nodes[0], nodes[1])
+			allow(pdb, 0)
+			for _, m := range moves {
+				ExpectStepReconciled(m.Sources()[0].NodeClaim)
+				Expect(drainStarted(m.Sources()[0].NodeClaim)).To(BeTrue())
+			}
+		})
 	})
 	It("holds the second move after the first drain ends until the PDB allows the first move's evicted pod again", Label("P4.4"), func() {
 		pdb := pdbFor("paced")
@@ -314,6 +373,8 @@ var _ = Describe("Moves whose pods share a PodDisruptionBudget", func() {
 // allow sets how many disruptions a PDB allows now, as the disruption controller would.
 func allow(pdb *policyv1.PodDisruptionBudget, n int32) {
 	GinkgoHelper()
+	// An eviction updates the PDB's status, so start from the stored PDB.
+	Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(pdb), pdb)).To(Succeed())
 	pdb.Status = policyv1.PodDisruptionBudgetStatus{ObservedGeneration: pdb.Generation, DisruptionsAllowed: n, CurrentHealthy: 2, DesiredHealthy: 1, ExpectedPods: 2}
 	Expect(env.Client.Status().Update(ctx, pdb)).To(Succeed())
 }

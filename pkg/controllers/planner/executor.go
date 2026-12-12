@@ -25,6 +25,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -48,8 +49,8 @@ import (
 //     same free capacity.
 //   - Each move waits its method's delay from generation, holding its budget.
 //   - Moves that evict pods under the same PodDisruptionBudget drain at the same time only as far as it allows: before
-//     step 2, a move waits while its pods under a PDB, with those of the moves draining under it, are more than it
-//     allows now (admitDrain).
+//     step 2, a move waits while its pods under a PDB, with those the moves draining under it have still to evict, are
+//     more than it allows now, and never where waiting can't help (admitDrain).
 //
 // One Executor is shared by the disruption controller and the provisioner: a move waits until it can be admitted
 // alongside every move executing now, whichever copy planned it.
@@ -74,18 +75,19 @@ type Executor struct {
 	// against their NodePools' limits (Usage).
 	launched map[string]launchedClaim
 	// draining are the moves admitted to step 2 that evict pods under a PodDisruptionBudget, by ID, until their drain
-	// ends and the PDBs allow their pods again (admitDrain).
-	draining map[uuid.UUID]*drainHolder
+	// ends and the PDBs allow a disruption again (admitDrain). drainVersion counts their admissions.
+	draining     map[uuid.UUID]*drainHolder
+	drainVersion uint64
 }
 
-// DrainHold is the longest a move whose drain ended still counts its pods against a PodDisruptionBudget that doesn't
-// allow as many disruptions again (admitDrain): time for its evicted pods' replacements to become Ready.
+// DrainHold is the longest a move whose drain ended keeps the next move under a PodDisruptionBudget waiting for the PDB
+// to allow a disruption again (admitDrain): time for its evicted pods' replacements to become Ready.
 const DrainHold = 2 * time.Minute
 
 // drainHolder is a move admitted to step 2 that evicts pods under PodDisruptionBudgets.
 type drainHolder struct {
-	// pods are how many of the move's pods each PDB selects, by namespace/name.
-	pods map[string]int
+	// pods are the move's pods each PDB it waits on selects, by the PDB's namespace/name.
+	pods map[string][]*corev1.Pod
 	// ended is when the move's drain ended (releaseDrain); zero while it drains.
 	ended time.Time
 }
@@ -450,18 +452,23 @@ func (e *Executor) release(m *Move) {
 	e.cond.Broadcast()
 }
 
-// admitDrain reports whether m can start its drain. For each PodDisruptionBudget over the pods m evicts, the pods it
-// selects among those of the moves draining under it, with m's, must be no more than the disruptions it allows now; a
-// move alone under a PDB is admitted whatever it allows, and its checks before step 2 judge it, as before PDBs were
-// counted. It admits m if so, and m then counts its pods against its PDBs until releaseDrain, and after that while a PDB
-// allows fewer disruptions than m evicted under it, for at most DrainHold: its evicted pods aren't Ready again yet, and
-// the next move's check would find the PDB allowing none and stop it. A PDB that allows 1 lets one move drain at a time.
+// admitDrain reports whether m can start its drain. Moves under one PodDisruptionBudget drain together up to what it
+// allows now, and a move waits only where waiting can help. For each PDB over the pods m evicts:
+//   - While other admitted moves still have pods under it to evict, those pods and m's must be no more than the PDB
+//     allows: a PDB that allows 1 lets one move drain at a time.
+//   - Once they have none left, but one of them drained under it, m waits until the PDB allows a disruption again,
+//     for at most DrainHold: the evicted pods' replacements aren't Ready yet, and m's checks before step 2 would find
+//     the PDB allowing none. The evicted pods count only through what the PDB's status allows, not again here.
+//   - A move alone under it is admitted whatever it allows; its checks before step 2 judge it.
+//   - A PDB that never allows an eviction (maxUnavailable 0, minAvailable 100%) is left out, and so is a PDB that
+//     allows none now over the pods of a source whose drain has a deadline (DrainBound): the drain deletes what it
+//     couldn't evict at the deadline, so waiting only delays that. These pods don't count against other moves either.
 //
 // This is admit's rule for limits, applied to the step that uses a PDB: a move holds the NodePools whose limits it
 // rechecks from its checks before step 1 through step 1, and the PDBs it evicts under from its checks before step 2
 // through the drain. A move that waits here is not stopped, and the wait doesn't count against the wait for its
 // launches; the caller polls again. It returns an error, and admits nothing, once ctx ends. With no executor, or no
-// PDB over the pods m evicts, m is admitted at once.
+// PDB to wait on over the pods m evicts, m is admitted at once.
 func (e *Executor) admitDrain(ctx context.Context, m *Move) (bool, error) {
 	if e == nil {
 		return true, nil
@@ -472,34 +479,37 @@ func (e *Executor) admitDrain(ctx context.Context, m *Move) (bool, error) {
 	e.mu.Lock()
 	_, admitted := e.draining[m.ID]
 	e.mu.Unlock()
-	pods := lo.Map(m.Of(UnbindPod), func(a Action, _ int) *corev1.Pod { return a.Pod })
-	if admitted || len(pods) == 0 {
+	if admitted || len(m.Of(UnbindPod)) == 0 {
 		return true, nil
 	}
-	// The PDBs are listed before the lock, since listing them can call the API server.
+	// The PDBs and pods are read outside the lock, since reading them can call the API server.
 	limits, err := e.base.PDBs(ctx)
 	if err != nil {
 		return false, err
 	}
-	own := map[string]int{}
-	for _, p := range pods {
-		for _, k := range limits.Matching([]*corev1.Pod{p}) {
-			own[k.String()]++
+	allowed := lo.MapKeys(limits.DisruptionsAllowed(), func(_ int32, k client.ObjectKey) string { return k.String() })
+	blocking := limits.FullyBlocking()
+	deadline := sets.New(lo.FilterMap(m.ActiveSources(), func(c *Candidate, _ int) (string, bool) { return c.Key(), m.DrainBound(c) != nil })...)
+	own := map[string][]*corev1.Pod{}
+	for _, a := range m.Of(UnbindPod) {
+		for _, k := range limits.Matching([]*corev1.Pod{a.Pod}) {
+			if blocking.Has(k) || (allowed[k.String()] == 0 && deadline.Has(a.Node)) {
+				continue
+			}
+			own[k.String()] = append(own[k.String()], a.Pod)
 		}
 	}
 	if len(own) == 0 {
 		return true, nil
 	}
-	allowed := lo.MapKeys(limits.DisruptionsAllowed(), func(_ int32, k client.ObjectKey) string { return k.String() })
 	now := e.steps.Clock.Now()
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	held := map[string]int{}
+	others := map[string][]*drainHolder{}
 	for id, h := range e.draining {
 		if !h.ended.IsZero() {
-			// A move whose drain ended counts under a PDB until the PDB allows its pods again, or the hold is over.
-			for k, n := range h.pods {
-				if a, ok := allowed[k]; !ok || int(a) >= n || now.Sub(h.ended) >= DrainHold {
+			// A move whose drain ended matters under a PDB until the PDB allows a disruption again, or the hold is over.
+			for k := range h.pods {
+				if a, ok := allowed[k]; !ok || a > 0 || now.Sub(h.ended) >= DrainHold {
 					delete(h.pods, k)
 				}
 			}
@@ -508,25 +518,72 @@ func (e *Executor) admitDrain(ctx context.Context, m *Move) (bool, error) {
 				continue
 			}
 		}
-		for k, n := range h.pods {
-			held[k] += n
+		for k := range own {
+			if _, ok := h.pods[k]; ok {
+				others[k] = append(others[k], h)
+			}
 		}
 	}
-	for k, n := range own {
-		if held[k] > 0 && held[k]+n > int(allowed[k]) {
+	version := e.drainVersion
+	e.mu.Unlock()
+	for k, pods := range own {
+		hs := others[k]
+		if len(hs) == 0 {
+			continue
+		}
+		left := 0
+		for _, h := range hs {
+			if h.ended.IsZero() {
+				n, err := e.notEvicted(ctx, h.pods[k])
+				if err != nil {
+					return false, err
+				}
+				left += n
+			}
+		}
+		need := 1
+		if left > 0 {
+			need = left + len(pods)
+		}
+		if int(allowed[k]) < need {
 			return false, nil
 		}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	// Another move admitted meanwhile isn't in the counts: poll again.
+	if e.drainVersion != version {
+		return false, nil
 	}
 	m.mu.Lock()
 	m.pdbs = sets.KeySet(own)
 	m.mu.Unlock()
 	e.draining[m.ID] = &drainHolder{pods: own}
+	e.drainVersion++
 	return true, nil
 }
 
+// notEvicted is how many of pods are still there and not terminating: a drain still has to evict them.
+func (e *Executor) notEvicted(ctx context.Context, pods []*corev1.Pod) (int, error) {
+	n := 0
+	for _, p := range pods {
+		got := &corev1.Pod{}
+		if err := e.base.KubeClient.Get(ctx, client.ObjectKeyFromObject(p), got); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return 0, err
+		}
+		if got.UID == p.UID && got.DeletionTimestamp.IsZero() {
+			n++
+		}
+	}
+	return n, nil
+}
+
 // releaseDrain records that m's drain ended, or that m stopped: drained says whether its drain started. A move that
-// evicted nothing stops counting against its PDBs at once; one whose drain started counts while they don't allow its
-// pods again (admitDrain).
+// evicted nothing stops mattering under its PDBs at once; one whose drain started matters while a PDB allows no
+// disruption (admitDrain).
 func (e *Executor) releaseDrain(m *Move, drained bool) {
 	if e == nil {
 		return

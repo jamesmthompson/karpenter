@@ -25,6 +25,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -76,6 +77,17 @@ func (l Limits) Matching(pods []*v1.Pod) []client.ObjectKey {
 // DisruptionsAllowed is how many disruptions each PDB allows now, by key.
 func (l Limits) DisruptionsAllowed() map[client.ObjectKey]int32 {
 	return lo.SliceToMap(l, func(pdb *pdbItem) (client.ObjectKey, int32) { return pdb.key, pdb.disruptionsAllowed })
+}
+
+// FullyBlocking are the keys of the PDBs that never allow an eviction (maxUnavailable 0 or minAvailable 100%).
+func (l Limits) FullyBlocking() sets.Set[client.ObjectKey] {
+	out := sets.New[client.ObjectKey]()
+	for _, pdb := range l {
+		if pdb.isFullyBlocking {
+			out.Insert(pdb.key)
+		}
+	}
+	return out
 }
 
 // CanEvictPods returns true if every pod in the list is evictable. They may not all be evictable simultaneously, but
