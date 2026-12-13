@@ -249,6 +249,9 @@ type Simulation struct {
 	results        pscheduling.Results
 	settings       settings
 	terminateFirst TerminateFirstReason
+	// spotToSpot is the SpotToSpotConsolidation gate, and recheckPrices the method's Facts.RecheckPrices, for the
+	// move's price rule (launchprice.go).
+	spotToSpot, recheckPrices bool
 	// skipped says the simulation didn't run to an answer: a source started deleting, or the time budget ran out.
 	skipped bool
 }
@@ -283,7 +286,8 @@ func (p *Plan) simulate(ctx context.Context, sources []*Candidate, opts ...Simul
 	}
 	ctx, cancel := p.simulationContext(ctx)
 	defer cancel()
-	s := &Simulation{sources: sources, settings: settingsFor(p.facts, rand.Uint64())}
+	s := &Simulation{sources: sources, settings: settingsFor(p.facts, rand.Uint64()),
+		spotToSpot: options.FromContext(ctx).FeatureGates.SpotToSpotConsolidation, recheckPrices: p.facts.RecheckPrices}
 	results, err := p.pass.planning.simulate(ctx, simulation{settings: s.settings, record: true}, sources...)
 	if done, err := p.skipped(ctx, s, err); done {
 		return s, err
@@ -363,7 +367,7 @@ type moveOptions struct {
 	launches    []*pscheduling.NodeClaim
 	launching   bool
 	removeFirst TerminateFirstReason
-	launchCap   *float64
+	price       *priceRule
 }
 
 // Launching launches these NodeClaims, narrowed from the simulation's, instead of the simulation's.
@@ -397,11 +401,8 @@ func (s *Simulation) Move(opts ...MoveOption) *Move {
 	if m.TerminateFirst != "" {
 		m.Refills, launches = s.results.NewNodeClaims, nil
 	}
-	if o.launchCap != nil {
-		m.launchCap = &launchCap{max: *o.launchCap, refills: len(m.Refills) > 0}
-		if !m.launchCap.refills && len(launches) > 0 {
-			m.launchCap.unfit = capLaunches(*o.launchCap, launches)
-		}
+	if o.price != nil {
+		o.price.apply(m, launches, s.spotToSpot, s.recheckPrices)
 	}
 	for _, nc := range launches {
 		m.Actions = append(m.Actions, Action{Kind: AddNode, Launch: &Launch{NodeClaim: nc}})

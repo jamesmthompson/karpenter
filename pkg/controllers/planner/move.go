@@ -165,8 +165,8 @@ type Move struct {
 	// simulation planned, which is simulated with its method's settings (settingsFor) and a tie order from its ID.
 	settings *settings
 
-	// launchCap is the cap on what the move launches (CapLaunches), or nil.
-	launchCap *launchCap
+	// price is the price rule the move's launches are held to (CapLaunches, CapLaunchesPercent, LaunchCheaper), or nil.
+	price *movePrice
 
 	// method is the method that made the move; its ShouldDisrupt is the sources check's filter. Plan.Add sets it.
 	method Method

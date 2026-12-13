@@ -133,9 +133,10 @@ func (pc *PairConsolidation) pairs(ctx context.Context, p *planner.Plan, candida
 }
 
 // pairEstimate estimates what replacing a pair of one NodePool and zone with one node saves, with the filters the
-// simulation's replacement goes through (cheaperReplacement): the NodePool's requirements (capacity types among them)
-// in the zone, spot to spot only with its gate, and less than replacementCap (so not for a pair's own instance type
-// at what that node costs). It ignores minValues and the pods' own scheduling constraints, so it can only be optimistic: it
+// framework's cheaper rule narrows the simulation's replacement by (planner.LaunchCheaper): the NodePool's
+// requirements (capacity types among them) in the zone, spot to spot only with its gate (planner.CheaperOptions), and
+// a price (planner.CheaperPrice) below planner.CheaperBound (so not a pair's own instance type at what that node
+// costs). It ignores minValues and the pods' own scheduling constraints, so it can only be optimistic: it
 // orders the pairs worth simulating, and leaves out those no simulation could consolidate by replacement.
 type pairEstimate struct {
 	// mixed is for pairs with an on-demand or reserved node, spot for pairs of spot nodes.
@@ -151,9 +152,11 @@ type replacements struct {
 
 type replacementType struct {
 	allocatable corev1.ResourceList
-	// cheapest is what the type launches for at least (the move's savings count it); worst is what the price filter
-	// compares (RemoveInstanceTypeOptionsByPriceAndMinValues).
-	cheapest, worst float64
+	// cheapest is what the type launches for at least (the move's savings count it); worst is what the cheaper rule
+	// compares (planner.CheaperPrice).
+	cheapest      float64
+	cheapestPrice planner.Price
+	worst         planner.Price
 }
 
 func newPairEstimate(ctx context.Context, np *v1.NodePool, zone string, its []*cloudprovider.InstanceType) pairEstimate {
@@ -165,21 +168,20 @@ func newReplacements(ctx context.Context, np *v1.NodePool, zone string, its []*c
 	reqs.Add(planner.InZone(zone).Values()...)
 	nc := &pscheduling.NodeClaim{NodeClaimTemplate: pscheduling.NodeClaimTemplate{NodePoolName: np.Name, Requirements: reqs,
 		InstanceTypeOptions: cloudprovider.InstanceTypes(its).Compatible(reqs)}}
-	if _, why := replacementOptions(ctx, nc, allSpot); why != "" {
+	if _, why := planner.CheaperOptions(ctx, nc, allSpot); why != "" {
 		return replacements{why: why}
 	}
 	out := replacements{byName: lo.SliceToMap(nc.InstanceTypeOptions, func(it *cloudprovider.InstanceType) (string, corev1.ResourceList) {
 		return it.Name, it.Allocatable()
 	})}
 	for _, it := range nc.InstanceTypeOptions {
-		launchable := it.Offerings.Launchable()
-		if len(launchable.Compatible(nc.Requirements)) == 0 {
+		if len(it.Offerings.Launchable().Compatible(nc.Requirements)) == 0 {
 			continue
 		}
-		out.types = append(out.types, replacementType{allocatable: it.Allocatable(),
-			cheapest: planner.CheapestLaunchPrice(&pscheduling.NodeClaim{NodeClaimTemplate: pscheduling.NodeClaimTemplate{
-				Requirements: nc.Requirements, InstanceTypeOptions: []*cloudprovider.InstanceType{it}}}),
-			worst: launchable.WorstLaunchPrice(nc.Requirements)})
+		cheapest := planner.CheapestLaunchPrice(&pscheduling.NodeClaim{NodeClaimTemplate: pscheduling.NodeClaimTemplate{
+			Requirements: nc.Requirements, InstanceTypeOptions: []*cloudprovider.InstanceType{it}}})
+		out.types = append(out.types, replacementType{allocatable: it.Allocatable(), cheapest: cheapest,
+			cheapestPrice: planner.PriceOf(cheapest), worst: planner.CheaperPrice(it, nc.Requirements)})
 	}
 	sort.SliceStable(out.types, func(i, j int) bool { return out.types[i].cheapest < out.types[j].cheapest })
 	return out
@@ -189,7 +191,7 @@ func newReplacements(ctx context.Context, np *v1.NodePool, zone string, its []*c
 // that may replace them holds it.
 func (e pairEstimate) savings(a, b *planner.Candidate, need corev1.ResourceList) (float64, bool) {
 	sources := []*planner.Candidate{a, b}
-	r := lo.Ternary(allSpot(sources), e.spot, e.mixed)
+	r := lo.Ternary(planner.AllSpot(sources), e.spot, e.mixed)
 	if r.why != "" {
 		return 0, false
 	}
@@ -202,9 +204,9 @@ func (e pairEstimate) savings(a, b *planner.Candidate, need corev1.ResourceList)
 			}
 		}
 	}
-	limit := replacementCap(own, sources)
+	limit := planner.CheaperBound(own, sources)
 	for _, t := range r.types {
-		if t.cheapest >= limit {
+		if t.cheapestPrice >= limit {
 			break
 		}
 		if t.worst < limit && resources.Fits(need, t.allocatable) {

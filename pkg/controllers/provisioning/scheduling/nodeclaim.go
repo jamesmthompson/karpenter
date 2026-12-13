@@ -500,6 +500,9 @@ func (n *NodeClaim) FinalizeScheduling(drivers ...string) {
 	n.addDaemonRequests()
 }
 
+// RemoveInstanceTypeOptionsByPriceAndMinValues keeps the instance types whose WorstLaunchPrice is below maxPrice, in
+// float64. A disruption method doesn't call it: it states a price rule, and the planner decides what a move's launches
+// may cost (planner/launchprice.go), in exact Prices.
 func (n *NodeClaim) RemoveInstanceTypeOptionsByPriceAndMinValues(reqs scheduling.Requirements, maxPrice float64) (*NodeClaim, error) {
 	n.InstanceTypeOptions = lo.Filter(n.InstanceTypeOptions, func(it *cloudprovider.InstanceType, _ int) bool {
 		// Launchable (not Available): a full-but-healthy reservation is Available with 0 capacity and a near-zero

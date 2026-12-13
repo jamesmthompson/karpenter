@@ -59,6 +59,10 @@ each step, ranking, running moves together, undo, resuming after a restart, even
    - `Checks`: its own rules, if any (a `Check`: `Run` returns nil, a `Fail(...)`, or an error reading the cluster).
      Each runs before the steps it lists (`Steps`; nil means before step 1), and one that runs before step 1 also runs
      when the plan judges a move (`Simulate` and `Allows` on deleting the sources, `Add` on the move).
+   - `RecheckPrices`: judge each move's price rule (below) again before step 1 at the prices then, the sources' and
+     the launches' offerings read afresh. The launches keep only what is still within the rule, and the move doesn't
+     start if nothing is. Without it a cap is checked again on the launches as planned, and a cheaper launch isn't
+     judged again.
    - `Delay`, `Search`, `Metric` are for emptiness and consolidation: a wait from generation to the first check, a
      search that shares the pass's time budget (below), and the `consolidation_type` metric label. Leave them unset
      otherwise.
@@ -92,14 +96,22 @@ each step, ranking, running moves together, undo, resuming after a restart, even
    method's checks, so a move it takes is one the framework may execute. Call `Allows` yourself only to skip other
    work for sources that can't go.
 
-   A move comes from `sim.Move()`: remove the sources, launch what the simulation needs, move their pods. To cap
-   what it launches, `sim.Move(CapLaunches(max))`: together its launches cost at most `max` per hour, at the most
-   they can cost (`MaxLaunchPrice`: any launchable offering they allow, of any capacity type). The framework narrows
-   the launches to the instance types and capacity types within the cap (a launch that allows spot and on-demand,
-   where only spot fits, launches spot), and `Add` and the check before step 1 check the same price, so a capped move
-   launches only what its cap was checked on. Write no price check and pin nothing; if nothing fits, `Add` refuses the
-   move and publishes why. `RemoveFirst(reason)` removes the sources before provisioning replaces them (such a move
-   can't be capped). `Delete(c...)` removes nodes whose pods have somewhere to go already, `Reboot(c)` reboots one,
+   A move comes from `sim.Move()`: remove the sources, launch what the simulation needs, move their pods. What its
+   launches may cost against the nodes they replace is one price rule, given as an option (`launchprice.go`):
+   - `CapLaunches(max)`: together they cost at most `max` per hour, at the most they can cost (`MaxLaunchPrice`: any
+     launchable offering they allow, of any capacity type);
+   - `CapLaunchesPercent(110)`: the same, with `max` 110% of what the sources cost (exactly 10% more is within it);
+   - `LaunchCheaper()`: one launch that costs less than its sources, by consolidation's rules: spot to spot only with
+     the SpotToSpotConsolidation gate and at least 15 cheaper types for one spot node (launching the 15 cheapest), a
+     launch that may be spot or on-demand pinned to spot, never a source's own type for what that source costs.
+
+   The framework narrows the launches to the instance types and capacity types the rule allows (a capped launch that
+   allows spot and on-demand, where only spot fits, launches spot), and `Add` and the check before step 1 judge the
+   same rule, so a move launches only what its rule was judged on. Prices are compared in whole millionths of a dollar
+   (`Price`), never as floats, so a boundary is exact. Write no price check and pin nothing; if nothing fits, `Add`
+   refuses the move and publishes why (`Move.PriceRefusal` says why before `Add`). With `Facts.RecheckPrices` the check
+   before step 1 applies the same rule at the prices then. `RemoveFirst(reason)` removes the sources before
+   provisioning replaces them (such a move can't be held to a price). `Delete(c...)` removes nodes whose pods have somewhere to go already, `Reboot(c)` reboots one,
    `ReplaceFromTemplate` replaces a node of a static NodePool. Set `Move.DrainWithin` to bound a drain.
    `TerminateFirstIf(gate)` lets `Simulate` plan a node that holds a full capacity reservation to go before its
    replacement.
@@ -133,7 +145,7 @@ A rule that holds for every move goes in the framework, never in a method. There
   check narrows a NodeClaim (and why not a static one); `TestPlacementSteps` lists the rules' names, and wants a case
   in the randomized replay spec (`disruption/replay_test.go`) that changes what the rule reads.
 - **How many of something the moves in flight take together**: a counted rule (below).
-- **Anything else about a move** (NodePool limits, Balanced, a cap on what a move launches): a move rule (below).
+- **Anything else about a move** (NodePool limits, Balanced, a price rule on what a move launches): a move rule (below).
 
 Every rule a move is held to is a `moveRule` in a file of its own, listed in `moveRules` (`checks.go`), and the
 framework calls it through the same hooks, leaving out those a rule doesn't set:
@@ -191,8 +203,7 @@ formula.
 | What a pod that blocks eviction (do-not-disrupt, a PDB allowing none) does to each class | `nodeBlocks`, `podsOf`, `blockedRoom` (`blocked.go`) | candidacy, every simulation, the empty check (`evictable`) and the drain (`neverEmpties`) |
 | A method's own rule | its `Check.Run` | `Plan.Allows` and `Plan.Add` at planning, and before the steps the check lists |
 | consolidateAfter, the consolidation candidate rule | `underutilized` (`disruption/consolidation.go`) | `ShouldDisrupt` of single-node, multi-node and pair consolidation, so the sources check too |
-| A cap on what a move launches | `CapLaunches`, narrowed by `capLaunches` and checked by `Move.overCap` (`launchprice.go`), on `MaxLaunchPrice` | `Simulation.Move` narrows; `Plan.Add` and the launch-price check before step 1 check |
-| Cheaper replacement, spot-to-spot, pinning to spot | `consolidate` / `cheaperReplacement` / `pinToSpot` (`disruption/consolidation.go`) | the three consolidation methods |
+| What a move's launches may cost: a cap, cheaper than the sources, the spot rules (spot to spot, pinning to spot) | `priceRule.narrow` (`capLaunches`, `cheaperLaunch`) and `typeFits`, in `Price`s (`launchprice.go`) | `Simulation.Move` narrows; `Plan.Add` and the launch-price check before step 1 judge (with `RecheckPrices`, `launchesWithinNow` narrows again at the prices then); pair consolidation's estimate (`CheaperOptions`, `CheaperPrice`, `CheaperBound`) |
 | Drift back-off | `DriftBackoff.Check` and `Record` (`disruption/backoff.go`) | drift and static drift, at planning and before step 1; their `Finished` |
 | Static replacement rule | `staticPool.decide` and `staticCheck` (`disruption/static.go`) | static drift and repair |
 | Unhealthy cutoff | `breakerCheck` / `unhealthyPools` (`disruption/repair.go`) | repair and legacy repair, at planning and before step 1 |

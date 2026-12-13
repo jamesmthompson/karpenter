@@ -133,7 +133,7 @@ type moveRule struct {
 
 // moveRules are the rules every move is held to, in the order their checks run (the table in the design's section 1):
 //   - a source: sources, then each counted rule (counts.go: the budget, ...);
-//   - a cap on what the move launches: launch-price (launchprice.go);
+//   - a price rule on what the move launches: launch-price (launchprice.go);
 //   - add-node and a source: limits (limits.go);
 //   - unbind-pod: destinations, before steps 1 and 2 (destinations.go);
 //   - unbind-pod under the Underutilized budget: balanced (balanced.go);

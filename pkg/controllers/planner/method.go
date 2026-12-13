@@ -66,6 +66,11 @@ type Facts struct {
 	Metric string
 	// Checks are the method's own rules: each runs before the steps it names, and at planning if before step 1.
 	Checks []Check
+	// RecheckPrices judges the price rule of each move (CapLaunches, CapLaunchesPercent, LaunchCheaper) again before
+	// step 1 at the prices then: the sources' and the launches' offerings, read afresh. The launches keep only what is
+	// still within the rule; if nothing is, the move doesn't start. Without it, a cap is checked again on the launches
+	// as planned, and a cheaper launch isn't judged again.
+	RecheckPrices bool
 }
 
 // Method is a way of disrupting nodes: emptiness, a consolidation, drift, repair. It says which nodes are its

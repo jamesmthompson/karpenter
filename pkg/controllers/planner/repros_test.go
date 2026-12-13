@@ -22,7 +22,6 @@ package planner_test
 
 import (
 	"context"
-	"math"
 	"regexp"
 	"sort"
 	"sync/atomic"
@@ -74,8 +73,8 @@ func consolidating() *testMethod {
 				case 0:
 					m = sim.Move()
 				case 1:
-					// Cheaper than c: at most the largest price below c's.
-					m = sim.Move(planner.CapLaunches(math.Nextafter(c.Price, 0)))
+					// Cheaper than c, by consolidation's rule.
+					m = sim.Move(planner.LaunchCheaper())
 				default:
 					continue
 				}
