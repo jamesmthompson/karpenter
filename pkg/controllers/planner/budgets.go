@@ -25,13 +25,24 @@ import (
 	"k8s.io/utils/clock"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
+	disruptionmetrics "sigs.k8s.io/karpenter/pkg/controllers/disruption/metrics"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
+	"sigs.k8s.io/karpenter/pkg/metrics"
 )
 
 // This file is the disruption budget rule, the one place it is written: how a NodePool's budget is read
 // (PoolBudgets), what disrupting sources needs from it (need), and the counted rule that puts them together
 // (budgetRule), which planning, the budget check and the executor's admission apply the way they apply every counted
 // rule (counts.go).
+
+// Budget is the reason whose NodePool budgets the moves count against.
+func (f Facts) Budget() v1.DisruptionReason {
+	if f.BudgetReason != "" {
+		return f.BudgetReason
+	}
+	return f.Reason
+}
 
 // Budgets is how many more nodes each NodePool's budget lets be disrupted for one reason. A NodePool not in it allows
 // none.
@@ -101,6 +112,9 @@ func (r *Reader) Budgets(ctx context.Context, reason v1.DisruptionReason) (Budge
 	return lo.MapValues(pools, func(b PoolBudget, _ string) int { return b.Left() }), nil
 }
 
+// CheckBudget names the budget rule's check.
+const CheckBudget = "budget"
+
 // budgetRule is the disruption budget as a counted rule: a source takes one of its NodePool's disruptions for the
 // move's budget reason (need), and a NodePool has what its budget allows less the nodes disrupting (PoolBudget.Left).
 type budgetRule struct{}
@@ -126,4 +140,23 @@ func (budgetRule) planning(ctx context.Context, ps *Pass, f Facts) (tally, error
 
 func (budgetRule) refusal(f Facts, pool string, left, need int) string {
 	return fmt.Sprintf("NodePool %s allows %d more %s disruptions, the move needs %d", pool, left, strings.ToLower(string(f.Budget())), need)
+}
+
+// planningBudgets are what the budgets for the method's budget reason have left, for planning (budgetRule.planning,
+// read once in the pass for each reason): it publishes a NodePoolBlockedForDisruptionReason event for each NodePool
+// with nodes whose budget allows no disruption, and the budget metrics.
+func (ps *Pass) planningBudgets(ctx context.Context, f Facts) (Budgets, error) {
+	pools, err := ps.reader.PoolBudgets(ctx, f.Budget())
+	if err != nil {
+		return nil, fmt.Errorf("building disruption budgets, %w", err)
+	}
+	for name, b := range pools {
+		labels := map[string]string{metrics.NodePoolLabel: name, metrics.ReasonLabel: strings.ToLower(string(f.Budget()))}
+		disruptionmetrics.NodePoolAllowedDisruptions.Set(float64(b.Allowed), labels)
+		disruptionmetrics.NodePoolNodesConsumingBudgets.Set(float64(b.Busy), labels)
+		if b.Nodes != 0 && b.Allowed == 0 {
+			ps.recorder.Publish(disruptionevents.NodePoolBlockedForDisruptionReason(b.NodePool, f.Budget()))
+		}
+	}
+	return lo.MapValues(pools, func(b PoolBudget, _ string) int { return b.Left() }), nil
 }

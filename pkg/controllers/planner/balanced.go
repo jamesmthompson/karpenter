@@ -21,18 +21,22 @@ import (
 	"math"
 
 	"github.com/samber/lo"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
+	disruptionmetrics "sigs.k8s.io/karpenter/pkg/controllers/disruption/metrics"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
+	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/state/cost"
 )
 
 // This file is the Balanced rule, the one place it is written: a move that unbinds pods under the Underutilized
 // budget is approved in each of its sources' NodePools with the Balanced policy only if its share of the savings,
 // against the NodePool's total cost, is at least 1/k of its share of the disruption, against the NodePool's total
-// disruption cost. Planning (Allows, Add) and the balanced check both call balancedVerdict.
+// disruption cost. Planning (Allows, Add) and the balanced check both call balancedVerdict (balancedRule).
 
 // nodePoolTotals are a NodePool's Balanced denominators: its total cost and total disruption cost.
 type nodePoolTotals struct {
@@ -147,6 +151,56 @@ func balancedVerdict(savings float64, sources []*Candidate, totals map[string]no
 	return lo.EveryBy(lo.Values(scores), func(s balancedScore) bool { return s.approved() }), scores, lowest
 }
 
+// CheckBalanced names the Balanced rule's check.
+const CheckBalanced = "balanced"
+
+// balancedRule: a move that unbinds pods under the Underutilized budget (isBalanced) is held to the Balanced rule:
+//   - Plan.Allows, on deleting sources: a delete saves the most, so a source that fails it here fails it in any move;
+//   - Plan.Add: the score, against the NodePools' totals read once for the plan, which also sets the move's Score
+//     and publishes the scores (logScores, publishApproved, recordScores), approved or not; a move Add takes
+//     publishes ConsolidationCandidate on each source;
+//   - the balanced check, before step 1: the move's savings, from current prices, still pass against the NodePools'
+//     current totals, with its sources' current disruption cost (balancedNow).
+var balancedRule = moveRule{
+	name:    CheckBalanced,
+	applies: isBalanced,
+	late:    true,
+	check: func(ctx context.Context, r *Reader, m *Move) error {
+		approved, lowest, err := balancedNow(ctx, r, m)
+		if err != nil {
+			return err
+		}
+		if !approved {
+			return Fail("the move scores %.3f, below the Balanced threshold", lowest)
+		}
+		return nil
+	},
+	allows: func(ctx context.Context, p *Plan, m *Move) bool {
+		approved, _, _ := balancedVerdict(SumPrice(m.Sources()), m.Sources(), p.balancedTotals(ctx))
+		return approved
+	},
+	judge: func(ctx context.Context, p *Plan, m *Move, publish bool) bool {
+		totals := p.balancedTotals(ctx)
+		approved, scores, lowest := balancedVerdict(m.Savings(), m.Sources(), totals)
+		m.Score = lowest
+		if publish {
+			p.publish(m, func() {
+				logScores(ctx, m, scores, totals)
+				p.publishApproved(m, scores)
+				recordScores(m, scores)
+			})
+		}
+		return approved
+	},
+	took: func(p *Plan, m *Move) {
+		p.publish(m, func() {
+			for _, c := range m.Sources() {
+				p.pass.recorder.Publish(disruptionevents.ConsolidationCandidate(c.Node, c.NodeClaim, m.stringForNode(c), m.Savings())...)
+			}
+		})
+	},
+}
+
 // isBalanced reports whether a move is judged by the Balanced rule: it unbinds pods under the Underutilized budget.
 func isBalanced(m *Move) bool {
 	return m.Facts.Budget() == v1.DisruptionReasonUnderutilized && lo.ContainsBy(m.Actions, func(a Action) bool { return a.Kind == UnbindPod })
@@ -194,4 +248,80 @@ func logScores(ctx context.Context, m *Move, scores map[string]balancedScore, to
 			"candidates", lo.FilterMap(m.Sources(), func(c *Candidate, _ int) (string, bool) { return c.Name(), c.NodePool.Name == pool }),
 		)
 	}
+}
+
+// balancedTotals are the Balanced NodePools' totals, read once for the plan. If they can't be read, no NodePool has
+// any, and the Balanced rule approves nothing in a Balanced NodePool.
+func (p *Plan) balancedTotals(ctx context.Context) map[string]nodePoolTotals {
+	if p.totals == nil {
+		totals, err := p.pass.reader.totals(ctx)
+		if err != nil {
+			log.FromContext(ctx).Error(err, "failed reading NodePool totals")
+		}
+		p.totals = lo.Ternary(totals == nil, map[string]nodePoolTotals{}, totals)
+	}
+	return p.totals
+}
+
+// publishApproved publishes the Balanced approvals of a move: for one source, its NodePool's; for several, each
+// approving NodePool's.
+func (p *Plan) publishApproved(m *Move, scores map[string]balancedScore) {
+	sources := m.Sources()
+	for pool, s := range scores {
+		if !s.approved() {
+			continue
+		}
+		if len(sources) == 1 {
+			p.pass.recorder.Publish(disruptionevents.ConsolidationApproved(sources[0].Node, sources[0].NodeClaim, s.value(), s.threshold(), s.K,
+				s.SavingsFraction*100, s.DisruptionFraction*100)...)
+			continue
+		}
+		if c, ok := lo.Find(sources, func(c *Candidate) bool { return c.NodePool.Name == pool }); ok {
+			p.pass.recorder.Publish(disruptionevents.ConsolidationApprovedMultiNode(c.NodePool, s.value(), s.threshold(), s.K,
+				s.SavingsFraction*100, s.DisruptionFraction*100))
+		}
+	}
+}
+
+// recordScores counts a move the Balanced rule judged in ConsolidationMovesTotal, in each of its sources' NodePools,
+// and observes its score in each NodePool it was scored in.
+func recordScores(m *Move, scores map[string]balancedScore) {
+	for pool, cs := range lo.GroupBy(m.Sources(), func(c *Candidate) string { return c.NodePool.Name }) {
+		s, scored := scores[pool]
+		decision := lo.Ternary(scored && !s.approved(), RejectedDecision, ApprovedDecision)
+		labels := map[string]string{disruptionmetrics.DecisionLabel: string(decision), metrics.NodePoolLabel: pool,
+			disruptionmetrics.PolicyLabel: string(cs[0].NodePool.Spec.Disruption.ConsolidationPolicy)}
+		disruptionmetrics.ConsolidationMovesTotal.Inc(labels)
+		if scored {
+			disruptionmetrics.ConsolidationScoreHistogram.Observe(s.value(), labels)
+		}
+	}
+}
+
+// totals returns the Balanced score's denominators for each NodePool in pools (every NodePool if none is given) with
+// the Balanced policy: its total cost and disruption cost, over all its nodes, each node's graceful candidate where it
+// has one. This is the one way planning and the balanced check read them. It publishes nothing.
+func (r *Reader) totals(ctx context.Context, pools ...string) (map[string]nodePoolTotals, error) {
+	in, err := r.listing(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return r.totalsIn(ctx, in, pools...), nil
+}
+
+// totalsIn is Totals against a listing already read.
+func (r *Reader) totalsIn(ctx context.Context, in *listing, pools ...string) map[string]nodePoolTotals {
+	listed := sets.New(pools...)
+	balanced := func(pool string) bool {
+		np, ok := in.pools[pool]
+		return (len(pools) == 0 || listed.Has(pool)) && ok && np.Spec.Disruption.ConsolidationPolicy.IsBalanced()
+	}
+	nodes := lo.Filter(r.nodes(), func(n *state.StateNode, _ int) bool { return balanced(n.Labels()[v1.NodePoolLabelKey]) })
+	quiet := *r
+	quiet.recorder = discardEvents{}
+	candidates := lo.FilterMap(nodes, func(sn *state.StateNode, _ int) (*Candidate, bool) {
+		c, _ := quiet.candidate(ctx, sn, Graceful, in)
+		return c, c != nil
+	})
+	return poolTotals(candidates, nodes, r.ClusterCost)
 }

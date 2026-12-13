@@ -16,6 +16,12 @@ limitations under the License.
 
 package planner
 
+// This file is how the framework holds every move to its rules. A rule that holds for every move it applies to is a
+// moveRule, written in a file of its own and listed in moveRules: what it checks before each step, and what planning
+// applies of it. A rule that moves executing together could break also keeps a state in the executor (ruleStates,
+// executor.go). The file also has the mechanism of the checks: running them before a step (RunChecks), the delay
+// before the first, and what follows a check that stops a move (checkStopped).
+
 import (
 	"context"
 	"errors"
@@ -28,8 +34,11 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
+	disruptionmetrics "sigs.k8s.io/karpenter/pkg/controllers/disruption/metrics"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
-	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/events"
 	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
 )
@@ -93,66 +102,73 @@ func IsFailure(err error) bool {
 	return errors.As(err, &f)
 }
 
-// The names of the checks a move's actions require. They label FailedValidationsTotal and ConsolidationRejected
-// events.
+// The names of the checks of the rules in this file. Each other rule names its check in its own file. A check's name
+// labels FailedValidationsTotal and ConsolidationRejected events.
 const (
-	CheckSources      = "sources"
-	CheckBudget       = "budget"
-	CheckLimits       = "limits"
-	CheckLaunchPrice  = "launch-price"
-	CheckDestinations = "destinations"
-	CheckBalanced     = "balanced"
-	CheckEmpty        = "empty"
+	CheckSources = "sources"
+	CheckEmpty   = "empty"
 )
 
-// Checks are the move's checks: those its actions require, then its method's, then the required checks that cost a
-// simulation or a read of every node (destinations, balanced, empty), so that the cheaper ones stop a move first.
-func (m *Move) Checks() []Check {
-	first, last := lo.FilterReject(requiredChecks(m), func(c Check, _ int) bool {
-		return c.Name == CheckSources || c.Name == CheckLimits || c.Name == CheckLaunchPrice || lo.ContainsBy(countedRules, func(r countedRule) bool { return r.name() == c.Name })
-	})
-	return slices.Concat(first, m.Facts.Checks, last)
+// moveRule is a rule every move it applies to is held to. Each is written in a file of its own and listed in
+// moveRules; the framework calls its hooks, and a rule leaves out those it doesn't need:
+//   - applies says whether a move is held to the rule, from its actions and facts, so a method never lists a rule.
+//   - check is its check, run before each step in steps (nil: step 1). A late check costs a simulation or a read of
+//     every node, so it runs after the method's own checks, and the cheaper ones stop a move first.
+//   - At planning: read, once in the pass for each budget reason, before the first round executes; start, as a plan
+//     starts, against the moves before it, where false means the method doesn't generate; allows, on deleting
+//     sources, before any simulation (Plan.Allows, with m the delete); judge, on a move (Plan.Add, and Takes with
+//     publish false); took, on a move Plan.Add took.
+type moveRule struct {
+	name    string
+	applies func(m *Move) bool
+	check   func(ctx context.Context, r *Reader, m *Move) error
+	steps   []Step
+	late    bool
+	read    func(ctx context.Context, ps *Pass, f Facts) error
+	start   func(ctx context.Context, p *Plan, before []*Move) (bool, error)
+	allows  func(ctx context.Context, p *Plan, m *Move) bool
+	judge   func(ctx context.Context, p *Plan, m *Move, publish bool) bool
+	took    func(p *Plan, m *Move)
 }
 
-// requiredChecks are the checks a move's actions require, the same for every method (the table in the design's
-// section 1):
-//   - a source: sources, then each counted rule's check (countedRules: the budget, ...);
-//   - add-node and a source: limits;
-//   - a cap on what the move launches (CapLaunches): launch-price;
-//   - unbind-pod: destinations, before steps 1 and 2;
-//   - unbind-pod under the Underutilized budget: balanced;
+// moveRules are the rules every move is held to, in the order their checks run (the table in the design's section 1):
+//   - a source: sources, then each counted rule (counts.go: the budget, ...);
+//   - a cap on what the move launches: launch-price (launchprice.go);
+//   - add-node and a source: limits (limits.go);
+//   - unbind-pod: destinations, before steps 1 and 2 (destinations.go);
+//   - unbind-pod under the Underutilized budget: balanced (balanced.go);
 //   - remove-node: empty, before steps 2 and 3.
 //
-// A move with no source (provisioning) requires none.
-func requiredChecks(m *Move) []Check {
-	var out []Check
-	if len(m.Sources()) > 0 {
-		out = append(out, sourcesCheck)
-		for _, r := range countedRules {
-			out = append(out, countCheck(r))
-		}
-		if len(m.Launches()) > 0 {
-			out = append(out, limitsCheck)
-		}
-	}
-	if m.launchCap != nil {
-		out = append(out, launchPriceCheck)
-	}
-	if len(m.Of(UnbindPod)) > 0 {
-		out = append(out, destinationsCheck)
-	}
-	if isBalanced(m) {
-		out = append(out, balancedCheck)
-	}
-	if len(m.Of(RemoveNode)) > 0 {
-		out = append(out, emptyCheck)
-	}
-	return out
+// A move with no source (provisioning) is held to none. A test that changes countedRules builds them again.
+var moveRules = buildMoveRules()
+
+func buildMoveRules() []moveRule {
+	return slices.Concat([]moveRule{sourcesRule}, lo.Map(countedRules, countedMoveRule), []moveRule{launchPriceRule, limitsRule, destinationsRule, balancedRule, emptyRule})
 }
 
-// sources: each of the move's sources is still a candidate of its class (Reader.Sources), and its method still
+// hasSources applies a rule to a move with a source.
+func hasSources(m *Move) bool { return len(m.Sources()) > 0 }
+
+// Checks are the move's checks: those of the rules it is held to, then its method's, then the late ones.
+func (m *Move) Checks() []Check {
+	var early, late []Check
+	for _, r := range moveRules {
+		if r.check == nil || !r.applies(m) {
+			continue
+		}
+		c := Check{Name: r.name, Steps: r.steps, Run: r.check}
+		if r.late {
+			late = append(late, c)
+		} else {
+			early = append(early, c)
+		}
+	}
+	return slices.Concat(early, m.Facts.Checks, late)
+}
+
+// sourcesRule: each of the move's sources is still a candidate of its class (Reader.Sources), and its method still
 // accepts it.
-var sourcesCheck = Check{Name: CheckSources, Run: func(ctx context.Context, r *Reader, m *Move) error {
+var sourcesRule = moveRule{name: CheckSources, applies: hasSources, check: func(ctx context.Context, r *Reader, m *Move) error {
 	current, err := r.Sources(ctx, m.Sources(), m.Facts.Class)
 	if err != nil {
 		return err
@@ -168,51 +184,41 @@ var sourcesCheck = Check{Name: CheckSources, Run: func(ctx context.Context, r *R
 	return nil
 }}
 
-// limits: no NodePool the move launches in is over its limits (launchesWithinLimits).
-var limitsCheck = Check{Name: CheckLimits, Run: func(ctx context.Context, r *Reader, m *Move) error {
-	return launchesWithinLimits(ctx, r, m)
-}}
-
-// launchesWithinLimits is provisioning.LimitsAllow for each NodePool the move launches in: it is not over its limits,
-// the check Provisioner.Create makes before it creates each NodeClaim, and a static NodePool has room under its node
-// limit for every static NodeClaim the move launches. The usage includes what the reader's Launched adds, so moves
-// that launch in parallel don't each see the room before the other's launch.
-func launchesWithinLimits(ctx context.Context, r *Reader, m *Move) error {
-	for pool, launches := range lo.GroupBy(m.Launches(), func(l *Launch) string { return l.NodePoolName }) {
-		np, err := r.NodePool(ctx, pool)
-		if err != nil {
-			return err
-		}
-		if np == nil {
-			return Fail("NodePool %s was deleted", pool)
-		}
-		usage, used := r.poolUsage(pool)
-		static := int64(lo.CountBy(launches, func(l *Launch) bool { return l.IsStaticNodeClaim }))
-		if err := provisioning.LimitsAllow(np, usage, used, static); err != nil {
-			return Fail("NodePool %s, %s", pool, err)
-		}
+// Sources returns the current candidate of each of a move's sources, in order, or a Failure saying why the first
+// that no longer is one isn't. Like a listing, it reads the NodePools, PDBs and time once for all of them.
+func (r *Reader) Sources(ctx context.Context, sources []*Candidate, class Class) ([]*Candidate, error) {
+	in, err := r.listing(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	return r.sourcesIn(ctx, sources, class, in)
 }
 
-// balanced: the move's savings, from current prices, still pass the Balanced rule against the NodePools' current
-// totals, with its sources' current disruption cost (balancedNow).
-var balancedCheck = Check{Name: CheckBalanced, Run: func(ctx context.Context, r *Reader, m *Move) error {
-	approved, lowest, err := balancedNow(ctx, r, m)
-	if err != nil {
-		return err
+// sourcesIn is Sources against a listing already read.
+func (r *Reader) sourcesIn(ctx context.Context, sources []*Candidate, class Class, in *listing) ([]*Candidate, error) {
+	out := make([]*Candidate, 0, len(sources))
+	for _, src := range sources {
+		sn := r.Node(src.Key())
+		if sn == nil {
+			return nil, Fail("node %s no longer exists", src.Key())
+		}
+		c, why := r.candidate(ctx, sn, class, in)
+		if c == nil {
+			return nil, Fail("%s", why)
+		}
+		out = append(out, c)
 	}
-	if !approved {
-		return Fail("the move scores %.3f, below the Balanced threshold", lowest)
-	}
-	return nil
-}}
+	return out, nil
+}
 
-// empty: the move's sources hold nothing the drain would wait for (Terminator.WaitingPods, DaemonSet pods left out).
+// emptyRule: the move's sources hold nothing the drain would wait for (Terminator.WaitingPods, DaemonSet pods left out).
 // Before step 2, a move that unbinds nothing needs every source empty already, not counting pods already terminating
 // (step 3 waits for them), and a move whose drain has no deadline needs every pod on its sources evictable now
-// (evictable); a repair move needs neither. Before step 3, the source about to be removed must be empty.
-var emptyCheck = Check{Name: CheckEmpty, Steps: []Step{Step2, Step3}, Run: func(ctx context.Context, r *Reader, m *Move) error {
+// (evictable, blocked.go); a repair move needs neither. Before step 3, the source about to be removed must be empty.
+var emptyRule = moveRule{name: CheckEmpty, applies: func(m *Move) bool { return len(m.Of(RemoveNode)) > 0 }, steps: []Step{Step2, Step3},
+	late: true, check: emptyCheck}
+
+func emptyCheck(ctx context.Context, r *Reader, m *Move) error {
 	var sources []*Candidate
 	switch {
 	case r.Step() == Step3 && r.Removing() != nil:
@@ -239,28 +245,6 @@ var emptyCheck = Check{Name: CheckEmpty, Steps: []Step{Step2, Step3}, Run: func(
 		}
 		if len(waiting) > 0 {
 			return Fail("node %s isn't empty: pod %s is on it", node.Name, klog.KObj(waiting[0]))
-		}
-	}
-	return nil
-}}
-
-// evictable fails when a move whose drain has no deadline couldn't empty a source now: a pod on it has do-not-disrupt,
-// or a PodDisruptionBudget allows none of its evictions. The drain would wait for it with no deadline.
-func evictable(ctx context.Context, r *Reader, m *Move) error {
-	pdbs, err := r.PDBs(ctx)
-	if err != nil {
-		return err
-	}
-	for _, src := range m.ActiveSources() {
-		if m.DrainBound(src) != nil {
-			continue
-		}
-		sn := r.Node(src.Key())
-		if sn == nil {
-			continue
-		}
-		if _, err := sn.ValidatePodsDisruptable(ctx, r.KubeClient, pdbs, r.Clock, discardEvents{}); err != nil {
-			return Fail("node %s can't be emptied now, %s", src.Name(), err)
 		}
 	}
 	return nil
@@ -315,4 +299,93 @@ func RunChecks(ctx context.Context, r *Reader, m *Move, s Step) error {
 // rechecked reports whether a move has a check before step 1: every move with a source.
 func rechecked(m *Move) bool {
 	return lo.SomeBy(m.Checks(), func(c Check) bool { return c.runsBefore(Step1) })
+}
+
+// Before returns a reader for the checks before step s; for step 3, src is the source about to be removed.
+func (r *Reader) Before(s Step, src *Candidate) *Reader {
+	b := *r
+	b.step, b.removing = s, src
+	return &b
+}
+
+// Step is the step the checks reading through the reader run before: Step1 at planning.
+func (r *Reader) Step() Step { return r.step }
+
+// Removing is the source step 3 is about to remove, or nil before any other step.
+func (r *Reader) Removing() *Candidate { return r.removing }
+
+// ownChecksPass runs the method's checks before step 1 on m at planning, publishing a failing check's events if
+// publish.
+func (p *Plan) ownChecksPass(ctx context.Context, m *Move, publish bool) bool {
+	for _, c := range p.facts.Checks {
+		if !c.runsBefore(Step1) {
+			continue
+		}
+		err := c.Run(ctx, p.pass.reader, m)
+		if err == nil {
+			continue
+		}
+		if f, ok := lo.ErrorsAs[*Failure](err); ok {
+			if publish {
+				p.pass.recorder.Publish(f.events...)
+			}
+			log.FromContext(ctx).V(1).Info("not proposing a move, a check failed", "check", c.Name, "move", m.String(), "reason", err)
+		} else {
+			log.FromContext(ctx).Error(err, "failed running a check", "check", c.Name)
+		}
+		return false
+	}
+	return true
+}
+
+// waitDelay waits until the move's delay has passed since it was generated, or the context ends. The delay is a check
+// that the cluster has settled: the move's first check runs after it. The move's creation time is then when its wait
+// ended.
+func (e *Executor) waitDelay(ctx context.Context, m *Move) error {
+	clk := e.base.Clock
+	start := lo.Ternary(m.CreatedAt.IsZero(), clk.Now(), m.CreatedAt)
+	if d := start.Add(m.Facts.Delay).Sub(clk.Now()); d > 0 {
+		select {
+		case <-ctx.Done():
+		case <-clk.After(d):
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("interrupted while waiting, %w", err)
+	}
+	m.CreatedAt = clk.Now()
+	return nil
+}
+
+// checkStopped is what follows a check stopping a move, before any step: the stop is reported (reportStopped), the
+// move's method is told, and sources yield the next pass to the other candidates.
+func (s *Steps) checkStopped(ctx context.Context, m *Move, err error, sources []*Candidate) {
+	reportStopped(s.recorder, m, err)
+	s.finished(ctx, m, Stopped)
+	s.yieldNextPass(sources)
+}
+
+// yieldNextPass keeps the sources of a move a check stopped out of the next pass. Methods list their candidates in a
+// fixed order, so without it a source whose move a check stops on every pass would head its NodePool's list for good,
+// and the budget would never reach the others.
+func (s *Steps) yieldNextPass(sources []*Candidate) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range sources {
+		h := s.held[c.Key()]
+		h.throughPass = s.pass + 1
+		s.held[c.Key()] = h
+	}
+}
+
+// reportStopped reports a consolidation move a check stopped, before step 1, 2 or 3: it is counted in
+// FailedValidationsTotal, and its sources get ConsolidationRejected events naming the failing check.
+func reportStopped(recorder events.Recorder, m *Move, err error) {
+	if m.Facts.Metric == "" {
+		return
+	}
+	disruptionmetrics.FailedValidationsTotal.Inc(map[string]string{disruptionmetrics.ConsolidationTypeLabel: m.Facts.Metric})
+	for _, c := range m.Sources() {
+		recorder.Publish(disruptionevents.ConsolidationRejected(c.Node, c.NodeClaim, m.stringForNode(c), StoppedBy(err), m.Savings())...)
+	}
 }

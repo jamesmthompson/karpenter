@@ -18,6 +18,7 @@ package planner
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -26,7 +27,6 @@ import (
 	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
@@ -41,9 +41,6 @@ import (
 	operatorlogging "sigs.k8s.io/karpenter/pkg/operator/logging"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
-	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
-	"sigs.k8s.io/karpenter/pkg/utils/pdb"
-	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 )
 
@@ -56,11 +53,8 @@ import (
 type settings struct {
 	// consolidation: a move under the Underutilized budget doesn't place pods on nodes within their consolidateAfter.
 	consolidation bool
-	// allBlocked: a repair move plans room for every pod on its sources, even those whose eviction is blocked now.
-	allBlocked bool
-	// recreatedBlocked: an eventual move plans room for its sources' pods whose eviction is blocked now that a
-	// controller recreates: its drain deletes them at its deadline, and they need a home then.
-	recreatedBlocked bool
+	// blocked are the sources' pods whose eviction is blocked now that the move plans room for (blocked.go).
+	blocked blockedRoom
 	// credited are the reservations whose slot a terminate-first move's sources free, credited back in strict mode.
 	credited []string
 	// tieSeed orders the topology domains tied for a topology spread (pscheduling.TieOrder). Each move has its own,
@@ -71,8 +65,7 @@ type settings struct {
 
 // settingsFor are the settings of a method's moves before any terminate-first verdict, with tieSeed.
 func settingsFor(f Facts, tieSeed uint64) settings {
-	return settings{consolidation: f.Budget() == v1.DisruptionReasonUnderutilized, allBlocked: f.Class == Repair, recreatedBlocked: f.Class == Eventual,
-		tieSeed: tieSeed}
+	return settings{consolidation: f.Budget() == v1.DisruptionReasonUnderutilized, blocked: blockedRoomFor(f.Class), tieSeed: tieSeed}
 }
 
 // schedulerOptions are the settings' scheduler options.
@@ -87,19 +80,13 @@ func (s settings) schedulerOptions() []pscheduling.Options {
 	return opts
 }
 
-// recreatingControllers are the controllers that recreate a pod once it is deleted.
-var recreatingControllers = []schema.GroupVersionKind{
-	{Group: "apps", Version: "v1", Kind: "ReplicaSet"},
-	{Group: "apps", Version: "v1", Kind: "StatefulSet"},
-	{Version: "v1", Kind: "ReplicationController"},
-}
-
-// includesBlocked reports whether the settings plan room for a source's reschedulable pod whose eviction is blocked
-// now, by a PDB that allows no disruptions or by do-not-disrupt. A Job's pod finishes on its own and a pod with no
-// owner isn't recreated, so an eventual move plans no room for either. It is the one rule for which of those pods a
-// move plans room for, at planning and at each destinations check.
-func (s settings) includesBlocked(p *corev1.Pod) bool {
-	return s.allBlocked || (s.recreatedBlocked && podutils.IsControlledBy(p, recreatingControllers))
+// simulationSettings are the settings the move's pods are simulated with.
+func (m *Move) simulationSettings() settings {
+	if m.settings != nil {
+		return *m.settings
+	}
+	// The ID is random, so it gives the move a random tie order of its own that every check of the move shares.
+	return settingsFor(m.Facts, binary.BigEndian.Uint64(m.ID[:8]))
 }
 
 // simulation is one run of the scheduler for a move.
@@ -120,9 +107,9 @@ type simulation struct {
 var errCandidateDeleting = errors.New("candidate is deleting")
 
 // simulate simulates rescheduling the sources' pods, with the pending pods and the pods of deleting nodes, onto the
-// cluster as it is now without the sources, against pdbs (read now if nil). Through a planning reader it publishes
-// what the scheduler finds; through a reader for checks, nothing.
-func (r *Reader) simulate(ctx context.Context, pdbs *pdb.Limits, sim simulation, sources ...*Candidate) (pscheduling.Results, error) {
+// cluster as it is now without the sources. Through a planning reader it publishes what the scheduler finds; through
+// a reader for checks, nothing.
+func (r *Reader) simulate(ctx context.Context, sim simulation, sources ...*Candidate) (pscheduling.Results, error) {
 	pending, err := r.Provisioner.GetPendingPods(ctx)
 	if err != nil {
 		return pscheduling.Results{}, fmt.Errorf("determining pending pods, %w", err)
@@ -140,23 +127,10 @@ func (r *Reader) simulate(ctx context.Context, pdbs *pdb.Limits, sim simulation,
 		return pscheduling.Results{}, errCandidateDeleting
 	}
 	pods := append([]*corev1.Pod(nil), pending...)
-	// Pods whose eviction a PDB fully blocks aren't planned for unless the settings include them: Karpenter doesn't know
-	// when they will be evicted, and capacity for them until then is waste.
-	if pdbs == nil && !sim.settings.allBlocked {
-		limits, err := r.PDBs(ctx)
-		if err != nil {
-			return pscheduling.Results{}, err
-		}
-		pdbs = &limits
+	sourcePods, err := r.plannedPods(ctx, sim.settings.blocked, sources)
+	if err != nil {
+		return pscheduling.Results{}, err
 	}
-	sourcePods := lo.FlatMap(sources, func(c *Candidate, _ int) []*corev1.Pod {
-		if sim.settings.allBlocked {
-			return c.reschedulablePods
-		}
-		return lo.Filter(c.reschedulablePods, func(p *corev1.Pod, _ int) bool {
-			return pdbs.IsCurrentlyReschedulable(p, r.Clock, r.recorder) || sim.settings.includesBlocked(p)
-		})
-	})
 	// Sources' pods are shared with the informer cache; the scheduler changes pods only to add default spread
 	// constraints, so they are copied only then.
 	if pscheduling.InjectsDefaultConstraints(ctx) {
@@ -167,7 +141,7 @@ func (r *Reader) simulate(ctx context.Context, pdbs *pdb.Limits, sim simulation,
 	if err != nil {
 		return pscheduling.Results{}, fmt.Errorf("failed to get pods from deleting nodes, %w", err)
 	}
-	blocked, err := r.blockedOnSourceNodes(ctx, sim, deletingPods)
+	blocked, err := r.blockedOnSourceNodes(ctx, sim.settings.blocked, sim.sourceNodes, deletingPods)
 	if err != nil {
 		return pscheduling.Results{}, err
 	}
@@ -226,22 +200,6 @@ func (r *Reader) simulate(ctx context.Context, pdbs *pdb.Limits, sim simulation,
 		}
 	}
 	return results, nil
-}
-
-// blockedOnSourceNodes are the reschedulable pods on the deleting sourceNodes that the settings include
-// (includesBlocked) and deletingPods, the deleting nodes' pods that can be evicted now, leave out.
-func (r *Reader) blockedOnSourceNodes(ctx context.Context, sim simulation, deletingPods []*corev1.Pod) ([]*corev1.Pod, error) {
-	if sim.sourceNodes.Len() == 0 || (!sim.settings.allBlocked && !sim.settings.recreatedBlocked) {
-		return nil, nil
-	}
-	pods, err := nodeutils.GetPods(ctx, r.KubeClient, sets.List(sim.sourceNodes)...)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get pods from deleting sources, %w", err)
-	}
-	evictable := sets.New(lo.Map(deletingPods, func(p *corev1.Pod, _ int) types.UID { return p.UID })...)
-	return lo.Filter(pods, func(p *corev1.Pod, _ int) bool {
-		return !evictable.Has(p.UID) && podutils.IsReschedulable(p) && sim.settings.includesBlocked(p)
-	}), nil
 }
 
 // onDestinations is the replay with how it reads its destinations, by name.
@@ -326,7 +284,7 @@ func (p *Plan) simulate(ctx context.Context, sources []*Candidate, opts ...Simul
 	ctx, cancel := p.simulationContext(ctx)
 	defer cancel()
 	s := &Simulation{sources: sources, settings: settingsFor(p.facts, rand.Uint64())}
-	results, err := p.pass.planning.simulate(ctx, nil, simulation{settings: s.settings, record: true}, sources...)
+	results, err := p.pass.planning.simulate(ctx, simulation{settings: s.settings, record: true}, sources...)
 	if done, err := p.skipped(ctx, s, err); done {
 		return s, err
 	}
@@ -341,7 +299,7 @@ func (p *Plan) simulate(ctx context.Context, sources []*Candidate, opts ...Simul
 	}
 	credited := s.settings
 	credited.credited = []string{id}
-	tf, err := p.pass.planning.simulate(ctx, nil, simulation{settings: credited, record: true}, sources...)
+	tf, err := p.pass.planning.simulate(ctx, simulation{settings: credited, record: true}, sources...)
 	if done, err := p.skipped(ctx, s, err); done {
 		return s, err
 	}

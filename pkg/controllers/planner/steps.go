@@ -105,9 +105,9 @@ func isUnrecoverable(err error) bool {
 // errDraining says a move is still in step 2: it is polled again.
 var errDraining = fmt.Errorf("draining")
 
-// errWaitingToDrain says a move waits before step 2 while the moves draining under one of its PodDisruptionBudgets
-// hold as much of it as it allows (Executor.admitDrain): it is polled again, and the wait doesn't count against the wait for its launches.
-var errWaitingToDrain = fmt.Errorf("waiting for another move's drain under a shared PodDisruptionBudget")
+// errAwaitingAdmission says a move waits before step 2 while a rule holds it there (Executor.admitted): it is polled
+// again, and the wait doesn't count against the wait for its launches.
+var errAwaitingAdmission = fmt.Errorf("waiting for admission to step 2")
 
 // drainAbandonedError says a move gave up draining its sources: their drain had no deadline and ran past the drain
 // timeout (options.DisruptionDrainTimeout).
@@ -260,19 +260,6 @@ func (s *Steps) holdBack(sources []*Candidate, d time.Duration) {
 	}
 }
 
-// yieldNextPass keeps the sources of a move a check stopped out of the next pass. Methods list their candidates in a
-// fixed order, so without it a source whose move a check stops on every pass would head its NodePool's list for good,
-// and the budget would never reach the others.
-func (s *Steps) yieldNextPass(sources []*Candidate) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, c := range sources {
-		h := s.held[c.Key()]
-		h.throughPass = s.pass + 1
-		s.held[c.Key()] = h
-	}
-}
-
 // maxRetryDuration bounds the wait for a move's launches: 80 ms per move in flight, between 10 minutes and an hour.
 // It counts moves, as upstream documents, not their sources (P7.11): one 100-node move is one move.
 func (s *Steps) maxRetryDuration() time.Duration {
@@ -298,8 +285,8 @@ func (s *Steps) MaxRetryDuration() time.Duration { return s.maxRetryDuration() }
 //   - any other closes its sources, reserves static node counts, creates its launches, marks its sources deleting
 //     and nominates its destinations.
 //
-// launched counts the created NodeClaims against their NodePools' limits until cluster state does; nil counts none.
-func (s *Steps) Start(ctx context.Context, m *Move, launched *Executor) error {
+// exec is told the NodeClaims the move creates (Executor.created); nil is told nothing.
+func (s *Steps) Start(ctx context.Context, m *Move, exec *Executor) error {
 	sources := m.Sources()
 	if len(sources) == 0 {
 		results := m.results()
@@ -309,7 +296,7 @@ func (s *Steps) Start(ctx context.Context, m *Move, launched *Executor) error {
 		}
 		names, err := s.Provisioner.CreateNodeClaims(ctx, results.NewNodeClaims,
 			provisioning.WithReason(metrics.ProvisionedReason), provisioning.RecordPodNomination)
-		launched.recordLaunched(names, results.NewNodeClaims)
+		exec.created(names, results.NewNodeClaims)
 		return err
 	}
 	log.FromContext(ctx).WithValues(append([]any{"command", m.String()}, m.logValues()...)...).Info("disrupting node(s)")
@@ -339,12 +326,12 @@ func (s *Steps) Start(ctx context.Context, m *Move, launched *Executor) error {
 			log.FromContext(ctx).Error(uerr, "opening the sources a delete left out")
 		}
 	}
-	launched.withLock(func() { m.keepSources(closed) })
+	exec.withLock(func() { m.keepSources(closed) })
 	m.progress.closedAt = s.Clock.Now()
 	if err := s.reserveStaticNodes(ctx, m); err != nil {
 		return s.unclose(ctx, m, err)
 	}
-	if err := s.createLaunches(ctx, m, launched); err != nil {
+	if err := s.createLaunches(ctx, m, exec); err != nil {
 		// A launch that fails may be permanent: the move doesn't disrupt workloads with nowhere to go.
 		s.finished(ctx, m, LaunchFailed)
 		return s.unclose(ctx, m, fmt.Errorf("launching replacement nodeclaim, %w", err))
@@ -378,9 +365,8 @@ func (s *Steps) Reconcile(ctx context.Context, m *Move) (reconcile.Result, error
 	}
 	err := s.waitOrDrain(ctx, m)
 	if err == nil || isUnrecoverable(err) {
-		// The drain ended, or the move stops: the moves waiting for its PodDisruptionBudgets can drain, once they allow
-		// its evicted pods again.
-		s.exec.releaseDrain(m, !m.progress.drainStart.IsZero())
+		// The drain ended, or the move stops: the rules that held it to step 2 let it go.
+		s.exec.ended(m, Step2)
 	}
 	if err != nil && !isUnrecoverable(err) {
 		return reconcile.Result{RequeueAfter: stepsBaseDelay}, nil
@@ -407,11 +393,8 @@ func (s *Steps) Reconcile(ctx context.Context, m *Move) (reconcile.Result, error
 	}
 	switch {
 	case IsStop(err):
-		// A check before step 2 or 3 stopped it: reported as a stop before step 1 is, and its sources yield the next
-		// pass to the other candidates.
-		reportStopped(s.recorder, m, err)
-		s.yieldNextPass(m.ActiveSources())
-		s.finished(ctx, m, Stopped)
+		// A check before step 2 or 3 stopped it: as a stop before step 1.
+		s.checkStopped(ctx, m, err, m.ActiveSources())
 	case m.launchFailed():
 		s.finished(ctx, m, LaunchFailed)
 	default:
@@ -468,7 +451,7 @@ func (s *Steps) waitOrDrain(ctx context.Context, m *Move) (err error) {
 	retryDuration := s.maxRetryDuration()
 	defer func() {
 		// The retry duration bounds the wait for the launches, not the drain or the wait for another move's drain.
-		if m.progress.drainStart.IsZero() && !goerrors.Is(err, errWaitingToDrain) && s.Clock.Since(m.CreatedAt) > retryDuration {
+		if m.progress.drainStart.IsZero() && !goerrors.Is(err, errAwaitingAdmission) && s.Clock.Since(m.CreatedAt) > retryDuration {
 			err = &unrecoverable{serrors.Wrap(fmt.Errorf("command reached timeout, %w", err), "duration", s.Clock.Since(m.CreatedAt))}
 		}
 	}()
@@ -511,10 +494,10 @@ func (s *Steps) drainAndRemove(ctx context.Context, m *Move) error {
 		if wait := termination.MinDrainTime - s.Clock.Since(m.progress.closedAt); wait > 0 {
 			return fmt.Errorf("waiting %s after closing the sources", wait)
 		}
-		if ok, err := s.exec.admitDrain(ctx, m); err != nil {
-			return fmt.Errorf("%w, %w", errWaitingToDrain, err)
+		if ok, err := s.exec.admitted(ctx, m, Step2); err != nil {
+			return fmt.Errorf("%w, %w", errAwaitingAdmission, err)
 		} else if !ok {
-			return errWaitingToDrain
+			return errAwaitingAdmission
 		}
 		if err := RunChecks(ctx, s.reader.Before(Step2, nil), m, Step2); err != nil {
 			return &unrecoverable{err}
@@ -696,9 +679,8 @@ func (s *Steps) drainSource(ctx context.Context, m *Move, src *Candidate) (sourc
 
 // unbind carries out a source's unbind-pod actions, and reports whether the source's instance is gone: it calls the
 // drain, which evicts the pods one priority group at a time through the eviction queue, until the drain has nothing
-// left to wait for. DaemonSet pods are left for the termination controller after the deletion. A move whose drain has
-// no deadline stops when a pod with do-not-disrupt is on the source, since the source would never empty; a repair move
-// doesn't honor the annotation.
+// left to wait for. DaemonSet pods are left for the termination controller after the deletion. A drain that would
+// never empty the source stops the move (neverEmpties).
 func (s *Steps) unbind(ctx context.Context, m *Move, src *Candidate) (bool, error) {
 	node := &corev1.Node{}
 	if err := s.KubeClient.Get(ctx, types.NamespacedName{Name: src.Node.Name}, node); err != nil {
@@ -708,14 +690,8 @@ func (s *Steps) unbind(ctx context.Context, m *Move, src *Candidate) (bool, erro
 		return gone, err
 	}
 	deadline := m.deadline(src)
-	if deadline == nil && m.Facts.Class != Repair {
-		waiting, err := s.Terminator.WaitingPods(ctx, node, terminator.SkipDaemonSets())
-		if err != nil {
-			return false, err
-		}
-		if po, ok := lo.Find(waiting, func(p *corev1.Pod) bool { return !podutils.IsDisruptable(p, s.Clock, discardEvents{}) }); ok {
-			return false, &unrecoverable{fmt.Errorf("pod %s has the %q annotation, so node %s would never be empty", klog.KObj(po), v1.DoNotDisruptAnnotationKey, node.Name)}
-		}
+	if err := s.neverEmpties(ctx, m, node, deadline); err != nil {
+		return false, err
 	}
 	if err := s.Terminator.Drain(ctx, node, deadline, terminator.SkipDaemonSets()); err != nil {
 		if !terminator.IsNodeDrainError(err) {
@@ -852,44 +828,12 @@ func (s *Steps) uncloseSources(ctx context.Context, sources []*Candidate) error 
 		state.ClearNodeClaimsCondition(ctx, s.KubeClient, s.Clock, v1.ConditionTypeDisruptionReason, nodes...))
 }
 
-// reserveStaticNodes reserves the node count of the move's static NodePools for its static launches, just before they
-// are created. The limits check has already seen the room. CreateNodeClaims releases each reservation once its
-// NodeClaim is created or fails. If a NodePool can't grant every node (another controller took the room since the
-// check), nothing is reserved for it and the move fails.
-func (s *Steps) reserveStaticNodes(ctx context.Context, m *Move) error {
-	static := lo.GroupBy(lo.Filter(m.Launches(), func(l *Launch, _ int) bool { return l.IsStaticNodeClaim }), func(l *Launch) string { return l.NodePoolName })
-	reserved := map[string]int64{}
-	release := func() {
-		for pool, n := range reserved {
-			if n > 0 {
-				s.Cluster.NodePoolState.ReleaseNodeCount(pool, n)
-			}
-		}
-	}
-	for pool, launches := range static {
-		np := &v1.NodePool{}
-		if err := s.KubeClient.Get(ctx, types.NamespacedName{Name: pool}, np); err != nil {
-			release()
-			return err
-		}
-		want := int64(len(launches))
-		granted := s.Cluster.NodePoolState.ReserveNodeCount(pool, provisioning.NodeLimit(np), want)
-		reserved[pool] = granted
-		if granted < want {
-			release()
-			return fmt.Errorf("static NodePool %s has room for %d more nodes, the move launches %d", pool, granted, want)
-		}
-	}
-	return nil
-}
-
-// createLaunches creates the move's NodeClaims, and has the executor count them against their NodePools' limits until
-// cluster state does.
-func (s *Steps) createLaunches(ctx context.Context, m *Move, launched *Executor) error {
+// createLaunches creates the move's NodeClaims, and tells exec (Executor.created).
+func (s *Steps) createLaunches(ctx context.Context, m *Move, exec *Executor) error {
 	launches := m.Launches()
 	ncs := lo.Map(launches, func(l *Launch, _ int) *pscheduling.NodeClaim { return l.NodeClaim })
 	names, err := s.Provisioner.CreateNodeClaims(ctx, ncs, provisioning.WithReason(strings.ToLower(string(m.Facts.Reason))))
-	launched.recordLaunched(names, ncs)
+	exec.created(names, ncs)
 	if err != nil {
 		return err
 	}
@@ -933,18 +877,6 @@ func clearDrain(ctx context.Context, kubeClient client.Client, clk clock.Clock, 
 		})
 	})
 	return multierr.Combine(errs...)
-}
-
-// reportStopped reports a consolidation move a check stopped, before step 1, 2 or 3: it is counted in
-// FailedValidationsTotal, and its sources get ConsolidationRejected events naming the failing check.
-func reportStopped(recorder events.Recorder, m *Move, err error) {
-	if m.Facts.Metric == "" {
-		return
-	}
-	disruptionmetrics.FailedValidationsTotal.Inc(map[string]string{disruptionmetrics.ConsolidationTypeLabel: m.Facts.Metric})
-	for _, c := range m.Sources() {
-		recorder.Publish(disruptionevents.ConsolidationRejected(c.Node, c.NodeClaim, m.stringForNode(c), StoppedBy(err), m.Savings())...)
-	}
 }
 
 // recordDisrupted records the per-NodeClaim and per-pod disruption metrics for a source the move is disrupting.

@@ -31,11 +31,14 @@ import (
 
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
-	"sigs.k8s.io/karpenter/pkg/utils/pdb"
+	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
 )
 
-// destinations: the move's pods still have somewhere to go. It runs the scheduling simulation planning ran, with the
+// CheckDestinations names the destinations rule's check.
+const CheckDestinations = "destinations"
+
+// destinationsRule: the move's pods still have somewhere to go. It runs the scheduling simulation planning ran, with the
 // settings the move keeps, against the cluster as it is now (its nodes, pending pods and PDBs), for the move's current
 // sources: their pods compete for capacity with pending pods and with pods on other deleting nodes, and topology
 // spread, affinity, PDBs and DRA are handled as everywhere else. But it judges only the move's own pods (the sources'
@@ -56,7 +59,10 @@ import (
 // Before step 2 (destinationsBeforeUnbind), the launches are nodes and the sources are closed and marked deleting. A
 // destination relabelled or tainted meanwhile, and a pod that bound to a source before kube-scheduler saw the taint,
 // are caught there, while the pods still run on the sources.
-var destinationsCheck = Check{Name: CheckDestinations, Steps: []Step{Step1, Step2}, Run: func(ctx context.Context, r *Reader, m *Move) error {
+var destinationsRule = moveRule{name: CheckDestinations, applies: func(m *Move) bool { return len(m.Of(UnbindPod)) > 0 }, steps: []Step{Step1, Step2},
+	late: true, check: destinationsCheck}
+
+func destinationsCheck(ctx context.Context, r *Reader, m *Move) error {
 	if r.Step() == Step2 {
 		return destinationsBeforeUnbind(ctx, r, m)
 	}
@@ -76,42 +82,81 @@ var destinationsCheck = Check{Name: CheckDestinations, Steps: []Step{Step1, Step
 			return &Failure{msg: fmt.Sprintf("another move claimed nodes the move's pods were placed on while it was checked: %v", since.nodes), claim: true}
 		}
 	}
-}}
-
-// claimer serializes the claims destinations checks make on existing nodes: the executor.
-type claimer interface {
-	// claimCount is how many claims have been made.
-	claimCount() uint64
-	// claim claims nodes into m's footprint. It refuses (a Failure) nodes another executing move uses, and returns a
-	// *claimedSinceError for nodes another move claimed after the count at.
-	claim(m *Move, used sets.Set[string], at uint64) error
 }
 
-// withClaims returns a reader whose destinations checks claim through claims.
-func (r *Reader) withClaims(claims claimer) *Reader {
-	c := *r
-	c.claims = claims
-	return &c
+// destinationClaims are, in one executor, the claims destinations checks made on existing nodes: count is how many
+// were made, and at is the count at which each node was last claimed into an executing move's footprint. at is
+// cleared when no move is executing, since only executing moves check. The executor's lock guards both.
+type destinationClaims struct {
+	e     *Executor
+	count uint64
+	at    map[string]uint64
 }
 
+func newDestinationClaims(e *Executor) any { return &destinationClaims{e: e, at: map[string]uint64{}} }
+
+// ended forgets the claims once no move is executing step 1.
+func (c *destinationClaims) ended(_ *Move, s Step) {
+	if s == Step1 && len(c.e.inflight) == 0 {
+		c.at = map[string]uint64{}
+	}
+}
+
+// claimCount is how many claims have been made through the reader's executor; 0 outside one.
 func (r *Reader) claimCount() uint64 {
-	if r.claims == nil {
+	c := stateOf[*destinationClaims](r.exec)
+	if c == nil {
 		return 0
 	}
-	return r.claims.claimCount()
+	var n uint64
+	c.e.withLock(func() { n = c.count })
+	return n
 }
 
-// claim claims the nodes through the reader's Claims; outside the executor nothing else executes, so the move just
-// takes them.
+// claim is the optimistic claim a destinations check makes: under the executor's lock, it refuses nodes another
+// executing move uses (the move stops) and nodes claimed after the check's simulation began, when the claim count was
+// at (a *claimedSinceError: the check runs again), and otherwise claims the nodes into the move's footprint. Outside
+// an executor nothing else executes, so the move just takes them; a dry reader claims nothing.
 func (r *Reader) claim(m *Move, used sets.Set[string], at uint64) error {
 	if r.dry {
 		return nil
 	}
-	if r.claims != nil {
-		return r.claims.claim(m, used, at)
+	c := stateOf[*destinationClaims](r.exec)
+	if c == nil {
+		m.claim(used)
+		return nil
+	}
+	e := c.e
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	taken := sets.New[string]()
+	for id, other := range e.inflight {
+		if id != m.ID {
+			taken = taken.Union(other.Footprint().nodes().Intersection(used))
+		}
+	}
+	if taken.Len() > 0 {
+		return &Failure{msg: fmt.Sprintf("the move's pods were placed on nodes another executing move is using: %v", sets.List(taken)), claim: true}
+	}
+	if since := lo.Filter(sets.List(used), func(n string, _ int) bool { return c.at[n] > at }); len(since) > 0 {
+		return &claimedSinceError{nodes: since}
+	}
+	c.count++
+	for n := range used {
+		c.at[n] = c.count
 	}
 	m.claim(used)
 	return nil
+}
+
+// claim adds existing nodes a destinations check placed the move's pods on to its footprint.
+func (m *Move) claim(nodes sets.Set[string]) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.claimed == nil {
+		m.claimed = sets.New[string]()
+	}
+	m.claimed = m.claimed.Union(nodes)
 }
 
 // destinations runs the simulation for the move's pods, judges it, and returns the existing nodes it placed the move's
@@ -131,21 +176,17 @@ func destinations(ctx context.Context, r *Reader, m *Move) (sets.Set[string], er
 	if moving.Len() == 0 {
 		return sets.New[string](), nil
 	}
-	pdbs, err := r.PDBs(ctx)
-	if err != nil {
-		return nil, err
-	}
 	planned := m.newNodes()
-	_, used, why := replay(ctx, r, m, &pdbs, sources, moving, planned)
+	_, used, why := replay(ctx, r, m, sources, moving, planned)
 	if why == "" {
 		count("destinations/kept")
-		shadowReplayKept(ctx, r, m, &pdbs, sources, moving, planned)
+		shadowReplayKept(ctx, r, m, sources, moving, planned)
 		return used, nil
 	}
 	countf("destinations/fallback/%s", reasonKind(why))
 	count("destinations/simulations")
 	var launchOf map[string]int
-	results, err := r.simulate(ctx, &pdbs, simulation{settings: m.simulationSettings(), record: true, static: m.staticTemplates()}, sources...)
+	results, err := r.simulate(ctx, simulation{settings: m.simulationSettings(), record: true, static: m.staticTemplates()}, sources...)
 	if err != nil {
 		return nil, Fail("%s", err)
 	}
@@ -197,10 +238,6 @@ func destinationsBeforeUnbind(ctx context.Context, r *Reader, m *Move) error {
 	if moving.Len() == 0 {
 		return nil
 	}
-	pdbs, err := r.PDBs(ctx)
-	if err != nil {
-		return err
-	}
 	// The launches are nodes now and within their consolidateAfter, so the simulation doesn't leave them out as a
 	// consolidation simulation would; a terminate-first move's reservation is credited back as at step 1.
 	set := m.simulationSettings()
@@ -209,14 +246,14 @@ func destinationsBeforeUnbind(ctx context.Context, r *Reader, m *Move) error {
 	if record, why := m.placementRecord().onNodes(m, r); why == "" {
 		replaying := sim
 		replaying.replay = &replayInput{record: record, destinationsOnly: true}
-		results, err := r.simulate(ctx, &pdbs, replaying)
+		results, err := r.simulate(ctx, replaying)
 		if err == nil && replayFailure(results, record) == "" {
 			if used, err := judgeDestinations(results, moving, m.Refills); err == nil {
 				return r.claim(m, used, r.claimCount())
 			}
 		}
 	}
-	results, err := r.simulate(ctx, &pdbs, sim)
+	results, err := r.simulate(ctx, sim)
 	if err != nil {
 		return Fail("%s", err)
 	}
@@ -229,7 +266,7 @@ func destinationsBeforeUnbind(ctx context.Context, r *Reader, m *Move) error {
 
 // replay replays the move's record and judges it as a simulation is judged. It returns the replay's results and the
 // existing nodes they place the move's pods on, or why the record doesn't keep, and the check must simulate.
-func replay(ctx context.Context, r *Reader, m *Move, pdbs *pdb.Limits, sources []*Candidate, moving sets.Set[types.UID],
+func replay(ctx context.Context, r *Reader, m *Move, sources []*Candidate, moving sets.Set[types.UID],
 	planned []*pscheduling.NodeClaim) (pscheduling.Results, sets.Set[string], string) {
 	record := m.placementRecord()
 	switch {
@@ -239,7 +276,7 @@ func replay(ctx context.Context, r *Reader, m *Move, pdbs *pdb.Limits, sources [
 		return pscheduling.Results{}, nil, "unreplayable: " + record.Unreplayable
 	}
 	sim := simulation{settings: m.simulationSettings(), static: m.staticTemplates(), replay: &replayInput{record: record, destinationsOnly: true}}
-	results, err := r.simulate(ctx, pdbs, sim, sources...)
+	results, err := r.simulate(ctx, sim, sources...)
 	if err != nil {
 		return pscheduling.Results{}, nil, fmt.Sprintf("replay error: %s", err)
 	}
@@ -371,4 +408,180 @@ func launchFits(planned, needed *pscheduling.NodeClaim) error {
 		}
 	}
 	return nil
+}
+
+// placementRecord is the move's record of where the last simulation for it placed its pods.
+func (m *Move) placementRecord() *placementRecord {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.record
+}
+
+// setRecord keeps a simulation's record for the next destinations check.
+func (m *Move) setRecord(r *placementRecord) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.record = r
+}
+
+// ForgetPlacementRecord drops the move's record, so that its next destinations check simulates afresh. Tests call it.
+func (m *Move) ForgetPlacementRecord() { m.setRecord(nil) }
+
+// placementRecord is where a simulation for a move placed the move's pods, kept so that the next destinations check
+// can replay it rather than simulate (pscheduling.Record).
+//
+// A replay tries again, against the cluster as it is then, every recorded pod on an existing node, and the recorded
+// pods on the new NodeClaims that hold a move's pod. The other pods the simulation would place now (new pending pods,
+// pods from newly deleting nodes, and recorded pods left unplaced or on other new NodeClaims) aren't replayed: they
+// compete, and each counts against the room of every destination it could go to (pscheduling.ReplayPlacements).
+// Replaying the pending pods the record placed elsewhere, rather than counting them against every destination,
+// keeps a record whose every placement still holds: with a few hundred pending pods, counting each against every
+// destination made every replay fail. A replay that places
+// every replayed pod where it was recorded passes the destinations check without a simulation. One that doesn't, or
+// can't decide, never fails the move: the check then simulates, as it would have without a record.
+type placementRecord struct {
+	*pscheduling.Record
+	// pods are the pods the simulation placed or failed to place.
+	pods sets.Set[types.UID]
+	// nodes are the existing nodes it placed any pod on, and claims the new NodeClaims (by hostname placeholder) it
+	// placed a move's pod on.
+	nodes, claims sets.Set[string]
+	// launchOf is the move's launch (an index into Move.Launches) each new NodeClaim in claims stands for, where it is
+	// known: the planning simulation's NodeClaims are the launches, and a check's simulation pairs its NodeClaims with
+	// them (matchLaunches).
+	launchOf map[string]int
+}
+
+// newPlacementRecord is the record of a simulation for a move whose pods are moving, or nil if it recorded nothing.
+func newPlacementRecord(results pscheduling.Results, moving sets.Set[types.UID]) *placementRecord {
+	if results.Recorded == nil {
+		return nil
+	}
+	r := &placementRecord{Record: results.Recorded, pods: sets.New[types.UID](), nodes: sets.New[string](), claims: sets.New[string]()}
+	for _, p := range r.Placements {
+		r.pods.Insert(p.Pod.UID)
+		if p.Node != "" {
+			r.nodes.Insert(p.Node)
+		} else if moving.Has(p.Pod.UID) {
+			r.claims.Insert(p.NodeClaim)
+		}
+	}
+	for p := range results.PodErrors {
+		r.pods.Insert(p.UID)
+	}
+	return r
+}
+
+// replayed reports whether a replay tries the placement again: one on an existing node, or on a new NodeClaim that holds
+// a move's pod.
+func (r *placementRecord) replayed(p pscheduling.Placement) bool {
+	return r.nodes.Has(p.Node) || r.claims.Has(p.NodeClaim)
+}
+
+// replayInput is what a replay simulates (Reader.simulate with simulation.replay): the replayed pods, as they
+// are now, where they were recorded, and the pods that compete with them. destinationsOnly is false for shadow mode's
+// check, which places the competing pods as any simulation does, against every node.
+type replayInput struct {
+	record           *placementRecord
+	destinationsOnly bool
+	// With destinationsOnly, Reader.simulate sets destination, which returns the record of a destination by name, or
+	// nil if it is gone, marked for deletion or a source (pscheduling.ReplayOnDestinations).
+	destination func(name string) *state.StateNode
+}
+
+// prepare returns the pods to simulate and the scheduler option that replays them, from the pods a simulation would
+// place now and the sources' pods among them, or why the record can't be replayed.
+//
+// The pods now on the sources must be a subset of the ones the record replays: a recorded pod that left isn't
+// replayed, and a pod on a source that the record doesn't replay (it wasn't simulated, or the record left it unplaced
+// or placed it where it doesn't replay, as for a pending pod that bound to a source during the wait) forces a full
+// simulation, which places it or fails the move.
+func (in *replayInput) prepare(pods, sourcePods []*corev1.Pod) ([]*corev1.Pod, pscheduling.Options, string) {
+	r := in.record
+	if r.Unreplayable != "" {
+		return nil, nil, "unreplayable: " + r.Unreplayable
+	}
+	now := lo.SliceToMap(pods, func(p *corev1.Pod) (types.UID, *corev1.Pod) { return p.UID, p })
+	var placements []pscheduling.Placement
+	replayed := sets.New[types.UID]()
+	for _, p := range r.Placements {
+		current, ok := now[p.Pod.UID]
+		if !ok || !r.replayed(p) {
+			continue
+		}
+		p.Pod = current
+		placements = append(placements, p)
+		replayed.Insert(p.Pod.UID)
+	}
+	if p, ok := lo.Find(sourcePods, func(p *corev1.Pod) bool { return !replayed.Has(p.UID) }); ok {
+		return nil, nil, fmt.Sprintf("new source pod: %s isn't replayed", klog.KObj(p))
+	}
+	if !in.destinationsOnly {
+		return pods, pscheduling.ReplayPlacements(placements), ""
+	}
+	competing := lo.Reject(pods, func(p *corev1.Pod, _ int) bool { return replayed.Has(p.UID) })
+	pods = lo.Filter(pods, func(p *corev1.Pod, _ int) bool { return replayed.Has(p.UID) })
+	var destinations []*state.StateNode
+	for name := range sets.New(lo.FilterMap(placements, func(p pscheduling.Placement, _ int) (string, bool) { return p.Node, p.Node != "" })...) {
+		if n := in.destination(name); n != nil {
+			destinations = append(destinations, n)
+		}
+	}
+	return pods, pscheduling.ReplayOnDestinations(placements, destinations, competing), ""
+}
+
+// replayFailure says why a replay's results don't keep the record, or is "": it couldn't decide, or a replayed pod no
+// longer fits where it was recorded.
+func replayFailure(results pscheduling.Results, record *placementRecord) string {
+	if results.Undecided != "" {
+		return results.Undecided
+	}
+	replayed := sets.New(lo.FilterMap(record.Placements, func(p pscheduling.Placement, _ int) (types.UID, bool) { return p.Pod.UID, record.replayed(p) })...)
+	for p, err := range results.PodErrors {
+		if replayed.Has(p.UID) {
+			return fmt.Sprintf("pod no longer fits: %s, %s", klog.KObj(p), err)
+		}
+	}
+	return ""
+}
+
+// withLaunches is the record with launchOf as its pairing of new NodeClaims with the move's launches.
+func (r *placementRecord) withLaunches(launchOf map[string]int) *placementRecord {
+	if r != nil {
+		r.launchOf = launchOf
+	}
+	return r
+}
+
+// onNodes is the record with each placement on a NodeClaim the move launched moved to the node that NodeClaim became,
+// for the destinations check before step 2, when the launches are nodes. It says why it can't be, or is "": there is
+// no record, it can't be replayed, or a placement is on a new NodeClaim that isn't one of the move's launches, or whose
+// launch has no node yet.
+func (r *placementRecord) onNodes(m *Move, s *Reader) (*placementRecord, string) {
+	switch {
+	case r == nil:
+		return nil, "no record"
+	case r.Unreplayable != "":
+		return nil, "unreplayable: " + r.Unreplayable
+	}
+	launches := m.Launches()
+	out := &placementRecord{Record: &pscheduling.Record{}, pods: r.pods, nodes: sets.New[string](), claims: sets.New[string]()}
+	for _, p := range r.Placements {
+		if p.Node == "" && r.claims.Has(p.NodeClaim) {
+			i, ok := r.launchOf[p.NodeClaim]
+			if !ok || i >= len(launches) {
+				return nil, fmt.Sprintf("unpaired: pod %s is on a new NodeClaim the move doesn't launch", klog.KObj(p.Pod))
+			}
+			n := s.Cluster.NodeByNodeClaim(launches[i].Name)
+			if n == nil || n.Node == nil {
+				return nil, fmt.Sprintf("no node: replacement %s has no node", launches[i].Name)
+			}
+			p.Node, p.NodeClaim, p.NodePool = n.Name(), "", ""
+		}
+		if p.Node != "" {
+			out.nodes.Insert(p.Node)
+		}
+		out.Placements = append(out.Placements, p)
+	}
+	return out, ""
 }

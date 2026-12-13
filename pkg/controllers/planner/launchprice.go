@@ -24,6 +24,7 @@ import (
 
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -77,7 +78,7 @@ func launchableOfferings(its []*cloudprovider.InstanceType, reqs scheduling.Requ
 // CapLaunches caps what the move launches: together, the most its launches can cost (MaxLaunchPrice) is at most max
 // per hour. The move launches only offerings within the cap: its launches drop the instance types and, if that
 // leaves too little, the capacity types that cost more (narrowedTo). Plan.Add refuses the move, and publishes why, if
-// no launch fits; the check before step 1 checks the cap again (CheckLaunchPrice). It narrows the simulation's
+// no launch fits; the check before step 1 checks the cap again (launchPriceRule). It narrows the simulation's
 // NodeClaims (or those of Launching) in place. A move that removes its sources first can't be capped: provisioning,
 // not the move, launches its refills.
 func CapLaunches(max float64) MoveOption {
@@ -165,10 +166,29 @@ func largestFirst(classes []cloudprovider.CapacityTypeClass) [][]cloudprovider.C
 	})
 }
 
-// launchPriceCheck: the move's launches cost at most its cap (CapLaunches). Only a capped move has it.
-var launchPriceCheck = Check{Name: CheckLaunchPrice, Run: func(_ context.Context, _ *Reader, m *Move) error {
-	return m.overCap()
-}}
+// CheckLaunchPrice names the launch-price rule's check.
+const CheckLaunchPrice = "launch-price"
+
+// launchPriceRule: the move's launches cost at most its cap (CapLaunches), at planning (Plan.Add, which publishes why
+// on each source if they can't) and before step 1. Only a capped move is held to it.
+var launchPriceRule = moveRule{
+	name:    CheckLaunchPrice,
+	applies: func(m *Move) bool { return m.launchCap != nil },
+	check:   func(_ context.Context, _ *Reader, m *Move) error { return m.overCap() },
+	judge: func(ctx context.Context, p *Plan, m *Move, publish bool) bool {
+		err := m.overCap()
+		if err == nil {
+			return true
+		}
+		log.FromContext(ctx).V(1).Info("not proposing a move, its launches can cost more than its cap", "move", m.String(), "reason", err)
+		if publish {
+			for _, c := range m.Sources() {
+				p.Blocked(c, err.Error())
+			}
+		}
+		return false
+	},
+}
 
 // overCap is why the move's launches can cost more than its cap (a Failure), or nil if they can't or it has none.
 func (m *Move) overCap() error {

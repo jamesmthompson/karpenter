@@ -21,14 +21,16 @@ import (
 
 	"github.com/samber/lo"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 // This file is how the framework enforces a counted rule: a cap on how many of something the moves in flight may take
 // together, such as a NodePool's disruption budget. A rule says what a move needs from each of its keys and how much
-// each key has left; the framework applies it in one way everywhere: planning (Plan.Allows, Covered, Takes and Add,
-// against counts read once per pass and charged with each move planned), the rule's check before step 1, reading the
-// cluster afresh, and the executor's admission, which charges the moves executing and those ranked ahead. Adding a
-// rule is writing a countedRule in a file of its own and listing it in countedRules.
+// each key has left; the framework applies it in one way everywhere, as a move rule (countedMoveRule): planning
+// (Plan.Allows, Covered, Takes and Add, against counts read once per pass and charged with each move planned), the
+// rule's check before step 1, reading the cluster afresh, and the executor's admission, which charges the moves
+// executing and those ranked ahead. Adding a rule is writing a countedRule in a file of its own and listing it in
+// countedRules.
 
 // countedRules are the counted rules every move with sources is held to, in the order their checks run.
 var countedRules = []countedRule{budgetRule{}}
@@ -47,75 +49,161 @@ type countedRule interface {
 	refusal(f Facts, key string, left, need int) string
 }
 
-// refusal says why counts, one per rule of the plan, don't cover removing sources; "" if they do.
-func (p *Plan) refusal(counts []tally, sources []*Candidate) string {
-	return refusal(p.rules, counts, p.facts, sources, nil)
-}
-
-// refusal is the first rule whose counts don't cover what a move with facts f removing sources needs, among the keys
-// in only[i] for rule i (all keys if only is nil or only[i] is nil), and why; "" if every rule's counts do.
-func refusal(rules []countedRule, counts []tally, f Facts, sources []*Candidate, only []sets.Set[string]) string {
-	for i, r := range rules {
-		var in sets.Set[string]
-		if only != nil {
-			in = only[i]
+// countedMoveRule is counted rule i (of countedRules) as a move rule. Its check before step 1 reads what each key has
+// left now. At planning, what each key has left is read once in the pass for each budget reason (planningCount), and
+// each plan gets its own copy, less what the moves before it need, to charge with each move it takes (Plan.counts). A
+// Search method doesn't generate when the rule leaves no key anything. A refusal at planning is recorded
+// (Plan.refused), so finding nothing doesn't mean there is nothing.
+func countedMoveRule(r countedRule, i int) moveRule {
+	refused := func(p *Plan, sources []*Candidate) string {
+		need := r.need(p.facts, sources)
+		if key, left, ok := p.counts[i].covers(need, nil); !ok {
+			p.refused = true
+			return r.refusal(p.facts, key, left, need[key])
 		}
-		need := r.need(f, sources)
-		if key, left, ok := counts[i].covers(need, in); !ok {
-			return r.refusal(f, key, left, need[key])
-		}
+		return ""
 	}
-	return ""
-}
-
-// charge takes what a move with facts f removing sources needs from counts, one per rule.
-func charge(rules []countedRule, counts []tally, f Facts, sources []*Candidate) {
-	for i, r := range rules {
-		counts[i].charge(r.need(f, sources))
-	}
-}
-
-// needsCount reports whether a move with facts f removing sources needs anything of a counted rule.
-func needsCount(f Facts, sources []*Candidate) bool {
-	return lo.SomeBy(countedRules, func(r countedRule) bool { return len(r.need(f, sources)) > 0 })
-}
-
-// countCheck is a counted rule's check before step 1: what each key has left now covers what the move needs.
-func countCheck(r countedRule) Check {
-	return Check{Name: r.name(), Run: func(ctx context.Context, rd *Reader, m *Move) error {
-		read, err := r.read(ctx, rd, m.Facts)
-		if err != nil {
-			return err
-		}
-		need := r.need(m.Facts, m.Sources())
-		if key, left, ok := read().covers(need, nil); !ok {
-			return Fail("%s", r.refusal(m.Facts, key, left, need[key]))
-		}
-		return nil
-	}}
-}
-
-// planningCounts are what each counted rule has left for planning moves with facts f: each rule's counts are read once
-// in the pass for each budget reason (planningRead), and each plan gets its own copy to charge.
-func (ps *Pass) planningCounts(ctx context.Context, f Facts) ([]tally, error) {
-	out := make([]tally, len(countedRules))
-	for i, r := range countedRules {
-		key := r.name() + "/" + string(f.Budget())
-		ps.mu.Lock()
-		t, ok := ps.counts[key]
-		ps.mu.Unlock()
-		if !ok {
-			var err error
-			if t, err = planningRead(ctx, ps, r, f); err != nil {
-				return nil, err
+	return moveRule{
+		name:    r.name(),
+		applies: hasSources,
+		check: func(ctx context.Context, rd *Reader, m *Move) error {
+			read, err := r.read(ctx, rd, m.Facts)
+			if err != nil {
+				return err
 			}
-			ps.mu.Lock()
-			ps.counts[key] = t
-			ps.mu.Unlock()
-		}
-		out[i] = t.clone()
+			need := r.need(m.Facts, m.Sources())
+			if key, left, ok := read().covers(need, nil); !ok {
+				return Fail("%s", r.refusal(m.Facts, key, left, need[key]))
+			}
+			return nil
+		},
+		read: func(ctx context.Context, ps *Pass, f Facts) error {
+			_, err := ps.planningCount(ctx, r, f)
+			return err
+		},
+		start: func(ctx context.Context, p *Plan, before []*Move) (bool, error) {
+			t, err := p.pass.planningCount(ctx, r, p.facts)
+			if err != nil {
+				return false, err
+			}
+			t = t.clone()
+			for _, b := range before {
+				t.charge(r.need(p.facts, b.Sources()))
+			}
+			if p.counts == nil {
+				p.counts = make([]tally, len(countedRules))
+			}
+			p.counts[i] = t
+			return !p.facts.Search || t.anyLeft(), nil
+		},
+		allows: func(_ context.Context, p *Plan, m *Move) bool { return refused(p, m.Sources()) == "" },
+		judge: func(ctx context.Context, p *Plan, m *Move, _ bool) bool {
+			if why := refused(p, m.Sources()); why != "" {
+				log.FromContext(ctx).V(1).Info("not proposing a move, the budget left in the pass doesn't cover it", "move", m.String(), "reason", why)
+				return false
+			}
+			return true
+		},
+		took: func(p *Plan, m *Move) { p.counts[i].charge(r.need(p.facts, m.Sources())) },
 	}
-	return out, nil
+}
+
+// Covered returns, in order, the candidates the budget (and every counted rule) left in the pass covers together: each
+// is kept if it is covered with those kept before it. It takes nothing from the budget. Leaving one out is a refusal
+// for budget.
+func (p *Plan) Covered(_ context.Context, cs []*Candidate) []*Candidate {
+	left := lo.Map(p.counts, func(t tally, _ int) tally { return t.clone() })
+	out := lo.Filter(cs, func(c *Candidate, _ int) bool {
+		for i, r := range countedRules {
+			if _, _, ok := left[i].covers(r.need(p.facts, []*Candidate{c}), nil); !ok {
+				return false
+			}
+		}
+		for i, r := range countedRules {
+			left[i].charge(r.need(p.facts, []*Candidate{c}))
+		}
+		return true
+	})
+	if len(out) < len(cs) {
+		p.refused = true
+	}
+	return out
+}
+
+// countedAdmission holds the moves executing together to the counted rules before step 1: a move is admitted when
+// every counted rule has left what it needs after what the executing moves and the moves ranked ahead of it still
+// awaiting admission need (holders). Sources of every reason count against a NodePool's budget, as a node marked for
+// deletion counts against every reason's budget.
+//
+// A rule's counts are read under the executor's lock (countedRule.read), in the same step as the executing moves are
+// counted: a move marks its sources before it releases (under the lock), so every executing move is counted either as
+// marked or as executing, never neither. What may call the API server (listing NodePools) is read before the lock.
+//
+// If a key of a rule is used up and no executing or higher-ranked awaiting move holds any of it, the move is admitted
+// anyway, and the rule's check stops it.
+type countedAdmission struct{ e *Executor }
+
+func newCountedAdmission(e *Executor) any { return countedAdmission{e: e} }
+
+func (c countedAdmission) admit(ctx context.Context, m *Move, s Step) (admission, error) {
+	if s != Step1 {
+		return nil, nil
+	}
+	needs := lo.Map(countedRules, func(r countedRule, _ int) map[string]int { return r.need(m.Facts, m.Sources()) })
+	reads := make([]func() tally, len(countedRules))
+	reading := false
+	for i, r := range countedRules {
+		if len(needs[i]) == 0 {
+			continue
+		}
+		read, err := r.read(ctx, c.e.base, m.Facts)
+		if err != nil {
+			return nil, err
+		}
+		reads[i], reading = read, true
+	}
+	if !reading {
+		return nil, nil
+	}
+	return func() (bool, func()) {
+		holders := append(lo.Values(c.e.inflight), c.e.aheadOf(m)...)
+		for i, r := range countedRules {
+			if reads[i] == nil {
+				continue
+			}
+			left, held := reads[i](), sets.New[string]()
+			for _, o := range holders {
+				need := r.need(o.Facts, o.Sources())
+				left.charge(need)
+				held.Insert(lo.Keys(need)...)
+			}
+			// Only the keys another move holds can block m here; elsewhere the rule's check decides.
+			if _, _, ok := left.covers(needs[i], held); !ok {
+				return false, nil
+			}
+		}
+		return true, nil
+	}, nil
+}
+
+// planningCount is what r has left for planning moves with facts f, read once in the pass for each budget reason
+// (planningRead); a plan copies it to charge.
+func (ps *Pass) planningCount(ctx context.Context, r countedRule, f Facts) (tally, error) {
+	key := r.name() + "/" + string(f.Budget())
+	ps.mu.Lock()
+	t, ok := ps.counts[key]
+	ps.mu.Unlock()
+	if ok {
+		return t, nil
+	}
+	t, err := planningRead(ctx, ps, r, f)
+	if err != nil {
+		return tally{}, err
+	}
+	ps.mu.Lock()
+	ps.counts[key] = t
+	ps.mu.Unlock()
+	return t, nil
 }
 
 // planningReader is a counted rule that reads its counts for planning in its own way, to report what it read: the
@@ -168,6 +256,11 @@ func (t tally) charge(need map[string]int) {
 	for k, n := range need {
 		t.left[k] = max(t.of(k)-n, 0)
 	}
+}
+
+// anyLeft reports whether any key has something left.
+func (t tally) anyLeft() bool {
+	return t.rest > 0 || lo.SomeBy(lo.Values(t.left), func(n int) bool { return n > 0 })
 }
 
 // clone is a copy of t that charge can change.

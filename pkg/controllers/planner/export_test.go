@@ -48,9 +48,10 @@ const CheckGroup = "group"
 // WithGroupCap registers, until the returned function is called, a counted rule that lets at most limit nodes with
 // the same value of label be marked for deletion at a time, counting nodes Karpenter didn't mark too.
 func WithGroupCap(label string, limit int) (unregister func()) {
-	saved := countedRules
+	saved, savedRules := countedRules, moveRules
 	countedRules = append(append([]countedRule(nil), countedRules...), groupCap{label: label, limit: limit})
-	return func() { countedRules = saved }
+	moveRules = buildMoveRules()
+	return func() { countedRules, moveRules = saved, savedRules }
 }
 
 type groupCap struct {

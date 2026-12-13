@@ -17,9 +17,7 @@ limitations under the License.
 package planner
 
 import (
-	"encoding/binary"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -176,39 +174,11 @@ type Move struct {
 	mu sync.Mutex
 	// claimed are existing nodes a passing destinations check placed the move's pods on.
 	claimed sets.Set[string]
-	// pdbs are the PodDisruptionBudgets of the pods the move evicts, by namespace/name, read when the executor admitted
-	// its drain (Executor.admitDrain), and not changed after.
-	pdbs sets.Set[string]
 	// progress is how far steps 2 and 3 have got (steps.go).
 	progress progress
 	// record is where the last simulation for the move placed its pods, for the next destinations check to replay.
 	record *placementRecord
 }
-
-// simulationSettings are the settings the move's pods are simulated with.
-func (m *Move) simulationSettings() settings {
-	if m.settings != nil {
-		return *m.settings
-	}
-	// The ID is random, so it gives the move a random tie order of its own that every check of the move shares.
-	return settingsFor(m.Facts, binary.BigEndian.Uint64(m.ID[:8]))
-}
-
-func (m *Move) placementRecord() *placementRecord {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.record
-}
-
-// setRecord keeps a simulation's record for the next destinations check.
-func (m *Move) setRecord(r *placementRecord) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.record = r
-}
-
-// ForgetPlacementRecord drops the move's record, so that its next destinations check simulates afresh. Tests call it.
-func (m *Move) ForgetPlacementRecord() { m.setRecord(nil) }
 
 // Delete is a move that removes sources: it closes and removes each, and unbinds the pods that would move, with no
 // destination planned. It is the move for sources with no pods to move; for sources with pods, a simulation's move
@@ -440,11 +410,6 @@ func (m *Move) pendingPods() sets.Set[types.UID] {
 	return out
 }
 
-// placesPendingPods reports whether the move binds at least one pending pod.
-func (m *Move) placesPendingPods() bool {
-	return lo.ContainsBy(m.Actions, func(a Action) bool { return a.Kind == BindPod && a.Pending })
-}
-
 // Decision is what the move does to its sources.
 func (m *Move) Decision() Decision {
 	sources, launches := len(m.Sources()), len(m.Launches())
@@ -470,11 +435,6 @@ func (m *Move) Savings() float64 {
 		return 0
 	}
 	return SumPrice(m.Sources()) - lo.SumBy(m.Launches(), func(l *Launch) float64 { return CheapestLaunchPrice(l.NodeClaim) })
-}
-
-// disruptionCost sums the sources' RescheduleDisruptionCost.
-func (m *Move) disruptionCost() float64 {
-	return lo.SumBy(m.Sources(), func(c *Candidate) float64 { return c.RescheduleDisruptionCost })
 }
 
 // SumPrice sums the hourly price of candidates.
@@ -511,33 +471,6 @@ func (m *Move) stringForNode(c *Candidate) string {
 	return m.String()
 }
 
-// SameAs reports whether o makes the same changes as m, whichever method made each: the same sources, the same
-// launches (NodePool, requirements and instance types) and refills, terminate-first or not, and the same pods bound
-// and unbound to the same nodes.
-func (m *Move) SameAs(o *Move) bool {
-	return m.changes() == o.changes()
-}
-
-// changes describes the changes a move makes, for SameAs: its sources and pod actions sorted, its launches in order
-// (a pod's new node is its launch's index).
-func (m *Move) changes() string {
-	sources := lo.Map(m.Sources(), func(c *Candidate, _ int) string { return c.Key() })
-	launches := lo.Map(m.Launches(), func(l *Launch, _ int) string {
-		its := lo.Map(l.InstanceTypeOptions, func(it *cloudprovider.InstanceType, _ int) string { return it.Name })
-		slices.Sort(its)
-		return l.NodePoolName + "{" + l.Requirements.String() + "}" + strings.Join(its, ",")
-	})
-	var pods []string
-	for _, a := range m.Actions {
-		if a.Pod != nil {
-			pods = append(pods, string(a.Kind)+":"+string(a.Pod.UID)+">"+a.Node)
-		}
-	}
-	slices.Sort(sources)
-	slices.Sort(pods)
-	return fmt.Sprintf("%v|%v|%d|%s|%v", sources, launches, len(m.Refills), m.TerminateFirst, pods)
-}
-
 // Footprint is everything a move touches that another move could also touch, derived from its actions.
 type Footprint struct {
 	// Sources are the keys of the nodes the move closes.
@@ -547,25 +480,17 @@ type Footprint struct {
 	Destinations sets.Set[string]
 	// Pods are the UIDs of the pods the move binds or unbinds.
 	Pods sets.Set[types.UID]
-	// Limits are the NodePools the move adds nodes to and whose limits it rechecks: a move with sources and launches.
+	// Limits are the NodePools whose limits the move rechecks, which it holds through step 1 (limitsHeld).
 	Limits sets.Set[string]
-	// PDBs are the PodDisruptionBudgets of the pods the move evicts, by namespace/name. They are read when the move's
-	// drain is admitted, so they are empty until then.
-	PDBs sets.Set[string]
 }
 
 // Footprint is the move's footprint.
 func (m *Move) Footprint() Footprint {
-	f := Footprint{Sources: sets.New[string](), Destinations: sets.New[string](), Pods: sets.New[types.UID](), Limits: sets.New[string]()}
-	rechecksLimits := len(m.Sources()) > 0
+	f := Footprint{Sources: sets.New[string](), Destinations: sets.New[string](), Pods: sets.New[types.UID](), Limits: limitsHeld(m)}
 	for _, a := range m.Actions {
 		switch a.Kind {
 		case CloseNode, RemoveNode, RebootNode:
 			f.Sources.Insert(a.Source.Key())
-		case AddNode:
-			if rechecksLimits {
-				f.Limits.Insert(a.Launch.NodePoolName)
-			}
 		case BindPod:
 			f.Pods.Insert(a.Pod.UID)
 			if !IsNewNode(a.Node) {
@@ -578,18 +503,7 @@ func (m *Move) Footprint() Footprint {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	f.Destinations = f.Destinations.Union(m.claimed)
-	f.PDBs = m.pdbs // set once, never changed
 	return f
-}
-
-// claim adds existing nodes a destinations check placed the move's pods on to its footprint.
-func (m *Move) claim(nodes sets.Set[string]) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.claimed == nil {
-		m.claimed = sets.New[string]()
-	}
-	m.claimed = m.claimed.Union(nodes)
 }
 
 // nodes is every existing node the footprint touches.
@@ -599,10 +513,6 @@ func (f Footprint) nodes() sets.Set[string] { return f.Sources.Union(f.Destinati
 func (f Footprint) sharesNodesOrPods(o Footprint) bool {
 	return f.nodes().Intersection(o.nodes()).Len() > 0 || f.Pods.Intersection(o.Pods).Len() > 0
 }
-
-// sharesLimits reports whether two moves add nodes under the same NodePool's limits and recheck them: they can both
-// run, but not at the same time.
-func (f Footprint) sharesLimits(o Footprint) bool { return f.Limits.Intersection(o.Limits).Len() > 0 }
 
 // overlaps reports whether two moves must not run step 1 in parallel. Budgets are counted, not part of it.
 func (f Footprint) overlaps(o Footprint) bool { return f.sharesNodesOrPods(o) || f.sharesLimits(o) }

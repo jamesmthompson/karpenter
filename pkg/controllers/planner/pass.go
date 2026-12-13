@@ -18,10 +18,7 @@ package planner
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -30,7 +27,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
 	disruptionmetrics "sigs.k8s.io/karpenter/pkg/controllers/disruption/metrics"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
@@ -72,9 +68,9 @@ type Pass struct {
 	mu       sync.Mutex
 	deadline time.Time
 	listings map[Class]*classListing
-	// counts are each counted rule's counts for each budget reason, read once in the pass (planningCounts): before the
-	// first round executes, so cluster state doesn't count the first round's sources as disrupting when the second
-	// round charges them again.
+	// counts are each counted rule's counts for each budget reason, read once in the pass (planningCount): before the
+	// first round executes (moveRule.read), so cluster state doesn't count the first round's sources as disrupting when
+	// the second round charges them again.
 	counts map[string]tally
 	// stoppedIn are the Search methods (Facts.Metric) the time budget stopped partway, and notReached those it ran
 	// out before, in order.
@@ -166,20 +162,24 @@ func (ps *Pass) generate(ctx context.Context, m Method, before []*Move, holding 
 		}
 		p.state.startSweep(at)
 	}
-	counts, err := ps.planningCounts(ctx, facts)
-	if err != nil {
-		return p, err
+	// The rules start the plan against the moves before it; a rule may keep the method from generating (moveRule.start:
+	// a Search method when no NodePool has budget left for it).
+	for _, r := range moveRules {
+		if r.start == nil {
+			continue
+		}
+		generate, err := r.start(ctx, p, before)
+		if err != nil {
+			return p, err
+		}
+		if !generate {
+			countf("generation-skipped/%s", facts.Metric)
+			return p, nil
+		}
 	}
-	p.rules, p.counts = countedRules, counts
 	planned := sets.New[string]()
 	for _, b := range before {
-		charge(p.rules, p.counts, facts, b.Sources())
 		planned.Insert(lo.Map(b.Sources(), func(c *Candidate, _ int) string { return c.Key() })...)
-	}
-	// A Search method doesn't generate when no NodePool has budget left for it.
-	if facts.Search && !lo.SomeBy(lo.Values(p.budgetLeft()), func(n int) bool { return n > 0 }) {
-		countf("generation-skipped/%s", facts.Metric)
-		return p, nil
 	}
 	all, err := ps.candidates(ctx, facts.Class)
 	if err != nil {
@@ -224,97 +224,6 @@ func (ps *Pass) candidates(ctx context.Context, class Class) ([]*Candidate, erro
 	return l.candidates, l.err
 }
 
-// planningBudgets are what the budgets for the method's budget reason have left, for planning (budgetRule.planning,
-// read once in the pass for each reason): it publishes a NodePoolBlockedForDisruptionReason event for each NodePool
-// with nodes whose budget allows no disruption, and the budget metrics.
-func (ps *Pass) planningBudgets(ctx context.Context, f Facts) (Budgets, error) {
-	pools, err := ps.reader.PoolBudgets(ctx, f.Budget())
-	if err != nil {
-		return nil, fmt.Errorf("building disruption budgets, %w", err)
-	}
-	for name, b := range pools {
-		labels := map[string]string{metrics.NodePoolLabel: name, metrics.ReasonLabel: strings.ToLower(string(f.Budget()))}
-		disruptionmetrics.NodePoolAllowedDisruptions.Set(float64(b.Allowed), labels)
-		disruptionmetrics.NodePoolNodesConsumingBudgets.Set(float64(b.Busy), labels)
-		if b.Nodes != 0 && b.Allowed == 0 {
-			ps.recorder.Publish(disruptionevents.NodePoolBlockedForDisruptionReason(b.NodePool, f.Budget()))
-		}
-	}
-	return lo.MapValues(pools, func(b PoolBudget, _ string) int { return b.Left() }), nil
-}
-
-// Rounds are a pass's methods, in the order they generate. The first round's moves start executing as soon as the
-// round is generated; the second round generates meanwhile, against the budget and nodes the first round leaves.
-type Rounds struct {
-	First, Second []Method
-}
-
-// Run runs a pass: it generates the first round, has exec execute it, generates the second round meanwhile (its
-// methods at once if opts.ParallelGeneration) and executes it once the first round's moves have started. The Search
-// methods share opts.ConsolidationTimeBudget, from when the first of them starts. A move of the second round that
-// shares a node or pod with one of the first is deferred. It logs the pass and returns what became of every move.
-func (ps *Pass) Run(ctx context.Context, exec *Executor, rounds Rounds, opts Options) (Result, error) {
-	start := ps.reader.Clock.Now()
-	var counts []string
-	add := func(p *Plan, plan []*Move) []*Move {
-		if n := len(p.Moves()); n > 0 {
-			counts = append(counts, fmt.Sprintf("%s%s:%d", p.facts.Metric, p.facts.Reason, n))
-		}
-		return append(plan, p.Moves()...)
-	}
-	// The first round's methods that aren't Search methods generate each on its own: where two of their moves share a
-	// node, ranking decides which runs, not the order they generate in. Its Search methods (emptiness) generate after
-	// them, against the budget and nodes their moves take.
-	var first []*Move
-	search, others := lo.FilterReject(rounds.First, func(m Method, _ int) bool { return m.Facts().Search })
-	for _, m := range others {
-		p, err := ps.Generate(ctx, m, nil)
-		if err != nil {
-			return Result{}, err
-		}
-		first = add(p, first)
-	}
-	for _, m := range search {
-		ps.startTimeBudgetFor(m, opts)
-		p, err := ps.Generate(ctx, m, first)
-		if err != nil {
-			return Result{}, err
-		}
-		first = add(p, first)
-	}
-	// What the first round takes is read before it executes, since executing a move rewrites it: its sources (for the
-	// second round's budget and candidates) and footprints. So are the second round's budgets.
-	before := lo.Map(first, func(m *Move, _ int) *Move { return &Move{Facts: m.Facts, Actions: slices.Clone(m.Actions)} })
-	footprints := lo.Map(first, func(m *Move, _ int) Footprint { return m.Footprint() })
-	for _, m := range rounds.Second {
-		if _, err := ps.planningCounts(ctx, m.Facts()); err != nil {
-			return Result{}, err
-		}
-	}
-	ranked := exec.ranked(first)
-	executed := make(chan Result, 1)
-	go func() { executed <- ranked.execute(ctx) }()
-	second, err := ps.generateTogether(ctx, rounds.Second, before, opts)
-	if err != nil {
-		<-executed
-		return Result{}, err
-	}
-	var all []*Move
-	all = append(all, first...)
-	for _, p := range second {
-		all = add(p, all)
-	}
-	res := Result{}
-	if moves := all[len(first):]; len(moves) > 0 {
-		res = exec.Execute(ctx, moves, footprints...)
-	}
-	res = res.merge(<-executed)
-	if len(all) > 0 {
-		ps.log(ctx, counts, len(all), res, start)
-	}
-	return res, nil
-}
-
 // startTimeBudgetFor starts the Search methods' time budget as the first of them starts.
 func (ps *Pass) startTimeBudgetFor(m Method, opts Options) {
 	if !m.Facts().Search || opts.ConsolidationTimeBudget <= 0 {
@@ -325,65 +234,6 @@ func (ps *Pass) startTimeBudgetFor(m Method, opts Options) {
 	ps.mu.Unlock()
 	if !started {
 		ps.StartTimeBudget(opts.ConsolidationTimeBudget)
-	}
-}
-
-// generateTogether generates the second round's plans, each against the moves before. The methods start together, so
-// they share one fresh listing of each class's candidates, taken by the first that needs it. They plan independently,
-// so two can make the identical move: the plans keep it once, in the method that comes first in methods (dedupe).
-func (ps *Pass) generateTogether(ctx context.Context, methods []Method, before []*Move, opts Options) ([]*Plan, error) {
-	ps.mu.Lock()
-	ps.listings = map[Class]*classListing{}
-	ps.mu.Unlock()
-	for _, m := range methods {
-		ps.startTimeBudgetFor(m, opts)
-	}
-	plans, errs := make([]*Plan, len(methods)), make([]error, len(methods))
-	// One after another, the methods the time budget didn't reach last time go first, then those it stopped, so that
-	// one that spends the budget every pass doesn't keep those after it from ever generating.
-	order := lo.Range(len(methods))
-	sort.SliceStable(order, func(a, b int) bool {
-		return ps.memory.state(methods[order[a]]).behind > ps.memory.state(methods[order[b]]).behind
-	})
-	var wg sync.WaitGroup
-	for _, i := range order {
-		m := methods[i]
-		if !opts.ParallelGeneration {
-			plans[i], errs[i] = ps.generate(ctx, m, before, true)
-			continue
-		}
-		wg.Go(func() { plans[i], errs[i] = ps.generate(ctx, m, before, true) })
-	}
-	wg.Wait()
-	dedupe(ctx, plans)
-	return plans, errors.Join(errs...)
-}
-
-// dedupe drops from each plan, in order, the moves identical to a move a plan before it kept (Move.SameAs), so the
-// first method to make a move makes it, and its label and planning metrics count it once. It then publishes what
-// each plan held back for the moves it kept and for the moves it judged but didn't take.
-func dedupe(ctx context.Context, plans []*Plan) {
-	var kept []*Move
-	for _, p := range plans {
-		if p == nil {
-			continue
-		}
-		dropped := map[*Move]bool{}
-		p.moves = lo.Filter(p.moves, func(m *Move, _ int) bool {
-			if first, ok := lo.Find(kept, m.SameAs); ok {
-				log.FromContext(ctx).V(1).Info("dropping a move identical to one an earlier method made", "move", m.String(), "kept", first.String())
-				dropped[m] = true
-				return false
-			}
-			return true
-		})
-		kept = append(kept, p.moves...)
-		for _, h := range p.held {
-			if !dropped[h.move] {
-				h.publish()
-			}
-		}
-		p.held, p.holding = nil, false
 	}
 }
 

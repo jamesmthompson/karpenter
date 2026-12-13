@@ -25,7 +25,6 @@ import (
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -91,9 +90,6 @@ func (c *Candidate) PodRequests() corev1.ResourceList {
 // IsEmpty reports that no pod would move.
 func (c *Candidate) IsEmpty() bool { return len(c.reschedulablePods) == 0 }
 
-// HasPodBlockers reports that a repair candidate's pods block eviction.
-func (c *Candidate) HasPodBlockers() bool { return c.podBlockers }
-
 // OwnedByStaticNodePool reports that the node's NodePool is static (has replicas).
 func (c *Candidate) OwnedByStaticNodePool() bool { return c.NodePool.Spec.Replicas != nil }
 
@@ -130,9 +126,9 @@ type Reader struct {
 	Clients
 	// busy names the nodes no method may take; nil names none.
 	busy Busy
-	// launched counts the NodeClaims moves created that cluster state doesn't count against limits yet; nil counts
-	// none.
-	launched Launched
+	// exec is the executor whose rules the reader's checks read through (the NodeClaims its moves launched, the
+	// destinations' claims); nil reads none.
+	exec *Executor
 	// recorder publishes what candidacy finds (DisruptionBlocked, InvalidDoNotDisruptAnnotation) for a planning
 	// reader; a reader for checks discards it, since rechecking a move is not planning it.
 	recorder events.Recorder
@@ -140,8 +136,6 @@ type Reader struct {
 	// step 3 is about to remove.
 	step     Step
 	removing *Candidate
-	// claims serializes destinations checks' claims (the executor); nil outside it.
-	claims claimer
 	// dry marks a reader shadow mode reruns a check with: the check claims nothing and records nothing in the move.
 	dry bool
 }
@@ -152,15 +146,9 @@ type Busy interface {
 	Busy(key string) bool
 }
 
-// Launched is what NodeClaims moves created add to a NodePool's resources that cluster state doesn't count yet: the
-// executor's share of the limits two moves check.
-type Launched interface {
-	Usage(cluster *state.Cluster, pool string) corev1.ResourceList
-}
-
-// NewReader returns a reader of the cluster.
-func NewReader(c Clients, busy Busy, launched Launched) *Reader {
-	return &Reader{Clients: c, busy: busy, launched: launched, recorder: discardEvents{}, step: Step1}
+// NewReader returns a reader of the cluster, whose checks read through exec's rules (nil: none).
+func NewReader(c Clients, busy Busy, exec *Executor) *Reader {
+	return &Reader{Clients: c, busy: busy, exec: exec, recorder: discardEvents{}, step: Step1}
 }
 
 // Planning returns a reader that publishes what candidacy finds.
@@ -168,28 +156,6 @@ func (r *Reader) Planning(recorder events.Recorder) *Reader {
 	p := *r
 	p.recorder = recorder
 	return &p
-}
-
-// Before returns a reader for the checks before step s; for step 3, src is the source about to be removed.
-func (r *Reader) Before(s Step, src *Candidate) *Reader {
-	b := *r
-	b.step, b.removing = s, src
-	return &b
-}
-
-// Step is the step the checks reading through the reader run before: Step1 at planning.
-func (r *Reader) Step() Step { return r.step }
-
-// Removing is the source step 3 is about to remove, or nil before any other step.
-func (r *Reader) Removing() *Candidate { return r.removing }
-
-// poolUsage returns a NodePool's resources, with what launched adds, and the nodes counting against its node limit.
-func (r *Reader) poolUsage(pool string) (corev1.ResourceList, int64) {
-	usage := r.Cluster.NodePoolResourcesFor(pool)
-	if r.launched != nil {
-		usage = r.launched.Usage(r.Cluster, pool)
-	}
-	return usage, r.Cluster.NodePoolState.UsedNodeCount(pool)
 }
 
 // Now is the reader's clock.
@@ -250,15 +216,6 @@ func (r *Reader) NodeClaim(ctx context.Context, name string) (*v1.NodeClaim, err
 	return nc, nil
 }
 
-// PDBs returns the PodDisruptionBudgets' limits.
-func (r *Reader) PDBs(ctx context.Context) (pdb.Limits, error) {
-	limits, err := pdb.NewLimits(ctx, r.KubeClient)
-	if err != nil {
-		return nil, fmt.Errorf("tracking PodDisruptionBudgets, %w", err)
-	}
-	return limits, nil
-}
-
 // listing is what deciding candidacy reads besides the nodes, read once so that a listing describes one moment: the
 // NodePools, their instance types, the PDBs, and the time.
 type listing struct {
@@ -316,14 +273,8 @@ func (r *Reader) candidate(ctx context.Context, sn *state.StateNode, class Class
 	if class == Repair && sn.NodeClaim != nil && sn.Labels()[v1.NodePoolLabelKey] == "" {
 		return nil, blocked("repair requires a NodePool to construct and budget a safe replacement")
 	}
-	if err := sn.ValidateNodeDisruptable(in.clock); err != nil {
-		// Repair is not discretionary: neither do-not-disrupt nor a node that never initializes strands a broken node.
-		if class == Repair {
-			err = state.IgnoreNodeUninitializedError(state.IgnoreNodeDoNotDisruptError(err))
-		}
-		if err != nil {
-			return nil, blocked(pretty.Sentence(err.Error()))
-		}
+	if err := nodeBlocks(class, sn, in.clock); err != nil {
+		return nil, blocked(pretty.Sentence(err.Error()))
 	}
 	poolName := sn.Labels()[v1.NodePoolLabelKey]
 	np, its := in.pools[poolName], in.instanceTypes[poolName]
@@ -331,21 +282,9 @@ func (r *Reader) candidate(ctx context.Context, sn *state.StateNode, class Class
 		return nil, blocked(fmt.Sprintf("NodePool not found (NodePool=%s)", poolName))
 	}
 	instanceType := its[sn.Labels()[corev1.LabelInstanceTypeStable]]
-	pods, err := sn.ValidatePodsDisruptable(ctx, r.KubeClient, in.pdbs, in.clock, r.recorder)
-	podBlockers := false
+	pods, podBlockers, err := r.podsOf(ctx, sn, class, in)
 	if err != nil {
-		verdict := err
-		switch {
-		case class == Repair:
-			// Repair resolves its drain bound later; it rejects a blocked candidate that has none.
-			verdict = state.IgnorePodBlockEvictionError(err)
-			podBlockers = verdict == nil
-		case class == Eventual && sn.NodeClaim.Spec.TerminationGracePeriod != nil:
-			verdict = state.IgnorePodBlockEvictionError(err)
-		}
-		if verdict != nil {
-			return nil, blocked(pretty.Sentence(err.Error()))
-		}
+		return nil, blocked(pretty.Sentence(err.Error()))
 	}
 	reschedulable := lo.Filter(pods, func(p *corev1.Pod, _ int) bool { return podutils.IsReschedulable(p) })
 	price, _ := cloudprovider.PriceNodeClaim(ctx, sn.NodeClaim, instanceType)
@@ -378,61 +317,6 @@ func (r *Reader) Candidates(ctx context.Context, class Class) ([]*Candidate, err
 		}
 	}
 	return out, nil
-}
-
-// Sources returns the current candidate of each of a move's sources, in order, or a Failure saying why the first
-// that no longer is one isn't. Like a listing, it reads the NodePools, PDBs and time once for all of them.
-func (r *Reader) Sources(ctx context.Context, sources []*Candidate, class Class) ([]*Candidate, error) {
-	in, err := r.listing(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return r.sourcesIn(ctx, sources, class, in)
-}
-
-// sourcesIn is Sources against a listing already read.
-func (r *Reader) sourcesIn(ctx context.Context, sources []*Candidate, class Class, in *listing) ([]*Candidate, error) {
-	out := make([]*Candidate, 0, len(sources))
-	for _, src := range sources {
-		sn := r.Node(src.Key())
-		if sn == nil {
-			return nil, Fail("node %s no longer exists", src.Key())
-		}
-		c, why := r.candidate(ctx, sn, class, in)
-		if c == nil {
-			return nil, Fail("%s", why)
-		}
-		out = append(out, c)
-	}
-	return out, nil
-}
-
-// totals returns the Balanced score's denominators for each NodePool in pools (every NodePool if none is given) with
-// the Balanced policy: its total cost and disruption cost, over all its nodes, each node's graceful candidate where it
-// has one. This is the one way planning and the balanced check read them. It publishes nothing.
-func (r *Reader) totals(ctx context.Context, pools ...string) (map[string]nodePoolTotals, error) {
-	in, err := r.listing(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return r.totalsIn(ctx, in, pools...), nil
-}
-
-// totalsIn is Totals against a listing already read.
-func (r *Reader) totalsIn(ctx context.Context, in *listing, pools ...string) map[string]nodePoolTotals {
-	listed := sets.New(pools...)
-	balanced := func(pool string) bool {
-		np, ok := in.pools[pool]
-		return (len(pools) == 0 || listed.Has(pool)) && ok && np.Spec.Disruption.ConsolidationPolicy.IsBalanced()
-	}
-	nodes := lo.Filter(r.nodes(), func(n *state.StateNode, _ int) bool { return balanced(n.Labels()[v1.NodePoolLabelKey]) })
-	quiet := *r
-	quiet.recorder = discardEvents{}
-	candidates := lo.FilterMap(nodes, func(sn *state.StateNode, _ int) (*Candidate, bool) {
-		c, _ := quiet.candidate(ctx, sn, Graceful, in)
-		return c, c != nil
-	})
-	return poolTotals(candidates, nodes, r.ClusterCost)
 }
 
 // discardEvents is the recorder of a reader for checks.

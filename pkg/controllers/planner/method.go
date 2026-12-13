@@ -68,14 +68,6 @@ type Facts struct {
 	Checks []Check
 }
 
-// Budget is the reason whose NodePool budgets the moves count against.
-func (f Facts) Budget() v1.DisruptionReason {
-	if f.BudgetReason != "" {
-		return f.BudgetReason
-	}
-	return f.Reason
-}
-
 // Method is a way of disrupting nodes: emptiness, a consolidation, drift, repair. It says which nodes are its
 // candidates and generates moves for them; the framework does the rest.
 type Method interface {
