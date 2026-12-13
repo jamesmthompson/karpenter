@@ -98,6 +98,14 @@ func (r *Reader) Planning(recorder events.Recorder) *Reader {
 	return &p
 }
 
+// movesInFlight are the moves in flight, when the reader's busy nodes are the steps' (*Steps); otherwise none.
+func (r *Reader) movesInFlight() []*Move {
+	if s, ok := r.busy.(*Steps); ok && s != nil {
+		return s.Moves()
+	}
+	return nil
+}
+
 // Now is the reader's clock.
 func (r *Reader) Now() time.Time { return r.Clock.Now() }
 

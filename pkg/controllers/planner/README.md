@@ -17,7 +17,10 @@ the disruption methods are written against; nothing in it names a method. The me
   list.
 - **Steps** (`steps.go`): step 1 closes the sources, creates the launches, marks the sources deleting and nominates
   destinations; step 2 waits for the launches and drains each source; step 3 removes each source once empty. A stop
-  reopens every source not yet removed. `resume.go` picks up drains a restart interrupted.
+  reopens every source not yet removed. `resume.go` picks up drains a restart interrupted. The checks before step 2
+  stop a move whose pods have nowhere to go, with one exception, as mainline: if only pods that aren't the move's
+  took room on the nodes its launches became, it drains, and provisioning launches for its pods left over
+  (`launchesTaken`, `destinations.go`).
 - **Plan and pass** (`plan.go`, `pass.go`): a pass is one run of the disruption controller. Methods generate in two
   rounds (`Rounds`, listed in `disruption/methods.go`). In the first round (repair or legacy repair, static drift,
   drift, emptiness) the methods that aren't Search methods generate each on its own, so where two of their moves
@@ -36,7 +39,10 @@ the disruption methods are written against; nothing in it names a method. The me
   drain's deadline deletes the pod.
 - **Provisioning as a move** (`provisioning.go`): each provisioner batch is a move of add-node and bind-pod actions
   with no sources, so no checks and nothing to undo; the executor starts it at once. Provisioning and disruption
-  share one executor.
+  share one executor. Provisioning's simulation counts the pods of deleting nodes through the planner
+  (`DeletingPods`): with the pods that can be evicted now, as upstream, the blocked pods a move in flight planned room
+  for on its sources (`deletingPods`, `blocked.go`). So other pending pods aren't counted onto the room a move's
+  launches hold for them.
 
 ## Writing a method
 
@@ -201,6 +207,7 @@ formula.
 | NodePool limits | `launchesWithinLimits` (`limits.go`), on `provisioning.LimitsAllow` | `limitsRule`: `Plan.Add`, the limits check; provisioning's `Create` calls `LimitsAllow` |
 | Drains under a PodDisruptionBudget up to what it allows | `pdbDrains.admit` (`blocked.go`) | step 2 (`drainAndRemove`, through `Executor.admitted`), before its checks |
 | What a pod that blocks eviction (do-not-disrupt, a PDB allowing none) does to each class | `nodeBlocks`, `podsOf`, `blockedRoom` (`blocked.go`) | candidacy, every simulation, the empty check (`evictable`) and the drain (`neverEmpties`) |
+| Which pods of deleting nodes a simulation finds room for | `deletingPods` (`blocked.go`), with the rooms of the moves in flight (`roomsInFlight`) | every planner simulation (`Reader.simulate`) and provisioning's (`Provisioner.Simulate`, through `DeletingPods`) |
 | A method's own rule | its `Check.Run` | `Plan.Allows` and `Plan.Add` at planning, and before the steps the check lists |
 | consolidateAfter, the consolidation candidate rule | `underutilized` (`disruption/consolidation.go`) | `ShouldDisrupt` of single-node, multi-node and pair consolidation, so the sources check too |
 | What a move's launches may cost: a cap, cheaper than the sources, the spot rules (spot to spot, pinning to spot) | `priceRule.narrow` (`capLaunches`, `cheaperLaunch`) and `typeFits`, in `Price`s (`launchprice.go`) | `Simulation.Move` narrows; `Plan.Add` and the launch-price check before step 1 judge (with `RecheckPrices`, `launchesWithinNow` narrows again at the prices then); pair consolidation's estimate (`CheaperOptions`, `CheaperPrice`, `CheaperBound`) |

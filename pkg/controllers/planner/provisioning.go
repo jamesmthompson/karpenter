@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
+	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
 )
 
@@ -78,4 +79,11 @@ func provisioningMove(results pscheduling.Results) *Move {
 	}
 	m.Actions = append(m.Actions, bindActions(results, placed)...)
 	return m
+}
+
+// DeletingPods are the pods of the deleting nodes the provisioner's simulation finds room for (deletingPods), with the
+// rooms of the moves in flight.
+func (p *provisioningPlanner) DeletingPods(ctx context.Context, deleting state.StateNodes, recorder events.Recorder) ([]*corev1.Pod, error) {
+	steps := p.executor.steps
+	return deletingPods(ctx, steps.Clients, recorder, deleting, roomsInFlight(steps.Moves()))
 }

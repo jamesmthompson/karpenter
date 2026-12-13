@@ -278,6 +278,31 @@ var _ = Describe("Moves whose pods share a PodDisruptionBudget", func() {
 				Expect(drainStarted(m.Sources()[0].NodeClaim)).To(BeTrue())
 			}
 		})
+		It("keeps a move's launch in flight for its blocked pod: provisioning launches for another pending pod (driftblock)", func() {
+			pdbAllowing("blocked", 0)
+			blocked := podOn(nodes[0], "blocked")
+			// The other nodes have no room for a 1.5-cpu pod.
+			podOn(nodes[1], "")
+			podOn(nodes[2], "")
+			m := replace(nodes[0])
+			Expect(disruptionController.Executor().Execute(ctx, []*planner.Move{m}).Started).To(HaveLen(1))
+			// The replacement launched and hasn't registered: provisioning sees it in flight.
+			Expect(m.Launches()).To(HaveLen(1))
+			nc := &v1.NodeClaim{}
+			Expect(env.Client.Get(ctx, client.ObjectKey{Name: m.Launches()[0].Name}, nc)).To(Succeed())
+			nc, err := ExpectNodeClaimDeployedNoNode(ctx, env.Client, cloudProvider, nc)
+			Expect(err).ToNot(HaveOccurred())
+			cluster.UpdateNodeClaim(nc)
+			// The PDB keeps the source's pod from being evicted now, but the move's drain deletes it at its deadline,
+			// and the move planned its launch for it. Another pod of the Deployment is pending.
+			other := pendingPod("blocked")
+			results, err := prov.Simulate(ctx)
+			Expect(err).ToNot(HaveOccurred())
+			// The simulation may place either pod on the launch in flight; the other gets a new NodeClaim. Before, the
+			// pending pod took the launch's room and provisioning launched nothing.
+			Expect(results.NewNodeClaims).To(HaveLen(1), "provisioning launches for the pending pod")
+			Expect(results.NewNodeClaims[0].Pods).To(ConsistOf(Or(HaveField("UID", other.UID), HaveField("UID", blocked.UID))))
+		})
 		It("drains moves with a deadline side by side under a PDB that allows 1 but none now", Label("P4.4"), func() {
 			pdb := pdbFor("paced")
 			podOn(nodes[0], "paced")
@@ -288,6 +313,76 @@ var _ = Describe("Moves whose pods share a PodDisruptionBudget", func() {
 				ExpectStepReconciled(m.Sources()[0].NodeClaim)
 				Expect(drainStarted(m.Sources()[0].NodeClaim)).To(BeTrue())
 			}
+		})
+	})
+	// Pods that aren't a move's can take the room on its replacement once it is a node: kube-scheduler binds pods there
+	// as soon as it is ready. The check before step 2 then finds no room for the move's pods. As mainline, the move
+	// drains anyway when that is the only reason, and provisioning launches for its pods left over.
+	Context("pods that aren't a move's on its replacement", func() {
+		// outsidePodOn binds a pod of another Deployment, created after the move launched, to node.
+		outsidePodOn := func(node *corev1.Node) *corev1.Pod {
+			GinkgoHelper()
+			p := rsPod(test.PodOptions{
+				ObjectMeta:           metav1.ObjectMeta{Labels: map[string]string{"app": "scale-up"}},
+				ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1500m")}},
+			})
+			ExpectManualBinding(ctx, env.Client, p, node)
+			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(node))
+			ExpectPodsStateUpdated(p)
+			return p
+		}
+		// replacementOf is the node the move's one launch became.
+		replacementOf := func(m *planner.Move) *corev1.Node {
+			GinkgoHelper()
+			Expect(m.Launches()).To(HaveLen(1))
+			n := cluster.NodeByNodeClaim(m.Launches()[0].Name)
+			Expect(n).ToNot(BeNil())
+			return n.Node
+		}
+		It("drains when only those pods took the room, and provisioning launches for the pod left over (slowterm)", func() {
+			moved := podOn(nodes[0], "")
+			podOn(nodes[1], "")
+			podOn(nodes[2], "")
+			m := start(nodes[0])[0]
+			outsidePodOn(replacementOf(m))
+			ExpectStepReconciled(m.Sources()[0].NodeClaim)
+			Expect(drainStarted(m.Sources()[0].NodeClaim)).To(BeTrue(), "the move drains, as mainline would")
+			Expect(moveFor(m.Sources()[0].NodeClaim)).To(BeIdenticalTo(m))
+			Expect(evictionQueue.Has(moved)).To(BeTrue())
+
+			ExpectEvictionsCompleted(m)
+			ExpectStepsReconciled(m.Sources()[0].NodeClaim)
+			Expect(ExpectExists(ctx, env.Client, m.Sources()[0].NodeClaim).DeletionTimestamp.IsZero()).To(BeFalse(), "the move removed its source")
+			// The evicted pod's Deployment recreates it, and provisioning launches a node for it.
+			again := pendingPod("")
+			results, err := prov.Simulate(ctx)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(results.NewNodeClaims).To(HaveLen(1))
+			Expect(results.NewNodeClaims[0].Pods).To(ConsistOf(HaveField("UID", again.UID)))
+		})
+		It("still stops when a pod of the move's would fit nowhere even without those pods", Label("P3.10"), func() {
+			podOn(nodes[0], "")
+			podOn(nodes[1], "")
+			podOn(nodes[2], "")
+			m := start(nodes[0])[0]
+			outsidePodOn(replacementOf(m))
+			// A pod bound to the source before kube-scheduler saw the taint, that no node can take.
+			bindPodTo(nodes[0], map[string]string{deviceLabel: "nowhere"})
+			ExpectStepReconciled(m.Sources()[0].NodeClaim)
+			Expect(moveFor(m.Sources()[0].NodeClaim)).To(BeNil(), "the move stopped")
+			Expect(drainStarted(m.Sources()[0].NodeClaim)).To(BeFalse())
+			expectReopened(m.Sources()[0].NodeClaim, nodes[0])
+		})
+		It("still stops when no pods but the move's are on its replacement", Label("P3.10"), func() {
+			podOn(nodes[0], "")
+			podOn(nodes[1], "")
+			podOn(nodes[2], "")
+			m := start(nodes[0])[0]
+			// A second pod bound to the source before kube-scheduler saw the taint: the replacement holds one.
+			podOn(nodes[0], "")
+			ExpectStepReconciled(m.Sources()[0].NodeClaim)
+			Expect(moveFor(m.Sources()[0].NodeClaim)).To(BeNil(), "the move stopped")
+			expectReopened(m.Sources()[0].NodeClaim, nodes[0])
 		})
 	})
 	It("holds the second move after the first drain ends until the PDB allows the first move's evicted pod again", Label("P4.4"), func() {
@@ -377,4 +472,22 @@ func allow(pdb *policyv1.PodDisruptionBudget, n int32) {
 	Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(pdb), pdb)).To(Succeed())
 	pdb.Status = policyv1.PodDisruptionBudgetStatus{ObservedGeneration: pdb.Generation, DisruptionsAllowed: n, CurrentHealthy: 2, DesiredHealthy: 1, ExpectedPods: 2}
 	Expect(env.Client.Status().Update(ctx, pdb)).To(Succeed())
+}
+
+// pendingPod is a pending 1.5-cpu pod a ReplicaSet owns, labeled app (no label for "").
+func pendingPod(app string) *corev1.Pod {
+	GinkgoHelper()
+	rs := test.ReplicaSet()
+	ExpectApplied(ctx, env.Client, rs)
+	p := test.UnschedulablePod(test.PodOptions{
+		ObjectMeta: metav1.ObjectMeta{
+			Labels: lo.Ternary(app == "", nil, map[string]string{"app": app}),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: new(true), BlockOwnerDeletion: new(true),
+			}},
+		},
+		ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1500m")}},
+	})
+	ExpectApplied(ctx, env.Client, p)
+	return p
 }

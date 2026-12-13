@@ -35,6 +35,7 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
+	"sigs.k8s.io/karpenter/pkg/events"
 	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
 	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
@@ -43,7 +44,8 @@ import (
 // This file is the rule for what blocks a node's disruption: the do-not-disrupt annotation, on the node or on a pod,
 // and a PodDisruptionBudget that allows no eviction of a pod now. Cluster state finds the blockers
 // (state.ValidateNodeDisruptable and ValidatePodsDisruptable). This file says what each class of method makes of them
-// (nodeBlocks, podsOf), which blocked pods a move plans room for (blockedRoom), the check before step 2 that a drain
+// (nodeBlocks, podsOf), which blocked pods a move plans room for (blockedRoom), which pods of deleting nodes every simulation finds room
+// for (deletingPods), the check before step 2 that a drain
 // with no deadline could empty its sources (evictable), the drain's stop on a do-not-disrupt pod (neverEmpties), and
 // how moves under one PDB share what it allows (pdbDrains).
 
@@ -147,20 +149,49 @@ func (r *Reader) plannedPods(ctx context.Context, room blockedRoom, sources []*C
 	}), nil
 }
 
-// blockedOnSourceNodes are the reschedulable pods on the deleting sourceNodes that room includes and deletingPods,
-// the deleting nodes' pods that can be evicted now, leave out.
-func (r *Reader) blockedOnSourceNodes(ctx context.Context, room blockedRoom, sourceNodes sets.Set[string], deletingPods []*corev1.Pod) ([]*corev1.Pod, error) {
-	if sourceNodes.Len() == 0 || room == noBlocked {
-		return nil, nil
+// roomsInFlight are, by node name, the blocked pods each move's sources were planned with room for, for the moves in
+// flight that plan room for some.
+func roomsInFlight(moves []*Move) map[string]blockedRoom {
+	rooms := map[string]blockedRoom{}
+	for _, m := range moves {
+		room := m.simulationSettings().blocked
+		if room == noBlocked {
+			continue
+		}
+		for _, src := range m.ActiveSources() {
+			rooms[src.Name()] = room
+		}
 	}
-	pods, err := nodeutils.GetPods(ctx, r.KubeClient, sets.List(sourceNodes)...)
+	return rooms
+}
+
+// deletingPods are the pods of the deleting nodes that a simulation, the provisioner's or a move's, finds room for:
+// those that can be evicted now (CurrentlyReschedulablePods), as upstream, and on a deleting node rooms names, the
+// blocked pods its move planned room for. So the room a move sized its launches for is kept for all its pods: other
+// pending pods aren't counted onto it. It is the one rule for which pods of deleting nodes simulations count.
+func deletingPods(ctx context.Context, c Clients, recorder events.Recorder, deleting state.StateNodes, rooms map[string]blockedRoom) ([]*corev1.Pod, error) {
+	pods, err := deleting.CurrentlyReschedulablePods(ctx, c.KubeClient, c.Clock, recorder)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get pods from deleting nodes, %w", err)
+	}
+	if len(rooms) == 0 {
+		return pods, nil
+	}
+	names := lo.FilterMap(deleting, func(n *state.StateNode, _ int) (string, bool) {
+		_, ok := rooms[n.Name()]
+		return n.Name(), ok && n.Node != nil
+	})
+	if len(names) == 0 {
+		return pods, nil
+	}
+	all, err := nodeutils.GetPods(ctx, c.KubeClient, names...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get pods from deleting sources, %w", err)
 	}
-	evictable := sets.New(lo.Map(deletingPods, func(p *corev1.Pod, _ int) types.UID { return p.UID })...)
-	return lo.Filter(pods, func(p *corev1.Pod, _ int) bool {
-		return !evictable.Has(p.UID) && podutils.IsReschedulable(p) && room.includes(p)
-	}), nil
+	evictable := sets.New(lo.Map(pods, func(p *corev1.Pod, _ int) types.UID { return p.UID })...)
+	return append(pods, lo.Filter(all, func(p *corev1.Pod, _ int) bool {
+		return !evictable.Has(p.UID) && podutils.IsReschedulable(p) && rooms[p.Spec.NodeName].includes(p)
+	})...), nil
 }
 
 // evictable fails, before step 2, when a move whose drain has no deadline couldn't empty a source now: a pod on it has

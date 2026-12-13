@@ -102,6 +102,10 @@ type simulation struct {
 	// sourceNodes are the names of a move's sources that are already deleting (before step 2): a replay judges their
 	// pods as the sources' pods, and their pods whose eviction is blocked are included as a source's are.
 	sourceNodes sets.Set[string]
+	// without are existing nodes the simulation leaves out, as it does the sources, by name, with their provider IDs;
+	// placed are bound pods it places as well. Only the check before step 2 sets them (launchesTaken).
+	without, withoutIDs []string
+	placed              []*corev1.Pod
 }
 
 var errCandidateDeleting = errors.New("candidate is deleting")
@@ -121,7 +125,11 @@ func (r *Reader) simulate(ctx context.Context, sim simulation, sources ...*Candi
 	}
 	names := sets.New(lo.Map(sources, func(c *Candidate, _ int) string { return c.Name() })...)
 	deleting := nodes.Deleting()
-	existing := lo.Filter(nodes.Active(), func(n *state.StateNode, _ int) bool { return !names.Has(n.Name()) })
+	left := names
+	if len(sim.without) > 0 {
+		left = names.Union(sets.New(sim.without...))
+	}
+	existing := lo.Filter(nodes.Active(), func(n *state.StateNode, _ int) bool { return !left.Has(n.Name()) })
 	// A source another controller started deleting since it was listed is no longer the move's.
 	if lo.ContainsBy(deleting, func(n *state.StateNode) bool { return names.Has(n.Name()) }) {
 		return pscheduling.Results{}, errCandidateDeleting
@@ -137,15 +145,18 @@ func (r *Reader) simulate(ctx context.Context, sim simulation, sources ...*Candi
 		sourcePods = lo.Map(sourcePods, func(p *corev1.Pod, _ int) *corev1.Pod { return p.DeepCopy() })
 	}
 	pods = append(pods, sourcePods...)
-	deletingPods, err := deleting.CurrentlyReschedulablePods(ctx, r.KubeClient, r.Clock, r.recorder)
-	if err != nil {
-		return pscheduling.Results{}, fmt.Errorf("failed to get pods from deleting nodes, %w", err)
+	pods = append(pods, sim.placed...)
+	// The move's own deleting sources are planned with its room, whether or not it is in flight yet.
+	rooms := roomsInFlight(r.movesInFlight())
+	if sim.settings.blocked != noBlocked {
+		for name := range sim.sourceNodes {
+			rooms[name] = sim.settings.blocked
+		}
 	}
-	blocked, err := r.blockedOnSourceNodes(ctx, sim.settings.blocked, sim.sourceNodes, deletingPods)
+	deletingPods, err := deletingPods(ctx, r.Clients, r.recorder, deleting, rooms)
 	if err != nil {
 		return pscheduling.Results{}, err
 	}
-	deletingPods = append(deletingPods, blocked...)
 	pods = append(pods, deletingPods...)
 
 	var opts []pscheduling.Options
@@ -154,7 +165,7 @@ func (r *Reader) simulate(ctx context.Context, sim simulation, sources ...*Candi
 	}
 	opts = append(opts, pscheduling.MinValuesPolicy(options.FromContext(ctx).MinValuesPolicy))
 	// The sources don't count against their NodePools' limits.
-	opts = append(opts, pscheduling.LeavingOut(lo.Map(sources, func(c *Candidate, _ int) string { return c.ProviderID() })...))
+	opts = append(opts, pscheduling.LeavingOut(append(lo.Map(sources, func(c *Candidate, _ int) string { return c.ProviderID() }), sim.withoutIDs...)...))
 	opts = append(opts, sim.settings.schedulerOptions()...)
 	if sim.record {
 		opts = append(opts, pscheduling.RecordPlacements)

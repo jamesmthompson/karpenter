@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
@@ -259,9 +260,71 @@ func destinationsBeforeUnbind(ctx context.Context, r *Reader, m *Move) error {
 	}
 	used, err := judgeDestinations(results, moving, m.Refills)
 	if err != nil {
-		return Fail("%s", err)
+		taken, ok := launchesTaken(ctx, r, m, sim, moving)
+		if !ok {
+			return Fail("%s", err)
+		}
+		count("destinations/launches-taken")
+		log.FromContext(ctx).WithValues("reason", err.Error()).Info("draining though pods that aren't the move's took room on its replacements; provisioning launches for the pods left over")
+		used = taken
 	}
 	return r.claim(m, used, r.claimCount())
+}
+
+// launchesTaken is the one exception to the check before step 2: the move's pods no longer fit only because pods that
+// aren't the move's took room on the nodes its launches became. kube-scheduler binds pods to a replacement as soon as
+// it is ready. Mainline doesn't check again before draining: it drains, and provisioning launches for the pods left
+// over. The move does the same, and launchesTaken returns the existing nodes, besides its launches, its pods would use.
+// It holds when:
+//   - the drain hasn't started, so no pod has left the sources yet and every pod on the launches but the pending pods
+//     the move binds is another's;
+//   - another's pod is on one of the launches;
+//   - simulated as before step 2, but with the launches' nodes left out and the move's launches offered again as the
+//     NodeClaims it planned, the move's pods fit as at step 1 (judgeDestinations against all of its new nodes). So the
+//     room the move launched was enough for its pods, and only the other pods took it.
+//
+// In any other case where the move's pods have nowhere to go, the check still stops the move.
+func launchesTaken(ctx context.Context, r *Reader, m *Move, sim simulation, moving sets.Set[types.UID]) (sets.Set[string], bool) {
+	if !m.progress.drainStart.IsZero() || len(m.Launches()) == 0 {
+		return nil, false
+	}
+	pending := m.pendingPods()
+	others := false
+	for _, l := range m.Launches() {
+		n := r.Cluster.NodeByNodeClaim(l.Name)
+		if n == nil || n.Node == nil {
+			return nil, false
+		}
+		pods, err := n.SharedPods(ctx, r.KubeClient)
+		if err != nil {
+			return nil, false
+		}
+		for _, p := range pods {
+			switch {
+			case !podutils.IsReschedulable(p):
+			case pending.Has(p.UID):
+				// The move's own pending pod, bound where the move placed it: placed again with the move's pods.
+				sim.placed = append(sim.placed, p)
+			default:
+				others = true
+			}
+		}
+		sim.without = append(sim.without, n.Name())
+		sim.withoutIDs = append(sim.withoutIDs, n.ProviderID())
+	}
+	if !others {
+		return nil, false
+	}
+	results, err := r.simulate(ctx, sim)
+	if err != nil {
+		return nil, false
+	}
+	judged := moving.Union(sets.New(lo.Map(sim.placed, func(p *corev1.Pod, _ int) types.UID { return p.UID })...))
+	used, err := judgeDestinations(results, judged, m.newNodes())
+	if err != nil {
+		return nil, false
+	}
+	return used, true
 }
 
 // replay replays the move's record and judges it as a simulation is judged. It returns the replay's results and the

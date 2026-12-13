@@ -153,6 +153,9 @@ func (p *Provisioner) Register(_ context.Context, m manager.Manager) error {
 type Planner interface {
 	// PlanProvisioning receives the simulation of the current batch, which has not been recorded, and acts on it.
 	PlanProvisioning(ctx context.Context, results scheduler.Results) error
+	// DeletingPods are the pods of the deleting nodes the simulation finds room for: those that can be evicted now,
+	// and the blocked pods a move in flight planned room for on its sources.
+	DeletingPods(ctx context.Context, deleting state.StateNodes, recorder events.Recorder) ([]*corev1.Pod, error)
 }
 
 // SetPlanner installs the planner. It must be called before the provisioner starts reconciling.
@@ -457,7 +460,13 @@ func (p *Provisioner) Simulate(ctx context.Context) (scheduler.Results, error) {
 	// We do this after getting the pending pods so that we undershoot if pods are
 	// actively migrating from a node that is being deleted
 	// NOTE: The assumption is that these nodes are cordoned and no additional pods will schedule to them
-	deletingNodePods, err := nodes.Deleting().CurrentlyReschedulablePods(ctx, p.kubeClient, p.clock, p.recorder)
+	// The planner adds the blocked pods a move in flight planned room for, so that its launches are kept for them.
+	var deletingNodePods []*corev1.Pod
+	if p.planner != nil {
+		deletingNodePods, err = p.planner.DeletingPods(ctx, nodes.Deleting(), p.recorder)
+	} else {
+		deletingNodePods, err = nodes.Deleting().CurrentlyReschedulablePods(ctx, p.kubeClient, p.clock, p.recorder)
+	}
 	if err != nil {
 		return scheduler.Results{}, err
 	}
