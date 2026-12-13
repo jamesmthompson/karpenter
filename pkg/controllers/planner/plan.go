@@ -27,7 +27,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
 	disruptionmetrics "sigs.k8s.io/karpenter/pkg/controllers/disruption/metrics"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 )
@@ -156,19 +155,6 @@ func (p *Plan) judge(ctx context.Context, m *Move, publish bool) bool {
 func (p *Plan) Errored(ctx context.Context, err error, msg string, keysAndValues ...any) {
 	log.FromContext(ctx).Error(err, msg, keysAndValues...)
 	disruptionmetrics.GenerationErrorsTotal.Inc(map[string]string{metrics.ReasonLabel: strings.ToLower(string(p.facts.Reason)), disruptionmetrics.ConsolidationTypeLabel: p.facts.Metric})
-}
-
-// Blocked publishes why a candidate the method considered can't be disrupted: Unconsolidatable for a graceful method,
-// DisruptionBlocked otherwise. An empty why publishes nothing. The pass publishes the why of ShouldDisrupt the same way.
-func (p *Plan) Blocked(c *Candidate, why string) {
-	if c.NodeClaim == nil || why == "" {
-		return
-	}
-	if p.facts.Class == Graceful {
-		p.pass.recorder.Publish(disruptionevents.Unconsolidatable(c.Node, c.NodeClaim, why)...)
-		return
-	}
-	p.pass.recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim, why)...)
 }
 
 // Resume returns the state of a search over items that isn't a loop over them (a loop uses Each): where the time

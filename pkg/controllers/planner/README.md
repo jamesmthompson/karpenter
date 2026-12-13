@@ -6,14 +6,15 @@ the disruption methods are written against; nothing in it names a method. The me
 
 ## The model
 
-- **Candidate** (`reader.go`): a node a method may disrupt, with its NodePool, price, disruption cost, the pods that
+- **Candidate** (`candidates.go`): a node a method may disrupt, with its NodePool, price, disruption cost, the pods that
   would move, and its class: graceful, eventual or repair.
 - **Action** (`move.go`): add-node, close-node, unbind-pod, bind-pod, remove-node, reboot-node.
 - **Move** (`move.go`): an ordered list of actions, with the facts of the method that made it (`Facts`, `method.go`).
   Its sources are the nodes it closes; its launches the NodeClaims it adds. Savings, footprint, checks and undo all
   come from its actions.
-- **Check** (`checks.go`): a named condition evaluated again before the steps it lists. A move's checks are the ones
-  its actions require (`requiredChecks`) plus its method's own (`Facts.Checks`); a method never builds a check list.
+- **Check** (`checks.go`): a named condition evaluated again before the steps it lists. A move's checks are those of
+  the rules its actions hold it to (`moveRules`) plus its method's own (`Facts.Checks`); a method never builds a check
+  list.
 - **Steps** (`steps.go`): step 1 closes the sources, creates the launches, marks the sources deleting and nominates
   destinations; step 2 waits for the launches and drains each source; step 3 removes each source once empty. A stop
   reopens every source not yet removed. `resume.go` picks up drains a restart interrupted.
@@ -27,11 +28,11 @@ the disruption methods are written against; nothing in it names a method. The me
   listed first, and only then publishes and counts what planning found (events, Balanced scores). Search methods
   share the pass's time budget, resume where they stopped, skip while nothing changed since they found nothing, and
   don't generate when no NodePool has budget left for them.
-- **Executor** (`executor.go`, `order.go`): ranks moves (priority bits, then pending pods, savings, score, disruption
+- **Executor** (`executor.go`, ranking in `order.go`): ranks moves (priority bits, then pending pods, savings, score, disruption
   cost, ID), runs moves together only if their footprints don't overlap, counts budgets rather than holding them, and
   defers a move that shares a node or pod with one that started earlier in the pass. Moves that evict pods under
   one PodDisruptionBudget drain at the same time only while the pods they still have to evict under it are no more than
-  it allows; the rest wait before step 2 (`admitDrain`), but never on a PDB that can't allow the eviction before the
+  it allows; the rest wait before step 2 (`pdbDrains`, `blocked.go`), but never on a PDB that can't allow the eviction before the
   drain's deadline deletes the pod.
 - **Provisioning as a move** (`provisioning.go`): each provisioner batch is a move of add-node and bind-pod actions
   with no sources, so no checks and nothing to undo; the executor starts it at once. Provisioning and disruption
@@ -132,8 +133,25 @@ A rule that holds for every move goes in the framework, never in a method. There
   check narrows a NodeClaim (and why not a static one); `TestPlacementSteps` lists the rules' names, and wants a case
   in the randomized replay spec (`disruption/replay_test.go`) that changes what the rule reads.
 - **How many of something the moves in flight take together**: a counted rule (below).
-- **Anything else about a move** (NodePool limits, a PDB's drains): a required check (`requiredChecks`, `checks.go`),
-  with its own admission if moves running together could break it.
+- **Anything else about a move** (NodePool limits, Balanced, a cap on what a move launches): a move rule (below).
+
+Every rule a move is held to is a `moveRule` in a file of its own, listed in `moveRules` (`checks.go`), and the
+framework calls it through the same hooks, leaving out those a rule doesn't set:
+
+- `applies(m)`: whether a move is held to it, from its actions and facts;
+- `check` and `steps`: its check before each step listed (nil: step 1); `late` runs it after the method's own checks,
+  for a check that costs a simulation or a read of every node;
+- at planning: `read` (once in the pass for each budget reason, before the first round executes), `start` (as a plan
+  starts, against the moves before it; false keeps the method from generating), `allows` (on deleting sources, in
+  `Plan.Allows`), `judge` (on a move, in `Plan.Add` and `Takes`) and `took` (on a move `Add` took).
+
+A rule that moves executing together could break also keeps a state in the executor: a constructor listed in
+`ruleStates` (`executor.go`). The state may admit a move to a step (`admit`, which reads outside the executor's lock and
+returns the decision it makes under the lock), be told when a move is done with a step (`ended`), and be told the
+NodeClaims a move created (`created`). The counted rules' admission to step 1 (`counts.go`), the NodeClaims moves
+launched (`limits.go`), the destinations checks' claims (`destinations.go`) and the PDB drains before step 2
+(`blocked.go`) are such states. Each rule's file says what it keeps and why; `limits.go`, `balanced.go`,
+`launchprice.go`, `destinations.go` and `blocked.go` are examples.
 
 A rule that caps how many of something the
 moves in flight take together (the disruption budget; a limit per zone, say) is a counted rule (`counts.go`): write a
@@ -149,13 +167,13 @@ moves in flight take together (the disruption budget; a limit per zone, say) is 
 A rule configured by an operator option reads it in `read` (`options.FromContext(ctx)`); a disabled rule returns a
 tally with `rest: math.MaxInt`. `read`'s counting function runs under the executor's lock at every admission, so a
 rule that would count every node there keeps its counts in cluster state, as the budget does (`state/budgets.go`).
-"Releases" above is `Executor.release`, after step 1.
+A node counts in cluster state from step 1, which marks a move's sources before the executor releases the move.
 
-The framework applies it the same way everywhere: at planning (`Plan.Allows`, `Covered`, `Takes`, `Add`, and
-`Simulate` through `Allows`) against counts read once per pass and budget reason before the first round executes and
-charged with each move planned; in its own check before step 1, reading afresh; and at the executor's admission, which
-charges what the executing moves and those ranked ahead need. A node counts in cluster state from step 1, which marks
-a move's sources before admission releases the move. `budgetRule` (`budgets.go`) is the example.
+The framework makes each counted rule a move rule (`countedMoveRule`) and applies it the same way everywhere: at
+planning (`Plan.Allows`, `Covered`, `Takes`, `Add`, and `Simulate` through `Allows`) against counts read once per pass
+and budget reason before the first round executes and charged with each move planned; in its own check before step 1,
+reading afresh; and at the executor's admission (`countedAdmission`), which charges what the executing moves and
+those ranked ahead need. `budgetRule` (`budgets.go`) is the example.
 
 ## One function per rule
 
@@ -166,10 +184,11 @@ formula.
 
 | Rule | The one function | Called by |
 |---|---|---|
-| Budgets, and every counted rule | `budgetRule` (`budgets.go`), applied by `refusal` / `tally.covers` (`counts.go`) | `Plan.Allows`, `Plan.Covered`, `Plan.Add`, the rule's check, the executor's admission |
-| Balanced | `balancedVerdict` (`balanced.go`) | `Plan.Allows` (the delete bound), `Plan.Add` (the score), the balanced check (through `balancedNow`) |
-| NodePool limits | `launchesWithinLimits` (`checks.go`), on `provisioning.LimitsAllow` | `Plan.Add`, the limits check; provisioning's `Create` calls `LimitsAllow` |
-| Drains under a PodDisruptionBudget up to what it allows | `Executor.admitDrain` (`executor.go`) | step 2 (`drainAndRemove`), before its checks |
+| Budgets, and every counted rule | `budgetRule` (`budgets.go`), applied by `countedMoveRule` / `tally.covers` (`counts.go`) | `Plan.Allows`, `Plan.Covered`, `Plan.Add`, the rule's check, the executor's admission (`countedAdmission`) |
+| Balanced | `balancedVerdict` (`balanced.go`) | `balancedRule`: `Plan.Allows` (the delete bound), `Plan.Add` (the score), the balanced check (through `balancedNow`) |
+| NodePool limits | `launchesWithinLimits` (`limits.go`), on `provisioning.LimitsAllow` | `limitsRule`: `Plan.Add`, the limits check; provisioning's `Create` calls `LimitsAllow` |
+| Drains under a PodDisruptionBudget up to what it allows | `pdbDrains.admit` (`blocked.go`) | step 2 (`drainAndRemove`, through `Executor.admitted`), before its checks |
+| What a pod that blocks eviction (do-not-disrupt, a PDB allowing none) does to each class | `nodeBlocks`, `podsOf`, `blockedRoom` (`blocked.go`) | candidacy, every simulation, the empty check (`evictable`) and the drain (`neverEmpties`) |
 | A method's own rule | its `Check.Run` | `Plan.Allows` and `Plan.Add` at planning, and before the steps the check lists |
 | consolidateAfter, the consolidation candidate rule | `underutilized` (`disruption/consolidation.go`) | `ShouldDisrupt` of single-node, multi-node and pair consolidation, so the sources check too |
 | A cap on what a move launches | `CapLaunches`, narrowed by `capLaunches` and checked by `Move.overCap` (`launchprice.go`), on `MaxLaunchPrice` | `Simulation.Move` narrows; `Plan.Add` and the launch-price check before step 1 check |

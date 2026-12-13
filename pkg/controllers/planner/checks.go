@@ -365,19 +365,6 @@ func (s *Steps) checkStopped(ctx context.Context, m *Move, err error, sources []
 	s.yieldNextPass(sources)
 }
 
-// yieldNextPass keeps the sources of a move a check stopped out of the next pass. Methods list their candidates in a
-// fixed order, so without it a source whose move a check stops on every pass would head its NodePool's list for good,
-// and the budget would never reach the others.
-func (s *Steps) yieldNextPass(sources []*Candidate) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, c := range sources {
-		h := s.held[c.Key()]
-		h.throughPass = s.pass + 1
-		s.held[c.Key()] = h
-	}
-}
-
 // reportStopped reports a consolidation move a check stopped, before step 1, 2 or 3: it is counted in
 // FailedValidationsTotal, and its sources get ConsolidationRejected events naming the failing check.
 func reportStopped(recorder events.Recorder, m *Move, err error) {

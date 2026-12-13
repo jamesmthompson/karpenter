@@ -42,7 +42,7 @@ import (
 // Two moves whose pods share a PDB that allows one disruption at a time can't drain together: the first drain's
 // eviction takes the PDB's allowance, and the second move's check before step 2 would find a pod it can't evict now
 // and stop it, after its replacement launched. The PDBs of the pods a move evicts are in its footprint, and a move
-// waits before step 2 while another move drains under one of them (Executor.admitDrain).
+// waits before step 2 while another move drains under one of them (pdbDrains, planner/blocked.go).
 var _ = Describe("Moves whose pods share a PodDisruptionBudget", func() {
 	var it *cloudprovider.InstanceType
 	var nodePool *v1.NodePool

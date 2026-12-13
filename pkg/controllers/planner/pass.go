@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/samber/lo"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	disruptionmetrics "sigs.k8s.io/karpenter/pkg/controllers/disruption/metrics"
@@ -75,12 +74,6 @@ type Pass struct {
 	// stoppedIn are the Search methods (Facts.Metric) the time budget stopped partway, and notReached those it ran
 	// out before, in order.
 	stoppedIn, notReached []string
-}
-
-type classListing struct {
-	once       sync.Once
-	candidates []*Candidate
-	err        error
 }
 
 // NewPass starts a pass. reader reads as checks do; recorder publishes planning's events.
@@ -177,25 +170,10 @@ func (ps *Pass) generate(ctx context.Context, m Method, before []*Move, holding 
 			return p, nil
 		}
 	}
-	planned := sets.New[string]()
-	for _, b := range before {
-		planned.Insert(lo.Map(b.Sources(), func(c *Candidate, _ int) string { return c.Key() })...)
-	}
-	all, err := ps.candidates(ctx, facts.Class)
+	candidates, err := ps.methodCandidates(ctx, p, before)
 	if err != nil {
 		return p, err
 	}
-	candidates := lo.Filter(all, func(c *Candidate, _ int) bool {
-		if planned.Has(c.Key()) {
-			return false
-		}
-		ok, why := m.ShouldDisrupt(ctx, c)
-		if !ok {
-			p.Blocked(c, why)
-		}
-		return ok
-	})
-	disruptionmetrics.EligibleNodes.Set(float64(len(candidates)), map[string]string{metrics.ReasonLabel: strings.ToLower(string(facts.Reason))})
 	p.state.behind = 0
 	err = m.Generate(ctx, p, candidates)
 	p.keepResume()
@@ -208,20 +186,6 @@ func (ps *Pass) generate(ctx context.Context, m Method, before []*Move, holding 
 		p.finish()
 	}
 	return p, nil
-}
-
-// candidates are the candidates of a class, listed once in the pass by the first method that needs them. A listing
-// decides only which moves are generated; their checks read the cluster afresh.
-func (ps *Pass) candidates(ctx context.Context, class Class) ([]*Candidate, error) {
-	ps.mu.Lock()
-	l := ps.listings[class]
-	if l == nil {
-		l = &classListing{}
-		ps.listings[class] = l
-	}
-	ps.mu.Unlock()
-	l.once.Do(func() { l.candidates, l.err = ps.planning.Candidates(ctx, class) })
-	return l.candidates, l.err
 }
 
 // startTimeBudgetFor starts the Search methods' time budget as the first of them starts.

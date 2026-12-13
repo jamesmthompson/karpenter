@@ -123,12 +123,6 @@ type Rebooter interface {
 	Reboot(ctx context.Context, m *Move) error
 }
 
-// hold is how long a node is held back: until a time, and through a pass.
-type hold struct {
-	until       time.Time
-	throughPass uint64
-}
-
 // Steps carries out the moves the executor starts: step 1 at once, then steps 2 and 3 as a controller that polls each
 // move until it completes or stops. It also names the nodes that are no method's candidates (Busy): the sources of
 // moves in flight, and nodes held back.
@@ -187,9 +181,6 @@ func (s *Steps) Register(ctx context.Context, m manager.Manager) error {
 		}))
 }
 
-// Busy reports whether a node is no method's candidate: a move in flight has it, or it is held back.
-func (s *Steps) Busy(key string) bool { return s.HasAny(key) || s.HeldBack(key) }
-
 // HasAny reports whether a move in flight has any of the nodes.
 func (s *Steps) HasAny(keys ...string) bool {
 	s.mu.RLock()
@@ -226,38 +217,6 @@ func (s *Steps) StartPass(ctx context.Context, nodes []*state.StateNode, methods
 	resumed, reopen := lo.FilterReject(left, func(n *state.StateNode, _ int) bool { return draining(n) })
 	s.resume(ctx, methods, resumed...)
 	return reopen
-}
-
-// HeldBack reports whether a move gave up draining the node recently, or a check stopped a move of the node in this
-// pass or the last.
-func (s *Steps) HeldBack(key string) bool {
-	s.mu.RLock()
-	h, ok := s.held[key]
-	pass := s.pass
-	s.mu.RUnlock()
-	if !ok {
-		return false
-	}
-	if s.Clock.Now().Before(h.until) || pass <= h.throughPass {
-		return true
-	}
-	s.mu.Lock()
-	delete(s.held, key)
-	s.mu.Unlock()
-	return false
-}
-
-// holdBack keeps sources out of disruption for d, or longer if they are already held back for longer.
-func (s *Steps) holdBack(sources []*Candidate, d time.Duration) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, c := range sources {
-		h := s.held[c.Key()]
-		if until := s.Clock.Now().Add(d); until.After(h.until) {
-			h.until = until
-		}
-		s.held[c.Key()] = h
-	}
 }
 
 // maxRetryDuration bounds the wait for a move's launches: 80 ms per move in flight, between 10 minutes and an hour.
