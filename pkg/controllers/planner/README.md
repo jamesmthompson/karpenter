@@ -222,3 +222,10 @@ A stored value may only save work, never change an answer: the placement record 
 check; a simulation runs if the replay doesn't hold), the budget counts in cluster state (shadow mode recounts
 them), the generation-time score (it only breaks ranking ties), and each method's resume point and "found nothing"
 state (they only skip generation).
+
+## What the framework promises
+
+`PROMISES.md` lists what the framework guarantees for every move, one sentence each, with the rule that keeps it, the
+upstream property it corresponds to, and the property test that tries to break it (`promises_test.go`, random worlds
+in `promises_world_test.go`). `TestEveryRuleHasAPromise` fails if a rule list entry or an exported check is named by
+no promise: a new rule comes with a line there.
