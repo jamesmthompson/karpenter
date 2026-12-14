@@ -75,22 +75,23 @@ func (b *DriftBackoff) InitMetrics(ctx context.Context, candidates []*planner.Ca
 	}
 }
 
-// Record records a drift move's outcome in its NodePool's back-off. A move that completed and removed a source with a
-// launch resets it (a delete that placed its pods on existing nodes shows nothing about replacement capacity). One
-// whose launch failed (deleted by an ICE or the initialization timeout), or that completed having given back every
-// source, arms or escalates it. Any other stop isn't a launch failure, and records nothing.
+// Record records a drift move's outcome in its NodePool's back-off, as upstream's queue did for a drift command. A move
+// that completed resets it if it launched (a delete that placed its pods on existing nodes shows nothing about
+// replacement capacity), whatever happened to its sources: one another controller took over, or one given back because
+// a pod landed on it, still saw its launches initialize. One whose launch failed (deleted by an ICE or the
+// initialization timeout) arms or escalates it. Any other stop isn't a launch failure, and records nothing.
 func (b *DriftBackoff) Record(ctx context.Context, m *planner.Move, o planner.Outcome) {
 	if !b.enabled(ctx) || len(m.Sources()) == 0 {
 		return
 	}
 	np := m.Sources()[0].NodePool
-	switch {
-	case o == planner.Completed && m.RemovedAny():
+	switch o {
+	case planner.Completed:
 		if len(m.Launches()) > 0 {
 			b.state.Reset(np.Name)
 		}
 		return
-	case o == planner.Completed, o == planner.LaunchFailed:
+	case planner.LaunchFailed:
 	default:
 		return
 	}

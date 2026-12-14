@@ -22,6 +22,7 @@ import (
 	"github.com/awslabs/operatorpkg/status"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/samber/lo"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -294,6 +295,87 @@ var _ = Describe("Drift back-off", func() {
 			Expect(steps().Moves()).To(BeEmpty())
 			Expect(ExpectExists(ctx, env.Client, nc).DeletionTimestamp.IsZero()).To(BeTrue())
 			Expect(nodePoolBackoff.IsBackedOff(np)).To(BeFalse())
+		})
+	})
+	// T20: upstream arms the back-off only when a drift command fails, and a command whose NodeClaim another controller
+	// already deletes succeeds. A completed drift move arms nothing, whatever happened to its sources, and resets the
+	// back-off if it launched.
+	Context("Completions that removed nothing", Label("P5.7"), func() {
+		var np *v1.NodePool
+		// armedOnce arms np's back-off at level 1 and steps past its window, so np's drift can start again.
+		armedOnce := func() {
+			GinkgoHelper()
+			Expect(nodePoolBackoff.Fail(np, env.Clock.Now())).To(BeTrue())
+			env.Clock.Step(2 * time.Minute)
+			level, _, backedOff := nodePoolBackoff.GetBackoff(np)
+			Expect(level).To(Equal(1))
+			Expect(backedOff).To(BeFalse())
+		}
+		BeforeEach(func() { np = backoffNodePool() })
+
+		It("resets the back-off when another controller takes over the source of a drift move that launched", func() {
+			rs := test.ReplicaSet()
+			ExpectApplied(ctx, env.Client, rs)
+			nc, node, pod := driftedNodeClaimAndNode(np.Name, -time.Hour, rs)
+			// A finalizer keeps the deleted NodeClaim readable, as the termination finalizer does.
+			nc.Finalizers = append(nc.Finalizers, "test/keep")
+			ExpectApplied(ctx, env.Client, np, nc, node, pod)
+			DeferCleanup(func() { ExpectFinalizersRemoved(ctx, env.Client, nc) })
+			ExpectManualBinding(ctx, env.Client, pod, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nc})
+			armedOnce()
+
+			ExpectSingletonReconciled(ctx, disruptionController)
+			cmds := steps().Moves()
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].Launches()).To(HaveLen(1))
+			ExpectMakeMoveLaunchesReady(ctx, env.Client, env.Clock, cluster, cloudProvider, cmds[0])
+			env.Clock.Step(termination.MinDrainTime)
+			ExpectStepReconciled(nc)
+			Expect(drainStarted(nc)).To(BeTrue())
+
+			// Another controller (expiration, say) deletes the NodeClaim mid-drain; the move leaves it to that controller.
+			Expect(env.Client.Delete(ctx, ExpectExists(ctx, env.Client, nc))).To(Succeed())
+			ExpectStepReconciled(nc)
+			Expect(steps().Moves()).To(BeEmpty())
+			level, _, backedOff := nodePoolBackoff.GetBackoff(np)
+			Expect(level).To(Equal(0))
+			Expect(backedOff).To(BeFalse())
+		})
+		It("doesn't back off when a delete-only drift move gives back a source a pod landed on after its drain started", func() {
+			nc, node, _ := driftedNodeClaimAndNode(np.Name, -time.Hour, nil)
+			ExpectApplied(ctx, env.Client, np, nc, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nc})
+			armedOnce()
+			// The node's only pod is terminating, with a long grace period, so the move evicts nothing and waits for it
+			// to leave.
+			leaving := test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Finalizers: []string{"test/keep"}},
+				TerminationGracePeriodSeconds: lo.ToPtr[int64](10_000_000)})
+			ExpectApplied(ctx, env.Client, leaving)
+			DeferCleanup(func() { ExpectFinalizersRemoved(ctx, env.Client, leaving) })
+			ExpectManualBinding(ctx, env.Client, leaving, node)
+			Expect(env.Client.Delete(ctx, leaving)).To(Succeed())
+			ExpectPodsStateUpdated(leaving)
+
+			ExpectSingletonReconciled(ctx, disruptionController)
+			cmds := steps().Moves()
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].Launches()).To(BeEmpty())
+			// Step 2 starts and waits for the terminating pod.
+			env.Clock.Step(termination.MinDrainTime)
+			ExpectStepReconciled(nc)
+			Expect(steps().Moves()).To(HaveLen(1))
+
+			// kube-scheduler binds a pod before it sees the taint; the move gives the source back and completes.
+			late := bindPodTo(node, nil)
+			ExpectPodsStateUpdated(late)
+			ExpectStepReconciled(nc)
+			Expect(steps().Moves()).To(BeEmpty())
+			Expect(ExpectExists(ctx, env.Client, nc).DeletionTimestamp.IsZero()).To(BeTrue())
+			// Delete-only: nothing reset, nothing armed.
+			level, _, backedOff := nodePoolBackoff.GetBackoff(np)
+			Expect(level).To(Equal(1))
+			Expect(backedOff).To(BeFalse())
 		})
 	})
 	// U-G1: upstream's deferred timeout also turned a move that had just succeeded into a failure. The timeout bounds
