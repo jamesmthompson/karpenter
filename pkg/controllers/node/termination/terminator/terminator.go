@@ -93,8 +93,9 @@ func (t *Terminator) Taint(ctx context.Context, node *corev1.Node, taint corev1.
 type DrainOption func(*drainOptions)
 
 type drainOptions struct {
-	leaveResidualPods bool
-	skipDaemonSets    bool
+	leaveResidualPods       bool
+	skipDaemonSets          bool
+	leaveCriticalDaemonSets bool
 }
 
 // LeaveResidualPods only evicts, and leaves pods still on the node once the deadline passes. Without it, pods whose
@@ -106,6 +107,13 @@ func LeaveResidualPods() DrainOption {
 // SkipDaemonSets leaves DaemonSet pods on the node.
 func SkipDaemonSets() DrainOption {
 	return func(o *drainOptions) { o.skipDaemonSets = true }
+}
+
+// LeaveCriticalDaemonSets leaves critical DaemonSet pods on the node, and drains the other DaemonSet pods in their
+// tier: non-critical DaemonSet pods go after the non-critical pods and before the critical ones, as in a full drain.
+// The critical DaemonSet pods, the last tier, are left for the drain after the node is deleted.
+func LeaveCriticalDaemonSets() DrainOption {
+	return func(o *drainOptions) { o.leaveCriticalDaemonSets = true }
 }
 
 // Drain evicts pods from the node and returns true when all pods are evicted
@@ -164,7 +172,8 @@ func (t *Terminator) Drain(ctx context.Context, node *corev1.Node, nodeGracePeri
 
 // WaitingPods returns the pods on the node that Drain, with the same options, would wait for, without queueing any of
 // them. The node is empty for that drain when there are none: every pod is terminal, a mirror pod, tolerates the
-// disruption taint, is stuck terminating past its grace period, or (with SkipDaemonSets) is a DaemonSet pod.
+// disruption taint, is stuck terminating past its grace period, or is a DaemonSet pod the options leave
+// (SkipDaemonSets, LeaveCriticalDaemonSets).
 func (t *Terminator) WaitingPods(ctx context.Context, node *corev1.Node, opts ...DrainOption) ([]*corev1.Pod, error) {
 	o := &drainOptions{}
 	for _, opt := range opts {
@@ -179,7 +188,13 @@ func (t *Terminator) waitingPods(ctx context.Context, node *corev1.Node, o *drai
 		return nil, fmt.Errorf("listing pods on node, %w", err)
 	}
 	return lo.Filter(pods, func(p *corev1.Pod, _ int) bool {
-		return podutil.IsWaitingEviction(p, t.clock) && (!o.skipDaemonSets || !podutil.IsOwnedByDaemonSet(p))
+		if !podutil.IsWaitingEviction(p, t.clock) {
+			return false
+		}
+		if !podutil.IsOwnedByDaemonSet(p) {
+			return true
+		}
+		return !o.skipDaemonSets && !(o.leaveCriticalDaemonSets && isCritical(p))
 	}), nil
 }
 
@@ -190,7 +205,7 @@ func (t *Terminator) groupPodsByPriority(pods []*corev1.Pod) [][]*corev1.Pod {
 	// 1. Prioritize noncritical pods, non-daemon pods https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/
 	var nonCriticalNonDaemon, nonCriticalDaemon, criticalNonDaemon, criticalDaemon []*corev1.Pod
 	for _, pod := range pods {
-		if pod.Spec.PriorityClassName == "system-cluster-critical" || pod.Spec.PriorityClassName == "system-node-critical" {
+		if isCritical(pod) {
 			if podutil.IsOwnedByDaemonSet(pod) {
 				criticalDaemon = append(criticalDaemon, pod)
 			} else {
@@ -205,4 +220,10 @@ func (t *Terminator) groupPodsByPriority(pods []*corev1.Pod) [][]*corev1.Pod {
 		}
 	}
 	return [][]*corev1.Pod{nonCriticalNonDaemon, nonCriticalDaemon, criticalNonDaemon, criticalDaemon}
+}
+
+// isCritical reports whether a pod is in the critical tiers of a drain: its priority class is system-cluster-critical
+// or system-node-critical.
+func isCritical(pod *corev1.Pod) bool {
+	return pod.Spec.PriorityClassName == "system-cluster-critical" || pod.Spec.PriorityClassName == "system-node-critical"
 }

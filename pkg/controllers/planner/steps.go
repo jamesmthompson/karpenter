@@ -666,8 +666,9 @@ func (s *Steps) drainSource(ctx context.Context, m *Move, src *Candidate) (sourc
 
 // unbind carries out a source's unbind-pod actions, and reports whether the source's instance is gone: it calls the
 // drain, which evicts the pods one priority group at a time through the eviction queue, until the drain has nothing
-// left to wait for. DaemonSet pods are left for the termination controller after the deletion. A drain that would
-// never empty the source stops the move (neverEmpties).
+// left to wait for, in upstream's order: non-critical pods, non-critical DaemonSet pods, critical pods. Critical
+// DaemonSet pods, upstream's last group, are left for the termination controller after the deletion. A drain that
+// would never empty the source stops the move (neverEmpties).
 func (s *Steps) unbind(ctx context.Context, m *Move, src *Candidate) (bool, error) {
 	node := &corev1.Node{}
 	if err := s.KubeClient.Get(ctx, types.NamespacedName{Name: src.Node.Name}, node); err != nil {
@@ -680,7 +681,7 @@ func (s *Steps) unbind(ctx context.Context, m *Move, src *Candidate) (bool, erro
 	if err := s.neverEmpties(ctx, m, node, deadline); err != nil {
 		return false, err
 	}
-	if err := s.Terminator.Drain(ctx, node, deadline, terminator.SkipDaemonSets()); err != nil {
+	if err := s.Terminator.Drain(ctx, node, deadline, terminator.LeaveCriticalDaemonSets()); err != nil {
 		if !terminator.IsNodeDrainError(err) {
 			return false, fmt.Errorf("draining node, %w", err)
 		}

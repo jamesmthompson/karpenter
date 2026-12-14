@@ -232,6 +232,43 @@ var _ = Describe("A move removes only empty nodes", func() {
 			expectReopened(sourceNC, source)
 			Expect(ExpectExists(ctx, env.Client, source).Labels).To(HaveKeyWithValue(corev1.LabelNodeExcludeBalancers, "true"))
 		})
+		It("evicts in upstream's order: other pods, non-critical DaemonSet pods, critical pods, and leaves critical DaemonSet pods to termination", Label("P3.25"), func() {
+			ds := test.DaemonSet()
+			ExpectApplied(ctx, env.Client, ds)
+			dsPod := func(priorityClass string) *corev1.Pod {
+				p := test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "DaemonSet", Name: ds.Name, UID: ds.UID, Controller: new(true), BlockOwnerDeletion: new(true),
+				}}}, PriorityClassName: priorityClass})
+				ExpectApplied(ctx, env.Client, p)
+				ExpectManualBinding(ctx, env.Client, p, source)
+				return p
+			}
+			agent := dsPod("")
+			criticalAgent := dsPod("system-node-critical")
+			critical := rsPod(test.PodOptions{PriorityClassName: "system-cluster-critical"})
+			ExpectManualBinding(ctx, env.Client, critical, source)
+			ExpectPodsStateUpdated(agent, criticalAgent, critical)
+			queued := func() []string {
+				return lo.FilterMap(ExpectNodePods(source.Name), func(p *corev1.Pod, _ int) (string, bool) { return p.Name, evictionQueue.Has(p) })
+			}
+
+			env.Clock.Step(termination.MinDrainTime)
+			ExpectStepReconciled(sourceNC)
+			Expect(queued()).To(ConsistOf(moved.Name))
+			ExpectEvictionsCompleted(move)
+			ExpectStepReconciled(sourceNC)
+			Expect(queued()).To(ConsistOf(agent.Name))
+			ExpectEvictionsCompleted(move)
+			ExpectStepReconciled(sourceNC)
+			Expect(queued()).To(ConsistOf(critical.Name))
+			ExpectEvictionsCompleted(move)
+			ExpectStepReconciled(sourceNC)
+			// Empty but for the critical DaemonSet pod, which termination evicts after the deletion, as upstream's last group.
+			Expect(steps().Moves()).To(BeEmpty())
+			Expect(ExpectExists(ctx, env.Client, sourceNC).DeletionTimestamp.IsZero()).To(BeFalse())
+			Expect(ExpectExists(ctx, env.Client, criticalAgent).DeletionTimestamp.IsZero()).To(BeTrue())
+			Expect(evictionQueue.Has(criticalAgent)).To(BeFalse())
+		})
 		It("evicts a pod that bound to the source after it was closed and before it was empty", func() {
 			// kube-scheduler bound the pod before it saw the taint. The destinations check before step 2 judges it
 			// with the others.

@@ -223,7 +223,7 @@ func (s *Steps) neverEmpties(ctx context.Context, m *Move, node *corev1.Node, de
 	if deadline != nil || m.Facts.Class == Repair {
 		return nil
 	}
-	waiting, err := s.Terminator.WaitingPods(ctx, node, terminator.SkipDaemonSets())
+	waiting, err := s.Terminator.WaitingPods(ctx, node, terminator.LeaveCriticalDaemonSets())
 	if err != nil {
 		return err
 	}
