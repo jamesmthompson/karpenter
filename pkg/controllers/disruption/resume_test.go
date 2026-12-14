@@ -53,6 +53,7 @@ var _ = Describe("A drain interrupted by a restart", Label("P5.18"), func() {
 		ExpectStepReconciled(nc)
 		Expect(drainStarted(nc)).To(BeTrue())
 		Expect(ExpectExists(ctx, env.Client, nc).Annotations).To(HaveKey(v1.NodeClaimTerminationTimestampAnnotationKey))
+		Expect(ExpectExists(ctx, env.Client, node).Labels).To(HaveKeyWithValue(corev1.LabelNodeExcludeBalancers, "karpenter"))
 
 		// The restart: the controller, its executor and steps with their moves, the eviction queue (newController) and
 		// cluster state's deletion marks are gone; the cluster keeps the drain's record.

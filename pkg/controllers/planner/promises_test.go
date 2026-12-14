@@ -94,6 +94,24 @@ var promises = []promise{
 		return nil
 	}},
 
+	{id: "F20", title: "a move excludes a source from external load balancers before it evicts a pod from it", check: func(w *world, at hook) error {
+		if at != afterSteps && at != afterEvictions {
+			return nil
+		}
+		nodes := w.nodesByName()
+		for _, r := range w.removals {
+			n, ok := nodes[r.node]
+			if r.move == nil || !ok {
+				continue
+			}
+			w.saw()
+			if n.Labels[corev1.LabelNodeExcludeBalancers] == "" {
+				return fmt.Errorf("move %s removed pod %s from node %s, which isn't excluded from external load balancers", r.move.String(), r.pod.Name, r.node)
+			}
+		}
+		return nil
+	}},
+
 	{id: "F3", title: "disruption budgets are never exceeded", check: func(w *world, at hook) error {
 		if at != afterPass {
 			return nil
@@ -745,6 +763,9 @@ func (w *world) reopened(name string) error {
 	switch {
 	case lo.SomeBy(n.Spec.Taints, func(t corev1.Taint) bool { return t.MatchTaint(&v1.DisruptedNoScheduleTaint) }):
 		return fmt.Errorf("node %s still has the disrupted taint", name)
+	case n.Labels[corev1.LabelNodeExcludeBalancers] != "":
+		// No world labels a node itself, so the label is a move's.
+		return fmt.Errorf("node %s is still excluded from external load balancers", name)
 	case nc.StatusConditions().Get(v1.ConditionTypeDisruptionReason) != nil:
 		return fmt.Errorf("NodeClaim %s still has DisruptionReason", nc.Name)
 	case nc.StatusConditions().Get(v1.ConditionTypeDrained) != nil:
@@ -781,6 +802,8 @@ func (w *world) noneClosedOutsideMoves() error {
 			return fmt.Errorf("node %s has the disrupted taint, and no move has it", n.Name)
 		case nc.StatusConditions().Get(v1.ConditionTypeDisruptionReason) != nil:
 			return fmt.Errorf("NodeClaim %s has DisruptionReason, and no move has it", nc.Name)
+		case n.Labels[corev1.LabelNodeExcludeBalancers] != "":
+			return fmt.Errorf("node %s is excluded from external load balancers, and no move has it", n.Name)
 		}
 		if sn := w.cluster.Node(nc.Status.ProviderID); sn != nil && sn.MarkedForDeletion() {
 			return fmt.Errorf("node %s is marked for deletion, and no move has it", n.Name)

@@ -501,10 +501,14 @@ func (s *Steps) drainAndRemove(ctx context.Context, m *Move) error {
 	return nil
 }
 
-// startDrain starts step 2. A move that evicts marks each source's NodeClaim Drained=Unknown, as the termination
+// startDrain starts step 2. Each source is labeled to be excluded from external load balancers first
+// (excludeFromLoadBalancers), before anything is evicted from it. A move that evicts marks each source's NodeClaim Drained=Unknown, as the termination
 // controller does when it starts a drain. Then the sources are being disrupted, so their events and metrics are
 // published, and the existing nodes the move places pods on are nominated again for the time the pods take to move.
 func (s *Steps) startDrain(ctx context.Context, m *Move) error {
+	if err := s.excludeFromLoadBalancers(ctx, m); err != nil {
+		return err
+	}
 	if err := s.stampDeadlines(ctx, m); err != nil {
 		return err
 	}
@@ -709,8 +713,9 @@ func (s *Steps) removeSource(ctx context.Context, nc *v1.NodeClaim) error {
 	return nil
 }
 
-// reopen gives sources back after a move stops before removing them: their pods come off the eviction queue, the
-// drain's record comes off their NodeClaims, and the taint and DisruptionReason come off. A source whose NodeClaim
+// reopen gives sources back after a move stops before removing them: the load-balancer exclusion label the move added
+// comes off, their pods come off the eviction queue, the drain's record comes off their NodeClaims, and the taint and
+// DisruptionReason come off. A source whose NodeClaim
 // another controller is deleting keeps everything: that controller owns its drain now.
 func (s *Steps) reopen(ctx context.Context, m *Move, sources ...*Candidate) error {
 	var open []*state.StateNode
@@ -734,10 +739,88 @@ func (s *Steps) reopen(ctx context.Context, m *Move, sources ...*Candidate) erro
 		}
 		open = append(open, src.StateNode)
 	}
+	// The label goes first: a node that still has the taint is reopened again after a restart, label included.
 	errs = append(errs,
+		includeInLoadBalancers(ctx, s.KubeClient, lo.Reject(open, func(n *state.StateNode, _ int) bool { return m.lbLabelFound(n) })...),
 		clearDrain(ctx, s.KubeClient, s.Clock, open...),
 		state.RequireNoScheduleTaint(ctx, s.KubeClient, false, open...),
 		state.ClearNodeClaimsCondition(ctx, s.KubeClient, s.Clock, v1.ConditionTypeDisruptionReason, open...))
+	return multierr.Combine(errs...)
+}
+
+// excludedBy is the value of the load-balancer exclusion label a move adds, the termination controller's
+// (Terminator.Taint).
+const excludedBy = "karpenter"
+
+// excludeFromLoadBalancers labels each source's node with node.kubernetes.io/exclude-from-external-load-balancers, as
+// the termination controller does when it taints a node it deletes (Terminator.Taint), so that load balancers stop
+// sending the node traffic before its pods are evicted. A node that already has the label keeps it as it is, and the
+// move records that, so that reopening the node leaves the label on (includeInLoadBalancers).
+func (s *Steps) excludeFromLoadBalancers(ctx context.Context, m *Move) error {
+	sources := lo.Filter(m.ActiveSources(), func(c *Candidate, _ int) bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		_, recorded := m.progress.lbLabelFound[c.Key()]
+		return !recorded
+	})
+	found := make([]*bool, len(sources))
+	errs := make([]error, len(sources))
+	workqueue.ParallelizeUntil(ctx, len(sources), len(sources), func(i int) {
+		node := &corev1.Node{}
+		if err := s.KubeClient.Get(ctx, types.NamespacedName{Name: sources[i].Node.Name}, node); err != nil {
+			errs[i] = client.IgnoreNotFound(err)
+			return
+		}
+		if _, ok := node.Labels[corev1.LabelNodeExcludeBalancers]; ok {
+			found[i] = lo.ToPtr(true)
+			return
+		}
+		stored := node.DeepCopy()
+		node.Labels = lo.Assign(node.Labels, map[string]string{corev1.LabelNodeExcludeBalancers: excludedBy})
+		if err := s.KubeClient.Patch(ctx, node, client.MergeFrom(stored)); err != nil {
+			errs[i] = client.IgnoreNotFound(err)
+			return
+		}
+		found[i] = lo.ToPtr(false)
+	})
+	m.mu.Lock()
+	if m.progress.lbLabelFound == nil {
+		m.progress.lbLabelFound = map[string]bool{}
+	}
+	for i, c := range sources {
+		if found[i] != nil {
+			m.progress.lbLabelFound[c.Key()] = *found[i]
+		}
+	}
+	m.mu.Unlock()
+	return multierr.Combine(errs...)
+}
+
+// lbLabelFound reports whether a source's node had the load-balancer exclusion label before the move's drain started.
+func (m *Move) lbLabelFound(n *state.StateNode) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.progress.lbLabelFound[NodeKey(n)]
+}
+
+// includeInLoadBalancers removes the load-balancer exclusion label a move added from nodes that are reopened: the
+// label with the value a move gives it (excludedBy). A node being deleted keeps it: its termination owns it.
+func includeInLoadBalancers(ctx context.Context, kubeClient client.Client, nodes ...*state.StateNode) error {
+	nodes = lo.Filter(nodes, func(n *state.StateNode, _ int) bool { return n.Node != nil })
+	errs := make([]error, len(nodes))
+	workqueue.ParallelizeUntil(ctx, len(nodes), len(nodes), func(i int) {
+		node := &corev1.Node{}
+		if err := kubeClient.Get(ctx, types.NamespacedName{Name: nodes[i].Node.Name}, node); err != nil {
+			errs[i] = client.IgnoreNotFound(err)
+			return
+		}
+		if node.Labels[corev1.LabelNodeExcludeBalancers] != excludedBy || !node.DeletionTimestamp.IsZero() {
+			return
+		}
+		stored := node.DeepCopy()
+		delete(node.Labels, corev1.LabelNodeExcludeBalancers)
+		errs[i] = client.IgnoreNotFound(kubeClient.Patch(ctx, node, client.MergeFrom(stored)))
+	})
 	return multierr.Combine(errs...)
 }
 

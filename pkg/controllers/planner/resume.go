@@ -123,6 +123,19 @@ func (s *Steps) ClearDrainRecords(ctx context.Context, nodes ...*state.StateNode
 	return clearDrain(ctx, s.KubeClient, s.Clock, lo.Filter(nodes, func(n *state.StateNode, _ int) bool { return drainRecorded(n) })...)
 }
 
+// IncludeInLoadBalancers removes the load-balancer exclusion label a lost move added (excludeFromLoadBalancers) from
+// nodes that are reopened after a restart: those still closed or with a drain's record, whose label has the value a
+// move gives it. It goes before the taint and the record come off, so that a node whose reopening is cut short is
+// reopened again.
+func (s *Steps) IncludeInLoadBalancers(ctx context.Context, nodes ...*state.StateNode) error {
+	return includeInLoadBalancers(ctx, s.KubeClient, lo.Filter(nodes, func(n *state.StateNode, _ int) bool {
+		if n.Node == nil || n.Node.Labels[corev1.LabelNodeExcludeBalancers] != excludedBy || (n.NodeClaim != nil && !n.NodeClaim.DeletionTimestamp.IsZero()) {
+			return false
+		}
+		return drainRecorded(n) || lo.ContainsBy(n.Node.Spec.Taints, func(t corev1.Taint) bool { return t.MatchTaint(&v1.DisruptedNoScheduleTaint) })
+	})...)
+}
+
 // drainRecorded reports whether a node's NodeClaim, not being deleted, carries a drain's record.
 func drainRecorded(n *state.StateNode) bool {
 	if n.NodeClaim == nil || !n.NodeClaim.DeletionTimestamp.IsZero() {

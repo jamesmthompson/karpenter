@@ -246,6 +246,9 @@ type progress struct {
 	resumed bool
 	// stopped: the move stopped, and its sources are being given back.
 	stopped bool
+	// lbLabelFound records, by source key, whether the source's node already had the load-balancer exclusion label
+	// when step 2 started (true), or the move added it (false). Reopening removes only a label the move added.
+	lbLabelFound map[string]bool
 }
 
 func (m *Move) sourceState(c *Candidate) sourceState {

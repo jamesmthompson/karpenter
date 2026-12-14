@@ -66,11 +66,14 @@ func consolidatableNodes(nodePool *v1.NodePool, n int) ([]*v1.NodeClaim, []*core
 	return nodeClaims, nodes
 }
 
-// expectReopened expects the node open again: no taint, no DisruptionReason or drain record on its NodeClaim, not
+// expectReopened expects the node open again: no taint or load-balancer exclusion label, no DisruptionReason or drain record on its NodeClaim, not
 // marked for deletion, and none of its pods on the eviction queue.
 func expectReopened(nc *v1.NodeClaim, node *corev1.Node) {
 	GinkgoHelper()
-	Expect(ExpectExists(ctx, env.Client, node).Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
+	stored := ExpectExists(ctx, env.Client, node)
+	Expect(stored.Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
+	// The load-balancer exclusion label a move adds comes off again.
+	Expect(stored.Labels).ToNot(HaveKeyWithValue(corev1.LabelNodeExcludeBalancers, "karpenter"))
 	nc = ExpectExists(ctx, env.Client, nc)
 	Expect(nc.DeletionTimestamp.IsZero()).To(BeTrue())
 	Expect(nc.StatusConditions().Get(v1.ConditionTypeDisruptionReason)).To(BeNil())
@@ -198,6 +201,36 @@ var _ = Describe("A move removes only empty nodes", func() {
 			Expect(stored.DeletionTimestamp.IsZero()).To(BeFalse())
 			Expect(stored.StatusConditions().IsTrue(v1.ConditionTypeDrained)).To(BeTrue())
 			ExpectExists(ctx, env.Client, keep)
+		})
+		It("excludes the source from external load balancers when its drain starts, before it evicts anything", Label("P0.6"), func() {
+			// Closed but not draining yet: the label comes with the drain, as upstream's comes with the termination taint.
+			Expect(ExpectExists(ctx, env.Client, source).Labels).ToNot(HaveKey(corev1.LabelNodeExcludeBalancers))
+			env.Clock.Step(termination.MinDrainTime)
+			ExpectStepReconciled(sourceNC)
+			Expect(drainStarted(sourceNC)).To(BeTrue())
+			Expect(ExpectExists(ctx, env.Client, source).Labels).To(HaveKeyWithValue(corev1.LabelNodeExcludeBalancers, "karpenter"))
+			// Nothing has been evicted yet: the pod is only queued.
+			Expect(evictionQueue.Has(moved)).To(BeTrue())
+			Expect(ExpectExists(ctx, env.Client, moved).DeletionTimestamp.IsZero()).To(BeTrue())
+		})
+		It("removes the load-balancer exclusion label when it stops and reopens the source, but keeps one the node had before", Label("P0.6"), func() {
+			// The source has a label of the user's own.
+			labeled := ExpectExists(ctx, env.Client, source)
+			labeled.Labels = lo.Assign(labeled.Labels, map[string]string{corev1.LabelNodeExcludeBalancers: "true"})
+			ExpectApplied(ctx, env.Client, labeled)
+			pdb := test.PodDisruptionBudget(test.PDBOptions{Labels: map[string]string{"app": "moved"}, MaxUnavailable: fromInt(1)})
+			env.Clock.Step(termination.MinDrainTime)
+			ExpectStepReconciled(sourceNC)
+			Expect(drainStarted(sourceNC)).To(BeTrue())
+			ExpectApplied(ctx, env.Client, pdb)
+			pdb.Status = policyv1.PodDisruptionBudgetStatus{ObservedGeneration: pdb.Generation, DisruptionsAllowed: 0, CurrentHealthy: 0, DesiredHealthy: 1, ExpectedPods: 1}
+			Expect(env.Client.Status().Update(ctx, pdb)).To(Succeed())
+			ExpectEvictionsCompleted(move)
+			env.Clock.Step(options.FromContext(ctx).DisruptionDrainTimeout + time.Second)
+			ExpectStepReconciled(sourceNC)
+			Expect(steps().Moves()).To(BeEmpty())
+			expectReopened(sourceNC, source)
+			Expect(ExpectExists(ctx, env.Client, source).Labels).To(HaveKeyWithValue(corev1.LabelNodeExcludeBalancers, "true"))
 		})
 		It("evicts a pod that bound to the source after it was closed and before it was empty", func() {
 			// kube-scheduler bound the pod before it saw the taint. The destinations check before step 2 judges it

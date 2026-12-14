@@ -31,6 +31,7 @@ import (
 	"github.com/awslabs/operatorpkg/singleton"
 	"github.com/samber/lo"
 	"go.uber.org/multierr"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/utils/clock"
 	controllerruntime "sigs.k8s.io/controller-runtime"
@@ -163,6 +164,12 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 	// interrupted goes on instead (Steps.StartPass).
 	steps := c.executor.Steps()
 	outdatedNodes := steps.StartPass(ctx, c.cluster.ListNodes(), slices.Concat(c.rounds.First, c.rounds.Second))
+	if err := steps.IncludeInLoadBalancers(ctx, outdatedNodes...); err != nil {
+		if errors.IsConflict(err) {
+			return reconciler.Result{Requeue: true}, nil
+		}
+		return reconciler.Result{}, serrors.Wrap(fmt.Errorf("removing the load-balancer exclusion label from nodes, %w", err), "label", corev1.LabelNodeExcludeBalancers)
+	}
 	if err := state.RequireNoScheduleTaint(ctx, c.kubeClient, false, outdatedNodes...); err != nil {
 		if errors.IsConflict(err) {
 			return reconciler.Result{Requeue: true}, nil

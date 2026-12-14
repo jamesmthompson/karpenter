@@ -53,6 +53,15 @@ terminal pods and pods already leaving aside), or when the node is not Ready and
 - Kind: guarantee
 - Upstream: P3.11
 
+**F20** A move that drains a source labels its node `node.kubernetes.io/exclude-from-external-load-balancers` when
+the drain starts, before it evicts any pod from it.
+- Rules: none of the lists; it is the order of the steps
+- Code: `steps.go` `startDrain`, `excludeFromLoadBalancers`
+- Test: F20. Every pod a move removed from a node, looked at after the steps and after the evictions: the node has
+  the label.
+- Kind: guarantee
+- Upstream: P0.6 (the termination controller adds it when it taints a deleted node, before any eviction)
+
 ## Budgets and limits
 
 **F3** When a move starts, the nodes of its NodePool being disrupted, its own initialized sources included, are no
@@ -112,19 +121,19 @@ pod; an eventual move does so only when its drain has a deadline, and only repai
 ## Stopping, restarting
 
 **F7** A move that stops or fails before removing a source leaves it as it found it: no disrupted taint, no
-DisruptionReason, no drain record (the Drained condition and the termination-timestamp annotation), no deletion mark
+load-balancer exclusion label unless the node had it before the move, no DisruptionReason, no drain record (the Drained condition and the termination-timestamp annotation), no deletion mark
 and no queued eviction, unless another controller is deleting its NodeClaim; its launches and the pods it evicted stay.
 - Rules: none of the lists; the steps' undo
-- Code: `steps.go` `reopen`, `unclose`, `finishStop`, `complete`, `clearDrain`
+- Code: `steps.go` `reopen`, `unclose`, `finishStop`, `complete`, `clearDrain`, `includeInLoadBalancers`
 - Test: F7. Each move that ends in a step has its sources looked at.
 - Kind: guarantee
 - Upstream: P3.11, P5.4 (upstream leaves the taint until the next pass)
 
-**F8** Except between a restart and the next pass, a node has the disrupted taint, a DisruptionReason or a deletion
-mark only while a move in flight has it as a source, or while its NodeClaim is being deleted.
+**F8** Except between a restart and the next pass, a node has the disrupted taint, a DisruptionReason, a deletion
+mark or the load-balancer exclusion label a move added only while a move in flight has it as a source, or while its NodeClaim is being deleted.
 - Rules: none of the lists; step 1 and the pass's cleanup
 - Code: `steps.go` `Start`, `close`; `executor.go` `result` (a move a check stopped wrote nothing);
-  `disruption/controller.go` `Reconcile` with `Steps.StartPass`
+  `disruption/controller.go` `Reconcile` with `Steps.StartPass` and `Steps.IncludeInLoadBalancers` (`resume.go`)
 - Test: F8. Every node is looked at after each pass, after the moves' steps, after the evictions and at the end of
   each step.
 - Kind: guarantee
