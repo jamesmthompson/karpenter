@@ -38,10 +38,10 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	disruptionmetrics "sigs.k8s.io/karpenter/pkg/controllers/disruption/metrics"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
-	staticdeprovisioning "sigs.k8s.io/karpenter/pkg/controllers/static/deprovisioning"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
@@ -308,8 +308,8 @@ var _ = Describe("Behavior comparison", func() {
 		})
 	})
 
-	// behavior_comparison.md section 5, item 8.
-	It("lets static deprovisioning delete the replacement, whatever the Underutilized budget, after a static drift move gives up its drain", Label("P1.30", "P7.3"), func() {
+	// behavior_comparison.md section 5, item 8: a static drift drain no longer gives up, as upstream's termination doesn't.
+	It("keeps draining a static drift move without a deadline past the drain timeout, and removes the source once the PDB allows", Label("P1.30", "P5.6", "P7.3"), func() {
 		static := test.StaticNodePool(v1.NodePool{Spec: v1.NodePoolSpec{
 			Replicas: new(int64(1)),
 			Disruption: v1.Disruption{Budgets: []v1.Budget{
@@ -352,21 +352,24 @@ var _ = Describe("Behavior comparison", func() {
 		ExpectApplied(ctx, env.Client, pdb)
 		pdbStatus(pdb, 0, 0, 1, 1)
 		ExpectEvictionsCompleted(move)
+		disruptionmetrics.DrainsAbandonedTotal.Reset()
 		env.Clock.Step(options.FromContext(ctx).DisruptionDrainTimeout + time.Second)
 		ExpectStepReconciled(sourceNC)
-		Expect(steps().Moves()).To(BeEmpty())
-		expectComparisonReopened(sourceNC, source)
-		// The reopened source is active again beside its replacement: two NodeClaims for one replica.
-		ExpectStateNodePoolCount(cluster, static.Name, 2, 0, 0)
+		// Still draining: the source stays closed, its pod stays queued, and nothing was given up.
+		Expect(steps().Moves()).To(HaveLen(1))
+		Expect(ExpectExists(ctx, env.Client, source).Spec.Taints).To(ContainElement(v1.DisruptedNoScheduleTaint))
+		Expect(drainStarted(sourceNC)).To(BeTrue())
+		Expect(evictionQueue.Has(pod)).To(BeTrue())
+		_, abandoned := FindMetricWithLabelValues("karpenter_voluntary_disruption_drains_abandoned_total", map[string]string{"nodepool": static.Name})
+		Expect(abandoned).To(BeFalse())
+		Expect(ExpectNodeClaims(ctx, env.Client)).To(ContainElement(HaveField("Name", replacement)))
 
-		ExpectObjectReconciled(ctx, env.Client, staticdeprovisioning.NewController(env.Client, cluster, cloudProvider, env.Clock, recorder), static)
-		// It deletes the emptier one, the replacement, directly: no budget, no move.
-		active := lo.FilterMap(ExpectNodeClaims(ctx, env.Client), func(nc *v1.NodeClaim, _ int) (string, bool) {
-			return nc.Name, nc.DeletionTimestamp.IsZero()
-		})
-		Expect(active).To(ConsistOf(sourceNC.Name))
-		Expect(active).ToNot(ContainElement(replacement))
-		Expect(ExpectExists(ctx, env.Client, pod).Spec.NodeName).To(Equal(source.Name))
+		// The PDB allows the eviction again: the drain finishes and the source is removed.
+		pdbStatus(pdb, 1, 1, 1, 1)
+		ExpectEvictionsCompleted(move)
+		ExpectStepsReconciled(sourceNC)
+		Expect(steps().Moves()).To(BeEmpty())
+		Expect(ExpectExists(ctx, env.Client, sourceNC).DeletionTimestamp.IsZero()).To(BeFalse())
 	})
 
 	// behavior_comparison.md section 5, item 10 (the disruption half; budget parsing is in pkg/apis).

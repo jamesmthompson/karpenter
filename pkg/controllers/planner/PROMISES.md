@@ -200,12 +200,15 @@ NodePool's cost saved, over its share of the NodePool's disruption cost, is at l
 
 **F15** A graceful move's drain has no deadline (it gives up after `--disruption-drain-timeout` instead), and an
 eventual move's drain is bounded by its source's terminationGracePeriod, stamped when the drain starts and no later.
+Only a graceful move gives up its drain: an eventual or repair drain without a bound waits as long as it takes.
 - Rules: none of the lists
 - Code: `move.go` `DrainBound`; `steps.go` `stampDeadlines`, `drainAndRemove`
 - Test: F15. When a move's drain starts, its sources' termination-timestamp annotations are compared with the move's
-  class and the NodeClaims' terminationGracePeriod.
+  class and the NodeClaims' terminationGracePeriod. The worlds' drains don't last 15 minutes, so who gives up is tried
+  by specs in `disruption/drainfirst_test.go`, `repair_test.go` and `comparison_test.go` instead.
 - Kind: guarantee
-- Upstream: P3.18. Upstream bounds every deletion by deletion plus the terminationGracePeriod (divergence T12).
+- Upstream: P3.18, P3.19. Upstream bounds every deletion by deletion plus the terminationGracePeriod (divergence T12),
+  and never gives up a drain.
 
 **F16** A move starts draining only when its sources' pods fit on initialized nodes or on its launches, or, as
 mainline, when they would but for pods that aren't the move's taking room on the nodes its launches became, and then

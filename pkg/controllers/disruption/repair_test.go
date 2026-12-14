@@ -30,6 +30,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clocktesting "k8s.io/utils/clock/testing"
@@ -251,6 +252,39 @@ var _ = Describe("Repair", func() {
 		ExpectMetricCounterValue(disruption.NodeClaimsUnhealthyDisruptedTotal, 1, metricLabels)
 		ExpectNodeClaimsCascadeDeletion(ctx, env.Client, nodeClaim)
 		ExpectNotFound(ctx, env.Client, nodeClaim)
+	})
+
+	It("never gives up a repair drain without a bound, as upstream's termination keeps draining", Label("P5.6"), func() {
+		initNode(nodeClaim, node)
+		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
+		nodeClaim.Finalizers = append(nodeClaim.Finalizers, "test/keep")
+		ExpectApplied(ctx, env.Client, nodeClaim)
+		DeferCleanup(func() { ExpectFinalizersRemoved(ctx, env.Client, nodeClaim) })
+		bindReschedulablePod(node)
+		markUnhealthy(node, "BadNode")
+		env.Clock.Step(31 * time.Minute)
+		ExpectSingletonReconciled(ctx, repairController)
+		moves := steps().Moves()
+		Expect(moves).To(HaveLen(1))
+		move := moves[0]
+		Expect(move.DrainBound(move.Sources()[0])).To(BeNil())
+		ExpectMakeMoveLaunchesReady(ctx, env.Client, env.Clock, cluster, cloudProvider, move)
+		env.Clock.Step(termination.MinDrainTime)
+		ExpectStepReconciled(nodeClaim)
+		Expect(drainStarted(nodeClaim)).To(BeTrue())
+		// The broken node's pod is not Ready, so its PDB allows no eviction, for good.
+		pdb := test.PodDisruptionBudget(test.PDBOptions{Labels: map[string]string{"repair-test": "true"}, MaxUnavailable: fromInt(1)})
+		ExpectApplied(ctx, env.Client, pdb)
+		pdb.Status = policyv1.PodDisruptionBudgetStatus{ObservedGeneration: pdb.Generation, DisruptionsAllowed: 0, CurrentHealthy: 0, DesiredHealthy: 1, ExpectedPods: 1}
+		Expect(env.Client.Status().Update(ctx, pdb)).To(Succeed())
+		ExpectEvictionsCompleted(move)
+		for range 3 {
+			env.Clock.Step(options.FromContext(ctx).DisruptionDrainTimeout + time.Second)
+			ExpectStepReconciled(nodeClaim)
+		}
+		Expect(steps().Moves()).To(ContainElement(move))
+		Expect(ExpectExists(ctx, env.Client, node).Spec.Taints).To(ContainElement(v1.DisruptedNoScheduleTaint))
+		Expect(steps().HeldBack(nodeClaim.Status.ProviderID)).To(BeFalse())
 	})
 
 	It("should delete an empty unhealthy node without pre-spinning a replacement", func() {

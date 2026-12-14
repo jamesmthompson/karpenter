@@ -381,6 +381,61 @@ var _ = Describe("A move removes only empty nodes", func() {
 		})
 	})
 
+	Context("An eventual or repair drain without a deadline", func() {
+		// pdbBlocks has a PDB that allows no eviction hold pod.
+		pdbBlocks := func(pod *corev1.Pod) {
+			GinkgoHelper()
+			pod.Labels = lo.Assign(pod.Labels, map[string]string{"app": "held"})
+			ExpectApplied(ctx, env.Client, pod)
+			pdb := test.PodDisruptionBudget(test.PDBOptions{Labels: map[string]string{"app": "held"}, MaxUnavailable: fromInt(1)})
+			ExpectApplied(ctx, env.Client, pdb)
+			pdb.Status = policyv1.PodDisruptionBudgetStatus{ObservedGeneration: pdb.Generation, DisruptionsAllowed: 0, CurrentHealthy: 0, DesiredHealthy: 1, ExpectedPods: 1}
+			Expect(env.Client.Status().Update(ctx, pdb)).To(Succeed())
+		}
+		// expectStillDraining steps past the drain timeout and expects the move still draining its source, as upstream's
+		// termination keeps draining a deleted node.
+		expectStillDraining := func(nc *v1.NodeClaim, node *corev1.Node, move *planner.Move) {
+			GinkgoHelper()
+			ExpectEvictionsCompleted(move)
+			disruptionmetrics.DrainsAbandonedTotal.Reset()
+			for range 3 {
+				env.Clock.Step(options.FromContext(ctx).DisruptionDrainTimeout + time.Second)
+				ExpectStepReconciled(nc)
+			}
+			Expect(steps().Moves()).To(ContainElement(move))
+			Expect(drainStarted(nc)).To(BeTrue())
+			Expect(ExpectExists(ctx, env.Client, node).Spec.Taints).To(ContainElement(v1.DisruptedNoScheduleTaint))
+			Expect(steps().HeldBack(nc.Status.ProviderID)).To(BeFalse())
+			_, abandoned := FindMetricWithLabelValues("karpenter_voluntary_disruption_drains_abandoned_total", map[string]string{})
+			Expect(abandoned).To(BeFalse())
+		}
+		AfterEach(func() {
+			for _, nc := range ExpectNodeClaims(ctx, env.Client) {
+				ExpectFinalizersRemoved(ctx, env.Client, nc)
+			}
+		})
+		It("never gives up a drift drain without a terminationGracePeriod", Label("P5.6"), func() {
+			dnp := backoffNodePool()
+			nc, node, _ := driftedNodeClaimAndNode(dnp.Name, -time.Hour, nil)
+			nc.Finalizers = append(nc.Finalizers, "test/keep")
+			ExpectApplied(ctx, env.Client, dnp, nc, node)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nc})
+			pod := bindPodTo(node, nil)
+			ExpectPodsStateUpdated(pod)
+			ExpectSingletonReconciled(ctx, disruptionController)
+			move := moveFor(nc)
+			Expect(move).ToNot(BeNil())
+			Expect(move.Facts.Class).To(Equal(planner.Eventual))
+			Expect(move.DrainBound(move.Sources()[0])).To(BeNil())
+			ExpectMakeMoveLaunchesReady(ctx, env.Client, env.Clock, cluster, cloudProvider, move)
+			env.Clock.Step(termination.MinDrainTime)
+			ExpectStepReconciled(nc)
+			Expect(drainStarted(nc)).To(BeTrue())
+			pdbBlocks(pod)
+			expectStillDraining(nc, node, move)
+		})
+	})
+
 	Context("A consolidation replace", func() {
 		// The kind run's false stop (multipoolbal seed 3): the source holds a large pod with no constraints and a smaller
 		// pod that can't go to the destination. Planning put the large pod on the destination and

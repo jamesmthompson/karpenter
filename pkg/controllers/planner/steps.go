@@ -109,8 +109,8 @@ var errDraining = fmt.Errorf("draining")
 // again, and the wait doesn't count against the wait for its launches.
 var errAwaitingAdmission = fmt.Errorf("waiting for admission to step 2")
 
-// drainAbandonedError says a move gave up draining its sources: their drain had no deadline and ran past the drain
-// timeout (options.DisruptionDrainTimeout).
+// drainAbandonedError says a graceful move gave up draining its sources: its drain ran past the drain timeout
+// (options.DisruptionDrainTimeout).
 type drainAbandonedError struct{ timeout time.Duration }
 
 func (e *drainAbandonedError) Error() string {
@@ -489,10 +489,11 @@ func (s *Steps) drainAndRemove(ctx context.Context, m *Move) error {
 		return err
 	}
 	if draining > 0 {
-		// A drain with no deadline can wait on a PodDisruptionBudget forever, so the move gives up after the timeout.
+		// A graceful drain has no deadline and can wait on a PodDisruptionBudget forever, so the move gives up after the
+		// timeout. An eventual or repair drain never gives up, as upstream's termination doesn't: it ends at its
+		// deadline, or waits for as long as it takes if it has none.
 		timeout := options.FromContext(ctx).DisruptionDrainTimeout
-		unbounded := lo.SomeBy(m.ActiveSources(), func(c *Candidate) bool { return m.deadline(c) == nil })
-		if timeout > 0 && unbounded && s.Clock.Since(m.progress.drainStart) > timeout {
+		if timeout > 0 && m.Facts.Class == Graceful && s.Clock.Since(m.progress.drainStart) > timeout {
 			return &unrecoverable{&drainAbandonedError{timeout: timeout}}
 		}
 		return errDraining

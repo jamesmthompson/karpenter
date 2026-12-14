@@ -356,7 +356,8 @@ func (m *Move) logValues() []any {
 
 // DrainBound is how long the drain of a source may take before what it couldn't evict is deleted, or nil for no
 // deadline. A graceful move has none: it gives up after the drain timeout instead. An eventual move is bounded by the
-// NodeClaim's terminationGracePeriod, and any move by DrainWithin, whichever is shorter.
+// NodeClaim's terminationGracePeriod, and any move by DrainWithin, whichever is shorter. An eventual or repair move
+// with no bound never gives up: its drain waits as long as it takes, as upstream's termination does.
 func (m *Move) DrainBound(src *Candidate) *time.Duration {
 	if m.Facts.Class == Graceful {
 		return nil
