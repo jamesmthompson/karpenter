@@ -160,7 +160,8 @@ const CheckBalanced = "balanced"
 //     moves are simulated and then rejected by the score, which counts them, so the rejection is seen (H13);
 //   - Plan.Add: the score, against the NodePools' totals read once for the plan, which also sets the move's Score
 //     and publishes the scores (logScores, publishApproved, recordScores), approved or not; a move Add takes
-//     publishes ConsolidationCandidate on each source;
+//     publishes ConsolidationCandidate on each source. Plan.Takes publishes nothing, but keeps the scores of the last
+//     move it rejects for Plan.PublishRejected;
 //   - the balanced check, before step 1: the move's savings, from current prices, still pass against the NodePools'
 //     current totals, with its sources' current disruption cost (balancedNow).
 var balancedRule = moveRule{
@@ -186,12 +187,17 @@ var balancedRule = moveRule{
 		totals := p.balancedTotals(ctx)
 		approved, scores, lowest := balancedVerdict(m.Savings(), m.Sources(), totals)
 		m.Score = lowest
-		if publish {
-			p.publish(m, func() {
-				logScores(ctx, m, scores, totals)
-				p.publishApproved(m, scores)
-				recordScores(m, scores)
-			})
+		publishScores := func() {
+			logScores(ctx, m, scores, totals)
+			p.publishApproved(m, scores)
+			recordScores(m, scores, approved)
+		}
+		switch {
+		case publish:
+			p.publish(m, publishScores)
+		case !approved:
+			// Takes publishes nothing; it keeps the last rejection for PublishRejected.
+			p.rejected = &heldPublication{move: m, publish: publishScores}
 		}
 		return approved
 	},
@@ -287,16 +293,17 @@ func (p *Plan) publishApproved(m *Move, scores map[string]balancedScore) {
 }
 
 // recordScores counts a move the Balanced rule judged in ConsolidationMovesTotal, in each of its sources' NodePools,
-// and observes its score in each NodePool it was scored in.
-func recordScores(m *Move, scores map[string]balancedScore) {
+// with the move's decision (approved), and observes its score in each NodePool it was scored in, with that NodePool's
+// decision, as upstream (ApproveCommand, EmitMultiNodeEvents).
+func recordScores(m *Move, scores map[string]balancedScore, approved bool) {
 	for pool, cs := range lo.GroupBy(m.Sources(), func(c *Candidate) string { return c.NodePool.Name }) {
-		s, scored := scores[pool]
-		decision := lo.Ternary(scored && !s.approved(), RejectedDecision, ApprovedDecision)
-		labels := map[string]string{disruptionmetrics.DecisionLabel: string(decision), metrics.NodePoolLabel: pool,
-			disruptionmetrics.PolicyLabel: string(cs[0].NodePool.Spec.Disruption.ConsolidationPolicy)}
-		disruptionmetrics.ConsolidationMovesTotal.Inc(labels)
-		if scored {
-			disruptionmetrics.ConsolidationScoreHistogram.Observe(s.value(), labels)
+		policy := string(cs[0].NodePool.Spec.Disruption.ConsolidationPolicy)
+		labels := func(d Decision) map[string]string {
+			return map[string]string{disruptionmetrics.DecisionLabel: string(d), metrics.NodePoolLabel: pool, disruptionmetrics.PolicyLabel: policy}
+		}
+		disruptionmetrics.ConsolidationMovesTotal.Inc(labels(lo.Ternary(approved, ApprovedDecision, RejectedDecision)))
+		if s, scored := scores[pool]; scored {
+			disruptionmetrics.ConsolidationScoreHistogram.Observe(s.value(), labels(lo.Ternary(s.approved(), ApprovedDecision, RejectedDecision)))
 		}
 	}
 }

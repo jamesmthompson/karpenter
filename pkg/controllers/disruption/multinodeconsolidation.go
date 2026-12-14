@@ -98,6 +98,10 @@ func (m *MultiNodeConsolidation) Generate(ctx context.Context, p *planner.Plan, 
 			best = mv
 		}
 	}
+	// As upstream, a search that found nothing publishes the Balanced scores of the last command it rejected.
+	if best == nil {
+		p.PublishRejected()
+	}
 	return m.add(ctx, p, best)
 }
 

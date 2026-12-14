@@ -59,6 +59,9 @@ type Plan struct {
 	// (Pass.dedupe). The second round's plans hold, since their methods plan independently.
 	holding bool
 	held    []heldPublication
+	// rejected is what the Balanced rule would publish for the last move Takes judged that it rejected
+	// (PublishRejected).
+	rejected *heldPublication
 }
 
 // heldPublication is what Add publishes and counts for a move, held back while the plan is holding.
@@ -137,6 +140,17 @@ func (p *Plan) Add(ctx context.Context, m *Move) bool {
 // Takes reports whether Add would take the move now, by the same checks, publishing and charging nothing. A search
 // that compares moves before it chooses one (multi-node consolidation's) calls it, then adds the one it chooses.
 func (p *Plan) Takes(ctx context.Context, m *Move) bool { return p.judge(ctx, m, false) }
+
+// PublishRejected publishes, once, what Add would have published for the last move Takes judged that the Balanced
+// rule rejected: its counts and scores (ConsolidationMovesTotal with decision "rejected", the score histogram), and no
+// rejection event. A search that compared moves with Takes and chose none calls it, as upstream's multi-node
+// consolidation published its last rejected command (EmitMultiNodeEvents), not one per command it tried.
+func (p *Plan) PublishRejected() {
+	if r := p.rejected; r != nil {
+		p.rejected = nil
+		p.publish(r.move, r.publish)
+	}
+}
 
 // judge runs what Add runs on m, publishing what the rules find if publish.
 func (p *Plan) judge(ctx context.Context, m *Move, publish bool) bool {

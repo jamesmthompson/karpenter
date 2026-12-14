@@ -936,5 +936,19 @@ var _ = Describe("Balanced Consolidation", func() {
 			Expect(recorder.Calls(events.ConsolidationApproved)).To(Equal(0))
 			Expect(recorder.Calls(events.ConsolidationRejected)).To(Equal(0))
 		})
+		// T23: upstream's multi-node search, finding nothing, published its last rejected command's counts and scores
+		// once (multinodeconsolidation.go:180-184 at 73616288), and no rejection event.
+		It("publishes the counts and scores of multi-node's last rejected command when it finds no move", func() {
+			disruptionController = newPlannerController(plannerMethod[*disruption.MultiNodeConsolidation]())
+			unpriced(3)
+			counted, observed := counterValue("karpenter_consolidation_moves_total", rejected), histogramCount("karpenter_consolidation_score", rejected)
+			ExpectSingletonReconciled(ctx, disruptionController)
+			Expect(steps().Moves()).To(BeEmpty())
+			// The search tried one prefix, two nodes, which the score rejected: one count and one score.
+			Expect(counterValue("karpenter_consolidation_moves_total", rejected) - counted).To(Equal(1.0))
+			Expect(histogramCount("karpenter_consolidation_score", rejected) - observed).To(Equal(uint64(1)))
+			Expect(recorder.Calls(events.ConsolidationApproved)).To(Equal(0))
+			Expect(recorder.Calls(events.ConsolidationRejected)).To(Equal(0))
+		})
 	})
 })

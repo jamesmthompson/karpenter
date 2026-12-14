@@ -133,7 +133,8 @@ stopped them; the framework records the stop and keeps where to resume. A loop o
 starts the next pass where it stopped. A search that isn't a loop keeps its progress in `planner.Resume(p, items,
 start)` (the state the last pass stopped at, if it searched the same items, or start) and returns when
 `p.OutOfTime()` reports true; the state it holds then is where the next pass resumes. `Covered` returns the candidates the budget covers together, and `Takes` asks whether
-`Add` would take a move without adding it (multi-node consolidation compares moves before it adds one). A Search
+`Add` would take a move without adding it (multi-node consolidation compares moves before it adds one);
+`PublishRejected` publishes the Balanced scores of the last move `Takes` rejected, for a search that chose none. A Search
 method that searched every candidate, wasn't stopped, was never refused for budget and added nothing skips
 generating until the cluster changes.
 
