@@ -112,6 +112,23 @@ var promises = []promise{
 		return nil
 	}},
 
+	{id: "F21", title: "a graceful move starts its drain within the wait for its launches, or stops", check: func(w *world, at hook) error {
+		if at != afterSteps {
+			return nil
+		}
+		limit := w.steps().MaxRetryDuration()
+		for _, m := range w.steps().Moves() {
+			if m.Facts.Class != planner.Graceful || len(m.Of(planner.UnbindPod)) == 0 || w.drainSeen.Has(m.ID.String()) || w.resumedIDs.Has(m.ID.String()) {
+				continue
+			}
+			w.saw()
+			if age := env.Clock.Since(m.CreatedAt); age > limit {
+				return fmt.Errorf("graceful move %s is %s old and hasn't started its drain, past the %s the wait for its launches allows", m.String(), age, limit)
+			}
+		}
+		return nil
+	}},
+
 	{id: "F3", title: "disruption budgets are never exceeded", check: func(w *world, at hook) error {
 		if at != afterPass {
 			return nil

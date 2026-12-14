@@ -32,6 +32,7 @@ import (
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	disruptionmetrics "sigs.k8s.io/karpenter/pkg/controllers/disruption/metrics"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination"
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
@@ -191,7 +192,7 @@ var _ = Describe("Moves whose pods share a PodDisruptionBudget", func() {
 		allow(pdb, 0)
 		ExpectStepReconciled(second.Sources()[0].NodeClaim)
 		waiting(second)
-		// Waiting for another drain isn't waiting for the launches: the launch timeout doesn't stop it.
+		// An eventual move's wait for another drain isn't bounded by the wait for its launches: it isn't stopped.
 		env.Clock.Step(steps().MaxRetryDuration())
 		ExpectStepReconciled(second.Sources()[0].NodeClaim)
 		waiting(second)
@@ -205,6 +206,40 @@ var _ = Describe("Moves whose pods share a PodDisruptionBudget", func() {
 		for _, l := range second.Launches() {
 			ExpectExists(ctx, env.Client, &v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: l.Name}})
 		}
+	})
+	It("stops a graceful move that waits for another drain under its PDB longer than the wait for its launches, reopens its source and keeps its launch", Label("P4.4", "P5.3"), func() {
+		pdb := pdbFor("paced")
+		podOn(nodes[0], "paced")
+		podOn(nodes[1], "paced")
+		first := start(nodes[0])[0]
+		// The second move is graceful: a consolidation's replace, made the same way, planned while the PDB allows.
+		nct := pscheduling.NewNodeClaimTemplate(nodePool)
+		nct.InstanceTypeOptions = []*cloudprovider.InstanceType{it}
+		moves, err := generate(&gracefulReplace{&replaceFromTemplate{Drift: plannerMethod[*disruption.Drift](), node: nodes[1].Name, nc: &pscheduling.NodeClaim{NodeClaimTemplate: *nct}}})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(moves).To(HaveLen(1))
+		second := moves[0]
+		Expect(second.Facts.Class).To(Equal(planner.Graceful))
+		Expect(disruptionController.Executor().Execute(ctx, []*planner.Move{second}).Started).To(HaveLen(1))
+		ExpectMakeMoveLaunchesReady(ctx, env.Client, env.Clock, cluster, cloudProvider, second)
+		env.Clock.Step(termination.MinDrainTime)
+		drained(first)
+		allow(pdb, 0)
+		ExpectStepReconciled(second.Sources()[0].NodeClaim)
+		waiting(second)
+
+		disruptionmetrics.FailedValidationsTotal.Reset()
+		env.Clock.Step(steps().MaxRetryDuration())
+		ExpectStepReconciled(second.Sources()[0].NodeClaim)
+		// Stopped as upstream abandons a command whose validation fails: reopened, counted, and its launch kept.
+		Expect(moveFor(second.Sources()[0].NodeClaim)).To(BeNil())
+		expectReopened(second.Sources()[0].NodeClaim, nodes[1])
+		ExpectMetricCounterValue(disruptionmetrics.FailedValidationsTotal, 1, map[string]string{"consolidation_type": "single"})
+		for _, l := range second.Launches() {
+			ExpectExists(ctx, env.Client, &v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: l.Name}})
+		}
+		// The drift drain it waited on goes on.
+		Expect(moveFor(first.Sources()[0].NodeClaim)).To(BeIdenticalTo(first))
 	})
 	It("holds the second move while the first, under a PDB that allows 1, has a pod left to evict", Label("P4.4"), func() {
 		pdbFor("paced")
@@ -490,4 +525,13 @@ func pendingPod(app string) *corev1.Pod {
 	})
 	ExpectApplied(ctx, env.Client, p)
 	return p
+}
+
+// gracefulReplace is replaceFromTemplate as a graceful method: its moves are held to what consolidation's are.
+type gracefulReplace struct{ *replaceFromTemplate }
+
+func (g *gracefulReplace) Facts() planner.Facts {
+	f := g.Drift.Facts()
+	f.Class, f.Metric = planner.Graceful, "single"
+	return f
 }

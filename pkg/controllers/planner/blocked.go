@@ -255,8 +255,9 @@ const DrainHold = 2 * time.Minute
 //     couldn't evict at the deadline, so waiting only delays that. These pods don't count against other moves either.
 //
 // A move holds the PDBs it evicts under from its checks before step 2 through the drain, as it holds the NodePools
-// whose limits it rechecks from its checks before step 1 through step 1. A move that waits is not stopped, and the
-// wait doesn't count against the wait for its launches; the steps poll again.
+// whose limits it rechecks from its checks before step 1 through step 1. A move that waits is not stopped; the steps
+// poll again. A graceful move waits no longer than the wait for its launches allows, from its creation, and then stops
+// (waitOrDrain); an eventual or repair move waits as long as the drains it waits on.
 type pdbDrains struct {
 	e        *Executor
 	draining map[uuid.UUID]*drainHolder

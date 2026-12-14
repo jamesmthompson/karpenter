@@ -150,6 +150,18 @@ back (as in F7) every other node a lost move had.
   and budget reason but not the method's own checks, so a check of a method's that runs before step 2 doesn't run
   for it; no method has one today.
 
+**F21** A graceful move that evicts starts its drain within the wait for its launches (10 minutes to an hour from its
+creation, growing with the moves in flight), or it stops and gives its sources back (F7); the wait for admission to
+step 2 counts. An eventual or repair move waits for admission for as long as the drains it waits on.
+- Rules: `CheckAdmission` (the name its stop is reported under)
+- Code: `steps.go` `waitOrDrain`, `admissionTimedOut`; `blocked.go` `pdbDrains`
+- Test: F21. After the moves' steps, no graceful move that evicts and hasn't started its drain is older than the wait
+  for its launches. The worlds' steps add up to less than 10 minutes, so the bound itself is tried by the spec in
+  `disruption/pdbdrain_test.go` ("stops a graceful move that waits ...").
+- Kind: guarantee
+- Upstream: P5.3 (a command that hasn't deleted its candidates by the retry duration fails and is rolled back);
+  upstream has no wait for admission (U-G11).
+
 ## Moves together
 
 **F10** A node is the source of at most one move in flight, and while it is, no method sees it as a candidate.

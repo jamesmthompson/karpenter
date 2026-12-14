@@ -106,8 +106,19 @@ func isUnrecoverable(err error) bool {
 var errDraining = fmt.Errorf("draining")
 
 // errAwaitingAdmission says a move waits before step 2 while a rule holds it there (Executor.admitted): it is polled
-// again, and the wait doesn't count against the wait for its launches.
+// again. For a graceful move the wait counts against the wait for its launches (waitOrDrain).
 var errAwaitingAdmission = fmt.Errorf("waiting for admission to step 2")
+
+// CheckAdmission names the stop of a graceful move that waited for admission to step 2 (Executor.admitted) longer
+// than the wait for its launches allows: it labels FailedValidationsTotal and ConsolidationRejected events as a
+// check's name does.
+const CheckAdmission = "admission"
+
+// admissionTimedOut is the stop of a graceful move that has waited for admission to step 2 since its creation, for
+// waited, longer than the wait for its launches allows.
+func admissionTimedOut(m *Move, waited time.Duration) error {
+	return &stopError{Check: CheckAdmission, Step: Step2, Err: Fail("waited %s for another move's drain under a PodDisruptionBudget", waited.Round(time.Second))}
+}
 
 // drainAbandonedError says a graceful move gave up draining its sources: its drain ran past the drain timeout
 // (options.DisruptionDrainTimeout).
@@ -409,8 +420,20 @@ func (s *Steps) waitOrDrain(ctx context.Context, m *Move) (err error) {
 	// The number of sources in flight stands for the cloud provider's traffic: the more, the longer the wait.
 	retryDuration := s.maxRetryDuration()
 	defer func() {
-		// The retry duration bounds the wait for the launches, not the drain or the wait for another move's drain.
-		if m.progress.drainStart.IsZero() && !goerrors.Is(err, errAwaitingAdmission) && s.Clock.Since(m.CreatedAt) > retryDuration {
+		// The retry duration bounds the wait for the launches, counted from the move's creation, as upstream bounds a
+		// command until it deletes its candidates. It doesn't bound the drain. A graceful move's wait for admission to
+		// step 2 counts against it too: once it runs out, the move stops (admissionTimedOut), as upstream abandons a
+		// command whose validation fails. An eventual or repair move waits for admission as long as the drains it
+		// waits on, as upstream's termination would wait on the PDB.
+		if s.Clock.Since(m.CreatedAt) <= retryDuration {
+			return
+		}
+		switch {
+		case goerrors.Is(err, errAwaitingAdmission):
+			if m.Facts.Class == Graceful {
+				err = &unrecoverable{admissionTimedOut(m, s.Clock.Since(m.CreatedAt))}
+			}
+		case m.progress.drainStart.IsZero():
 			err = &unrecoverable{serrors.Wrap(fmt.Errorf("command reached timeout, %w", err), "duration", s.Clock.Since(m.CreatedAt))}
 		}
 	}()
