@@ -155,7 +155,9 @@ func balancedVerdict(savings float64, sources []*Candidate, totals map[string]no
 const CheckBalanced = "balanced"
 
 // balancedRule: a move that unbinds pods under the Underutilized budget (isBalanced) is held to the Balanced rule:
-//   - Plan.Allows, on deleting sources: a delete saves the most, so a source that fails it here fails it in any move;
+//   - Plan.Allows, on deleting sources: a delete saves the most, so a source that fails it here fails it in any move.
+//     As upstream's pre-filter (CanPassThreshold), a NodePool with no total cost (prices unknown) lets it through: its
+//     moves are simulated and then rejected by the score, which counts them, so the rejection is seen (H13);
 //   - Plan.Add: the score, against the NodePools' totals read once for the plan, which also sets the move's Score
 //     and publishes the scores (logScores, publishApproved, recordScores), approved or not; a move Add takes
 //     publishes ConsolidationCandidate on each source;
@@ -176,8 +178,9 @@ var balancedRule = moveRule{
 		return nil
 	},
 	allows: func(ctx context.Context, p *Plan, m *Move) bool {
-		approved, _, _ := balancedVerdict(SumPrice(m.Sources()), m.Sources(), p.balancedTotals(ctx))
-		return approved
+		totals := p.balancedTotals(ctx)
+		_, scores, _ := balancedVerdict(SumPrice(m.Sources()), m.Sources(), totals)
+		return lo.EveryBy(lo.Keys(scores), func(pool string) bool { return scores[pool].approved() || totals[pool].Cost <= 0 })
 	},
 	judge: func(ctx context.Context, p *Plan, m *Move, publish bool) bool {
 		totals := p.balancedTotals(ctx)

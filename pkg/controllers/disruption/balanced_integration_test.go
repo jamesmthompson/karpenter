@@ -28,9 +28,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
+	disruptionmetrics "sigs.k8s.io/karpenter/pkg/controllers/disruption/metrics"
 	"sigs.k8s.io/karpenter/pkg/controllers/planner"
 	"sigs.k8s.io/karpenter/pkg/events"
+	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
@@ -884,4 +888,53 @@ var _ = Describe("Balanced Consolidation", func() {
 		})
 	})
 
+	// H13: with unknown prices a Balanced NodePool has no total cost, and every move in it is rejected. As upstream, the
+	// delete bound lets such candidates through, so their moves are simulated and their rejections counted.
+	Context("Unknown prices", func() {
+		const zone = "test-zone-1"
+		var rejected map[string]string
+		// unpriced makes n consolidatable nodes of an instance type whose price is unknown (0), each with one 2 CPU pod
+		// that fits on any other of them.
+		unpriced := func(n int) []*v1.NodeClaim {
+			GinkgoHelper()
+			it := fake.NewInstanceType("unpriced",
+				fake.WithResources(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), corev1.ResourcePods: resource.MustParse("100")}),
+				fake.WithOfferings(cloudprovider.Offering{Available: true, Compatible: true, Price: 0,
+					Requirements: scheduling.NewLabelRequirements(map[string]string{v1.CapacityTypeLabelKey: v1.CapacityTypeOnDemand, corev1.LabelTopologyZone: zone})}))
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{it}
+			ExpectSingletonReconciled(ctx, pricingController)
+			ExpectApplied(ctx, env.Client, nodePool)
+			nodeClaims, nodes := test.NodeClaimsAndNodes(n, v1.NodeClaim{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: nodePool.Name, corev1.LabelInstanceTypeStable: it.Name,
+					v1.CapacityTypeLabelKey: v1.CapacityTypeOnDemand, corev1.LabelTopologyZone: zone}},
+				Status: v1.NodeClaimStatus{Allocatable: it.Allocatable(), Capacity: it.Capacity},
+			})
+			for i := range nodeClaims {
+				nodeClaims[i].StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
+				pod := replicaSetPod()
+				pod.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}
+				ExpectApplied(ctx, env.Client, nodeClaims[i], nodes[i], pod)
+				ExpectManualBinding(ctx, env.Client, pod, nodes[i])
+			}
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
+			return nodeClaims
+		}
+		BeforeEach(func() {
+			rejected = map[string]string{disruptionmetrics.DecisionLabel: string(planner.RejectedDecision), metrics.NodePoolLabel: nodePool.Name,
+				disruptionmetrics.PolicyLabel: string(v1.ConsolidationPolicyBalanced)}
+		})
+
+		It("simulates single-node moves in a NodePool with no total cost and counts their rejection", Label("P4.6"), func() {
+			unpriced(2)
+			counted, observed := counterValue("karpenter_consolidation_moves_total", rejected), histogramCount("karpenter_consolidation_score", rejected)
+			moves, err := generate(plannerMethod[*disruption.SingleNodeConsolidation]())
+			Expect(err).ToNot(HaveOccurred())
+			Expect(moves).To(BeEmpty())
+			// Each node's delete was simulated and rejected, with a score of 0: one count and one score each, and no event.
+			Expect(counterValue("karpenter_consolidation_moves_total", rejected) - counted).To(Equal(2.0))
+			Expect(histogramCount("karpenter_consolidation_score", rejected) - observed).To(Equal(uint64(2)))
+			Expect(recorder.Calls(events.ConsolidationApproved)).To(Equal(0))
+			Expect(recorder.Calls(events.ConsolidationRejected)).To(Equal(0))
+		})
+	})
 })
