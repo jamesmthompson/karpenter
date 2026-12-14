@@ -66,16 +66,29 @@ ranked ahead of it.
 - Kind: guarantee
 - Upstream: P3.1, P3.2, P3.5
 
-**F4** Karpenter creates a NodeClaim, for provisioning or for a move, only in a NodePool whose NodeClaims, counted
-until they are deleted and including those that moves executing just launched, are within its limits.
+**F4** Karpenter does not create a NodeClaim, for provisioning or for a move, in a NodePool whose usage already
+exceeds its limits. Every NodeClaim is refused when it is created if the usage cluster state counts, where a node counts
+until it is deleted, is over a limit. A move that launches as it removes sources is also refused, at planning and
+before step 1, if that usage plus the NodeClaims that moves executing and provisioning created and that haven't launched
+is over a limit. Two such moves in one NodePool run step 1 one at a time. Nothing bounds how far the new NodeClaims can
+take a NodePool over its limits.
 - Rules: `limits` (`CheckLimits`), `newLaunchedClaims`
-- Code: `limits.go` `limitsRule`, `launchesWithinLimits`, `launchedClaims`; `provisioning/limits.go` `LimitsAllow`
+- Code: `limits.go` `limitsRule`, `launchesWithinLimits`, `launchedClaims`, `Executor.Usage`, `limitsHeld`;
+  `provisioning/limits.go` `LimitsAllow`; `provisioning/provisioner.go` `Create`
+- Not promised: that a NodePool stays within its limits. The checks ask only whether the usage is already over a limit,
+  not whether the new NodeClaims fit as well, and a move's planning leaves its sources out of their NodePool's usage
+  while they still count. So a move with two or more launches in a NodePool near its limit creates all of them, and
+  can take the NodePool over its limit by more than its largest new NodeClaim. The check when a NodeClaim is created
+  reads cluster state only, so provisioning doesn't count a move's NodeClaims that haven't launched, and can launch
+  over the limit beside them. The overshoot is the same as upstream's.
 - Test: F4. After each round of launches, every NodePool's NodeClaims except the largest new one fit in its cpu limit,
-  whatever order the new ones were created in. As upstream, the NodeClaim created last may take the NodePool over its
-  limit, by at most itself.
-- Kind: guarantee
-- Upstream: P3.7, P1.12. Upstream is best-effort for dynamic NodePools: a source stops counting once it is marked, and
-  moves launching at once don't count each other (divergences T11, F4, F7).
+  whatever order the new ones were created in. That is more than F4 promises: the code doesn't enforce it (see "Not
+  promised"); the worlds haven't broken it so far, and switching off one of the places the limits are applied doesn't
+  make it fail.
+- Kind: guarantee for the refusal of a NodePool already over its limits; best-effort for the limits themselves, as
+  upstream
+- Upstream: P3.7, P1.12, G8. Upstream is best-effort for dynamic NodePools in more ways: a source stops counting once it
+  is marked, and moves launching at once don't count each other (divergences T11, F4, F7).
 
 ## Pods that must not be disrupted
 
